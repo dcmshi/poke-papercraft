@@ -217,3 +217,26 @@ def test_a_cut_with_no_room_gets_a_strip_as_long_as_its_edge():
     strips = uf.loose_strips(pos, flaps, 5.0)
     assert list(strips) == [-7]
     assert np.ptp(strips[-7], axis=0).tolist() == [20.0, 8.0]
+
+
+def test_yay0_literals_and_back_references():
+    import stadium
+
+    # "abcabcabc": three literals, then one link copying 6 bytes from 3 back (count 6 -> nibble 4)
+    mask = struct.pack(">I", 0b1110 << 28)
+    links = struct.pack(">H", (4 << 12) | 2)
+    data = b"Yay0" + struct.pack(">III", 9, 20, 22) + mask + links + b"abc"
+    assert stadium.yay0(data) == b"abcabcabc"
+    with pytest.raises(ValueError):
+        stadium.yay0(b"nope" + bytes(16))
+
+
+def test_rom_byte_orders_normalise_to_big_endian():
+    import stadium
+
+    z64 = b"\x80\x37\x12\x40" + bytes(range(8))
+    v64 = bytes(b for pair in zip(z64[1::2], z64[0::2], strict=True) for b in pair)
+    n64 = b"".join(z64[i : i + 4][::-1] for i in range(0, len(z64), 4))
+    assert stadium.to_z64(z64) == stadium.to_z64(v64) == stadium.to_z64(n64) == z64
+    with pytest.raises(ValueError):
+        stadium.to_z64(b"not a rom image!")

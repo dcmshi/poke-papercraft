@@ -211,6 +211,21 @@ Two unfoldings of one mesh can both be good, so the cuts that differ are not an 
 Whether a net can be built is checked separately, by folding it up: the automatic nets close as
 tightly as the designers' (0.05 mm against 0.04 mm).
 
+### Starting from the games' own models
+
+The N64 Stadium games hold a low-poly model of every Pokémon of their day (about 700 triangles
+each), built by hand and textured all the way round, which is what a papercraft model wants and
+what a model generated from one picture cannot match. `scripts/stadium.py` reads them from a
+Pokémon Stadium 2 (USA) ROM image **that you own** and unfolds them directly:
+
+    uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 1 4 7 25 94 --unfold
+
+It needs no GPU and takes a few seconds a model. Nothing from the ROM is in this repository, and
+the output folder is not committed. The reader is a Python port of the Stadium 2 parser in
+TooTallNate/switch-tools (MIT), which follows Deftones565's importer and the pret/pokestadium
+decompilation. Not handled: effects the game draws at run time (Charmander's tail flame), and
+the parts are separate shells (a head, a body, limbs) that the net does not yet join to each other.
+
 ### Many species at once
 
     uv run python -I scripts/batch_generate.py prepare . --dex 1 4 7 --comfy-input <ComfyUI>/input/3d_trial

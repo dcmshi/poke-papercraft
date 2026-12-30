@@ -144,7 +144,6 @@ def surface_colours(mesh) -> np.ndarray:
 
 def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
     import project_view as pv
-
     import unfold as uf
 
     designers = designer_rows(root)
@@ -194,9 +193,8 @@ def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
 def finish(root: Path, d: int, folder: Path, row: dict | None, info: dict):
     """Unfold folder/model_lowpoly.obj with model_painted.png, measure it against the designer's model
     and write compare.json (info = what is known about how it was painted)."""
-    import project_view as pv
-
     import eval_unfold as ev
+    import project_view as pv
     import unfold as uf
 
     low = folder / "model_lowpoly.obj"
@@ -244,7 +242,6 @@ def guide(root: Path, dex: list[int], comfy_input: Path):
     """Grey renders of each model from the sides its picture does not show, and one graph per render
     asking an image-edit model to paint it in the character's colours (see project_view.clay)."""
     import project_view as pv
-
     import unfold as uf
 
     template = json.loads((root / "comfy" / "qwen_paint_grey_model_api.json").read_text("utf-8"))
@@ -295,7 +292,6 @@ def guide(root: Path, dex: list[int], comfy_input: Path):
 def repaint(root: Path, dex: list[int], comfy_output: Path):
     """Paint each model from its picture plus the painted grey renders, unfold and measure it again."""
     import project_view as pv
-
     import unfold as uf
 
     designers = designer_rows(root)
@@ -354,6 +350,33 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
         finish(root, d, folder, designers.get(d), info)
 
 
+def from_rom(root: Path, dex: list[int], rom_path: Path):
+    """The game's own model of each species, read from a Stadium 2 ROM image, unfolded and measured."""
+    import eval_unfold as ev
+    import project_view as pv
+    import stadium
+    import unfold as uf
+
+    rom = rom_path.read_bytes()
+    for d in dex:
+        folder = root / "out" / "batch" / f"{d:03d}"
+        mesh = stadium.load(rom, d).mesh()
+        mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
+        (folder / "rom").mkdir(parents=True, exist_ok=True)
+        pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
+        page = uf.PAGES["a4"]
+        stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
+        net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
+        result = {
+            "triangles": len(mesh.faces),
+            "pages": stats["pages"],
+            "metrics": ev.net_metrics(mesh, *net, tabs=True),
+        }
+        (folder / "rom" / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
+        print(d, "from the ROM:", len(mesh.faces), "triangles,", stats["pieces"], "pieces,", stats["pages"], "pages, gap",
+              stats["closure_gap_mm"])  # fmt: skip
+
+
 def report(root: Path):
     base = root / "out" / "batch"
     every = [json.loads(p.read_text("utf-8")) for p in sorted(base.glob("*/compare.json"))]
@@ -391,6 +414,16 @@ def report(root: Path):
         if (base / d / "sheet.png").exists():
             html.append(f"<div><img src='{d}/sheet.png' style='height:auto;max-width:900px'></div>"
                         "<p>the generated model from four sides: its shape, and as painted</p>")  # fmt: skip
+        if (base / d / "rom" / "model_viewer.html").exists():
+            rom = json.loads((base / d / "rom" / "compare.json").read_text("utf-8"))
+            m = rom["metrics"]
+            html.append(f"<h3>The game's own model, read from the ROM</h3><div><img src='{d}/rom/sheet.png' "
+                        f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
+                        f"<p>{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
+                        f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
+                        f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
+                        f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>"
+                        "<h3>Generated from the artwork</h3>")  # fmt: skip
         html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
         if (base / d / "hunyuan" / "compare.png").exists():
             extra = (f"<h3>Texturing model tried on this one (Hunyuan3D-2.1 Paint)</h3><div><img src='{d}/hunyuan/compare.png' "
@@ -426,7 +459,8 @@ def report(root: Path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["prepare", "post", "guide", "repaint", "report"])
+    ap.add_argument("step", choices=["prepare", "post", "guide", "repaint", "rom", "report"])
+    ap.add_argument("--rom", type=Path, help="a Pokémon Stadium 2 ROM image you own (for the rom step)")
     ap.add_argument("root", type=Path)
     ap.add_argument("--dex", type=int, nargs="+", default=[])
     ap.add_argument("--comfy-input", type=Path)
@@ -440,6 +474,8 @@ def main():
         post(root, a.dex, a.comfy_output, a.blender)
     elif a.step == "guide":
         guide(root, a.dex, a.comfy_input)
+    elif a.step == "rom":
+        from_rom(root, a.dex, a.rom)
     elif a.step == "repaint":
         repaint(root, a.dex, a.comfy_output)
     else:
