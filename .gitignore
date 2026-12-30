@@ -1,0 +1,14 @@
+# downloaded and derived data (large; rebuild with scripts/archive.py)
+archive/
+dataset/
+data/raw/
+data/download.log
+data/manifest.json
+site/sprites/
+site/catalog.js
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.part
+out/

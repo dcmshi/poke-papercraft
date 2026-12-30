@@ -1,0 +1,33 @@
+[project]
+name = "poke-papercraft"
+version = "0.1.0"
+description = "Local archive and tooling for the Pokemon Papercraft (Paperpokes) build packs"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.6.0",
+    "pillow>=13.0.0",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff", "ty"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]  # the formatter keeps code within the limit; long strings are left alone
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+
+[tool.ty.src]
+exclude = ["scripts/blender_lowpoly.py"]  # runs inside Blender (bpy is not installable here)
+
+[tool.ty.environment]
+extra-paths = ["scripts"]

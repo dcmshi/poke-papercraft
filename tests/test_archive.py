@@ -1,0 +1,82 @@
+import struct
+import zlib
+
+import pdo
+import pytest
+
+import archive
+
+
+def test_gen_of():
+    assert [archive.gen_of(d) for d in (1, 151, 152, 251, 649, 650, 906, 1025)] == [1, 1, 2, 2, 5, 6, 9, 9]
+    assert archive.gen_of(1026) is None
+
+
+def test_norm():
+    assert archive.norm("Farfetch’d") == "farfetchd"
+    assert archive.norm("Mr. Mime") == "mr mime"
+    assert archive.norm("Ho-Oh") == "ho oh"
+    assert archive.norm("Flabébé") == "flabebe"
+    assert archive.norm("Type: Null") == "type null"
+
+
+def test_post_key_ignores_host():
+    a = archive.post_key("http://www.paperpokes.blogspot.com/2009/03/marill.html")
+    b = archive.post_key("http://www.pokemonpapercraft.net/2009/03/Marill.html")
+    assert a == b == "/2009/03/marill.html"
+
+
+def test_local_pack_path():
+    f = archive.local_pack_path
+    assert f("http://www.paperpokes.ca/DLPacks/Dusknoir%20A4%20AS7.rar") == "DLPacks/Dusknoir A4 AS7.rar"
+    assert f("http://paperpokes.ca/DLPacks/Liepard_A4.zip") == "DLPacks/Liepard_A4.zip"
+    assert f("http://example.org/a/b.zip") == "_other/example.org/a/b.zip"
+
+
+def _s(text: str) -> bytes:
+    raw = text.encode() + b"\0"
+    return struct.pack("<I", len(raw)) + raw
+
+
+def _tiny_pdo() -> bytes:
+    """A version-4 file: one object with two triangles sharing a folded edge, one textured material."""
+    u32 = lambda *v: struct.pack(f"<{len(v)}I", *v)  # noqa: E731
+    f64 = lambda *v: struct.pack(f"<{len(v)}d", *v)  # noqa: E731
+    b = b"version 3\n" + u32(4, 0, 0) + _s("en") + _s("1252") + u32(0) + _s("")
+    b += f64(10.0) + f64(0, 0, 0)
+    b += u32(1) + _s("obj") + b"\x01"
+    verts = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)]
+    b += u32(len(verts)) + b"".join(f64(*v) for v in verts)
+    b += u32(2)
+    for tri in ((0, 1, 2), (1, 3, 2)):
+        b += u32(0, 0) + f64(0, 0, 1) + f64(0) + u32(3)
+        for iv in tri:
+            b += u32(iv) + f64(0, 0) + f64(0, 0) + b"\x00" + f64(0, 0, 0) + bytes(24)
+    edges = [(0, 1, 1, 2, 1), (0, 0xFFFFFFFF, 0, 1, 0)]
+    b += u32(len(edges))
+    for f1, f2, v1, v2, conn in edges:
+        b += u32(f1, f2, v1, v2) + struct.pack("<H", conn) + u32(0)
+    tex = zlib.compress(bytes(3))
+    b += u32(1) + _s("mat") + bytes(80) + b"\x01" + u32(1, 1, len(tex)) + tex
+    b += b"\x01" + f64(1.0) + b"\x00" + f64(0, 0, 1, 1)
+    b += u32(1) + u32(0) + f64(0, 0, 1, 1) + u32(1) + b"\x00" + u32(1) + b"\x00" + u32(0, 1) + b"\x00"
+    b += u32(0, 0, 0)
+    b += bytes(5) + u32(0) + b"\x00" + bytes(16) + u32(9, 0, 10, 10)
+    return b + f64(*[0] * 12) + b"\x00" + f64(1) + u32(9999)
+
+
+def test_pdo_parse():
+    model = pdo.parse(_tiny_pdo())
+    s = pdo.stats(model)
+    assert (s["vertices"], s["triangles"], s["parts"]) == (4, 2, 1)
+    assert (s["fold_edges"], s["cut_edges"], s["boundary_edges"]) == (1, 0, 1)
+    assert s["page_size"] == (215.9, 279.4)
+    assert model["materials"][0]["texture"]["rgb"] == bytes(3)
+    assert pdo.to_obj(model).count("\nf ") == 2
+
+
+def test_pdo_rejects_other_files():
+    with pytest.raises(pdo.PdoError):
+        pdo.parse(b"PK\x03\x04 not a pdo file")
+    with pytest.raises(pdo.PdoError):
+        pdo.parse(_tiny_pdo()[:200])
