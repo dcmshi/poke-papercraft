@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder from the path
 import assemble  # noqa: E402
+import instructions  # noqa: E402
 import pdo as pdo_format  # noqa: E402
 
 PAGES = {"a4": (210.0, 297.0), "letter": (215.9, 279.4)}
@@ -33,6 +34,11 @@ HAND_WEIGHTS = (2.6, 1.0, 1.7, 1.1)
 FEATURES = ["angle", "angle squared", "valley", "valley angle", "log length", "colour boundary", "horizontal",
             "on mirror plane", "curvature", "shortest edge of its faces", "faces down", "height", "valence",
             "log face area ratio"]  # fmt: skip
+ANGLE_FEATURES = [0, 1, 3]  # columns of FEATURES that carry the fold angle
+# Share of the fitted fold-angle weight used when ranking edges. At 1.0 the unfolder cut 75% of
+# edges folded over 60 degrees and 10% of flat ones; the designers cut 63% and 19%. 0.55 gives
+# 64% and 14% and costs under one point of the cuts shared with them (60 archive models).
+ANGLE_SCALE = 0.55
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
 
@@ -238,13 +244,14 @@ def edge_features(mesh: Mesh, edges: list) -> np.ndarray:
 
 
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = 12.0, min_faces: int = 3,
-           weights=None, min_fill: float = 0.0, seam_model="auto"):  # fmt: skip
+           weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
     exists (fitted to the Paperpokes designers' unfolds by fit_seam_model.py), otherwise by weights =
     (fold angle, valley fold, colour boundary, edge length), default HAND_WEIGHTS. Joining stops at about one piece per tri_per_piece triangles (their
     median is 12), then pieces smaller than min_faces are joined to a neighbour where possible.
+    angle_scale overrides the model's own (ANGLE_SCALE when it was fitted).
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -263,7 +270,11 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
         model = json.loads(SEAM_MODEL.read_text("utf-8"))
     if model and edges:
         x = (edge_features(mesh, edges) - np.array(model["mean"])) / np.array(model["std"])
-        score = dict(zip((id(e) for e in edges), x @ np.array(model["coef"]), strict=True))
+        coef = np.array(model["coef"], float)
+        # The fold angle's share of the score, turned down so that cuts spread over flat and sharp
+        # edges the way the designers' do (a strict ranking spends nearly all of them on sharp ones).
+        coef[ANGLE_FEATURES] *= model.get("angle_scale", 1.0) if angle_scale is None else angle_scale
+        score = dict(zip((id(e) for e in edges), x @ coef, strict=True))
 
         def cost(e: Edge):
             return score[id(e)]
@@ -527,7 +538,21 @@ def dashed(draw: ImageDraw.ImageDraw, a, b, pattern, width):
         s, i = e, i + 1
 
 
-def render(mesh: Mesh, pos, island, folded, edges, flaps, place, pages, page, dpi: int, lines=True):
+def render(
+    mesh: Mesh,
+    pos,
+    island,
+    folded,
+    edges,
+    flaps,
+    place,
+    pages,
+    page,
+    dpi: int,
+    lines=True,
+    labels: dict | None = None,
+):
+    """Page images. labels = {island id: build step}, drawn as a circled number on each piece."""
     k = dpi / 25.4
     w_px, h_px = round(page[0] * k), round(page[1] * k)
 
@@ -580,6 +605,29 @@ def render(mesh: Mesh, pos, island, folded, edges, flaps, place, pages, page, dp
         inward = mp[(mk + 2) % 3] - mid
         inward = inward / max(np.linalg.norm(inward), 1e-9) * min(2.2 * k, np.linalg.norm(inward) * 0.4)
         draws[place[misl][2]].text(tuple(mid + inward), label, fill=(60, 60, 60), font=font, anchor="mm")
+    if labels:
+        big = ImageFont.load_default(size=max(12, round(3.4 * k)))
+        best: dict[int, tuple[float, np.ndarray]] = {}
+        for i in range(len(mesh.faces)):  # the roomiest triangle of each piece: largest inscribed circle
+            p = pos[i]
+            side = [float(np.linalg.norm(p[(j + 1) % 3] - p[(j + 2) % 3])) for j in range(3)]
+            u, w = p[1] - p[0], p[2] - p[0]
+            twice_area = abs(float(u[0] * w[1] - u[1] * w[0]))
+            radius = twice_area / max(sum(side), 1e-9)
+            isl = int(island[i])
+            if radius > best.get(isl, (0.0, None))[0]:
+                best[isl] = (radius, (side[0] * p[0] + side[1] * p[1] + side[2] * p[2]) / sum(side))
+        for isl, (radius, centre) in best.items():
+            c = to_px(isl, centre)
+            r = min(max(radius * k * 0.8, 1.3 * k), 3.2 * k)
+            d = draws[place[isl][2]]
+            d.ellipse(
+                [c[0] - r, c[1] - r, c[0] + r, c[1] + r], fill=(255, 255, 255), outline=(0, 0, 0), width=lw
+            )
+            small = ImageFont.load_default(size=max(8, round(r * 1.1)))
+            d.text(
+                tuple(c), str(labels[isl]), fill=(0, 0, 0), font=small if r < 2.4 * k else big, anchor="mm"
+            )
     return out
 
 
@@ -641,7 +689,12 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
     stats["largest_plug_edges"] = sim.get("largest plug (edges)", 0)
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
-        imgs = render(mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines)
+        # building instructions: pieces are numbered in the order to build them
+        piece_page = {n: int(place[isl][2]) for n, isl in enumerate(ids)}
+        net["piece_page"] = piece_page
+        steps = instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
+        step_of = {ids[r["piece"]]: r["step"] for r in steps}
+        imgs = render(mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of)
         buf = io.BytesIO()
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())

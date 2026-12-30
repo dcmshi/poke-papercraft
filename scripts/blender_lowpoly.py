@@ -13,11 +13,13 @@ Triangle budgets from the Paperpokes archive (median): Easy 410, Medium 630, Har
 """
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
 import bmesh
 import bpy
+import numpy as np
 
 
 def drop_small_islands(mesh, min_share: float) -> int:
@@ -48,6 +50,103 @@ def drop_small_islands(mesh, min_share: float) -> int:
     return len(small) if len(small) < len(islands) else 0
 
 
+def paint_from_vertex_colours(high, attr, low, img, res: int = 256, reach: int = 6):
+    """Fill img (the low mesh's UV atlas) from the high mesh's vertex colours.
+
+    The colours are averaged into a res^3 grid over the model, leaving out unpainted (black)
+    vertices. Each texel takes the first filled cell met along its face normal from outside inwards
+    (the low surface sits a little off the high one, which may have inner walls), or failing that
+    the same place in a coarser copy of the grid.
+    """
+    nv = len(high.vertices)
+    co = np.empty(nv * 3, np.float32)
+    high.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    n = len(attr.data)
+    col = np.empty(n * 4, np.float32)
+    attr.data.foreach_get("color", col)  # linear
+    col = col.reshape(-1, 4)[:, :3]
+    if attr.domain == "CORNER":
+        owner = np.empty(n, np.int32)
+        high.loops.foreach_get("vertex_index", owner)
+        pts = co[owner]
+    else:
+        pts = co
+    lo = co.min(0)
+    cell = float((co.max(0) - lo).max()) / res * 1.0001
+    painted = col.max(1) > 0
+    if painted.any():
+        pts, col = pts[painted], col[painted]
+    idx = np.minimum((pts - lo) / cell, res - 1).astype(np.int64)
+    flat = (idx[:, 0] * res + idx[:, 1]) * res + idx[:, 2]
+    count = np.bincount(flat, minlength=res**3).astype(np.float32)
+    total = np.stack([np.bincount(flat, weights=col[:, c], minlength=res**3) for c in range(3)], 1)
+    levels = []  # (cells per side, count, colour sum), finest first
+    cnt, tot, r = count.reshape(res, res, res), total.reshape(res, res, res, 3).astype(np.float32), res
+    while r >= 4:
+        levels.append((r, cnt, tot))
+        r //= 2
+        cnt = cnt.reshape(r, 2, r, 2, r, 2).sum((1, 3, 5))
+        tot = tot.reshape(r, 2, r, 2, r, 2, 3).sum((1, 3, 5))
+
+    def lookup(p, level):
+        r, cnt, tot = levels[level]
+        q = np.clip(((p - lo) / (cell * res / r)).astype(np.int64), 0, r - 1)
+        c = cnt[q[:, 0], q[:, 1], q[:, 2]]
+        return c > 0, tot[q[:, 0], q[:, 1], q[:, 2]] / np.maximum(c, 1)[:, None]
+
+    w, h = img.size
+    px = np.zeros((h, w, 4), np.float32)
+    px[..., 3] = 1.0
+    done = np.zeros((h, w), bool)
+    uv = np.empty(len(low.loops) * 2, np.float32)
+    low.uv_layers.active.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2) * (w, h)
+    lco = np.empty(len(low.vertices) * 3, np.float32)
+    low.vertices.foreach_get("co", lco)
+    lco = lco.reshape(-1, 3)
+    for poly in low.polygons:
+        loops = list(poly.loop_indices)
+        t, p3 = uv[loops], lco[[low.loops[i].vertex_index for i in loops]]
+        x0, y0 = np.maximum(np.floor(t.min(0)).astype(int) - 2, 0)
+        x1, y1 = np.minimum(np.ceil(t.max(0)).astype(int) + 2, (w - 1, h - 1))
+        d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
+        if abs(d) < 1e-9 or x1 < x0 or y1 < y0:
+            continue
+        xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        b0 = ((t[1, 1] - t[2, 1]) * (xs - t[2, 0]) + (t[2, 0] - t[1, 0]) * (ys - t[2, 1])) / d
+        b1 = ((t[2, 1] - t[0, 1]) * (xs - t[2, 0]) + (t[0, 0] - t[2, 0]) * (ys - t[2, 1])) / d
+        b2 = 1 - b0 - b1
+        tol = 2.0 / max(math.sqrt(abs(d)), 1.0)  # a margin of about two texels around each island
+        inside = (b0 >= -tol) & (b1 >= -tol) & (b2 >= -tol) & ~done[y0 : y1 + 1, x0 : x1 + 1]
+        if not inside.any():
+            continue
+        bc = np.clip(np.stack([b0[inside], b1[inside], b2[inside]], 1), 0, 1)
+        bc /= bc.sum(1, keepdims=True)
+        p = bc @ p3
+        nrm = np.array(poly.normal, np.float32)
+        out = np.zeros((len(p), 3), np.float32)
+        todo = np.ones(len(p), bool)
+        for k in range(reach, -reach - 1, -1):  # from outside inwards: the outer wall, not an inner one
+            ok, c = lookup(p[todo] + nrm * (k * cell), 0)
+            where = np.nonzero(todo)[0][ok]
+            out[where] = c[ok]
+            todo[where] = False
+            if not todo.any():
+                break
+        for level in range(1, len(levels)):
+            if not todo.any():
+                break
+            ok, c = lookup(p[todo], level)
+            where = np.nonzero(todo)[0][ok]
+            out[where] = c[ok]
+            todo[where] = False
+        view = px[y0 : y1 + 1, x0 : x1 + 1]
+        view[inside, :3] = out
+        done[y0 : y1 + 1, x0 : x1 + 1] |= inside
+    img.pixels.foreach_set(px.ravel())
+
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     ap = argparse.ArgumentParser()
@@ -60,6 +159,7 @@ def main():
     ap.add_argument("--symmetry", action="store_true", help="force left/right symmetry while reducing")
     ap.add_argument("--no-remesh", action="store_true", help="skip the voxel remesh (input is already clean)")
     a = ap.parse_args(argv)
+    a.out_dir = a.out_dir.resolve()  # Blender does not save an image to a relative path
     a.out_dir.mkdir(parents=True, exist_ok=True)
     name = a.src.stem
 
@@ -159,8 +259,16 @@ def main():
     high.select_set(True)
     low.select_set(True)
     bpy.context.view_layer.objects.active = low
-    has_color = bool(high.data.materials) or bool(high.data.color_attributes)
-    if has_color:
+    textured = any(
+        n.type == "TEX_IMAGE" for m in high.data.materials if m and m.node_tree for n in m.node_tree.nodes
+    )
+    if high.data.color_attributes and not textured:
+        # vertex colours only (TRELLIS.2 PaintMesh): looked up directly. Baking them by ray tracing
+        # came out almost black on a 59 million face mesh.
+        attr = high.data.color_attributes.active_color or high.data.color_attributes[0]
+        paint_from_vertex_colours(high.data, attr, low.data, img)
+        print(f"[lowpoly] colour taken from the vertex colours ({attr.name})")
+    elif high.data.materials:
         bpy.ops.object.bake(type="DIFFUSE")
     else:
         print("[lowpoly] input has no colour; texture left blank")

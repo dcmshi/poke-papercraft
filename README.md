@@ -66,24 +66,28 @@ The graph is the official *Pixal3D / TRELLIS.2 image to model* template cut down
 stage, unwrap and bake. Keep 16 GB of RAM free: the mesh is several million faces.
 
 **What was and was not run here.** The test box is an AMD RX 7900 XT (ROCm, Windows, ComfyUI core
-0.50, INT8 model). The shape and texture stages ran, but the mesh could not be saved with colour:
+0.50, INT8 model). There the baked-texture graph stops at `UnwrapMesh` (`hipblasDgetrfBatched`
+allocation error in `torch.linalg.solve`, both modes), so it has **not** been run to the end here.
+It follows the official template and should work on NVIDIA.
 
-- `UnwrapMesh` fails under ROCm in both modes (`hipblasDgetrfBatched` allocation error in
-  `torch.linalg.solve`), so the textured graph in this repo has **not** been run to the end here.
-  It follows the official template and should work on NVIDIA.
-- The other route, `PaintMesh` to vertex colours, fails in `SaveGLB` on any card when the texture
-  VAE is bf16 (`Got unsupported ScalarType BFloat16`; `nodes_save_3d.py` needs a `.float()` before
-  `.numpy()`).
+**On AMD, use the vertex-colour graph instead**: `comfy/trellis2_vertex_colour_image_to_3d_api.json`.
+It paints the full-resolution mesh (`PaintMesh`) and saves it with vertex colours, about 1.4 GB.
+This is the route the end-to-end test here used. Two things to know:
 
-**So on AMD, or with any mesh that has no colour**, take the shape only (the same graph without
-nodes 40 to 47, saving node 37's mesh) and colour it after step 2 from the front picture:
+- On core 0.50 `SaveGLB` cannot write the bf16 colours the bf16 texture VAE produces
+  (`Got unsupported ScalarType BFloat16`). In `comfy_extras/nodes_save_3d.py`, in `save_glb`, change
+  `vertex_colors.cpu().numpy()` to `vertex_colors.float().cpu().numpy()` and restart ComfyUI.
+- Do not put ComfyUI's `DecimateMesh` in front of it to get a smaller file: its output is torn
+  (open and three-way edges) and will not reduce to a clean low-poly shell in step 2.
+
+**If you have a shape but no colour**, colour it after step 2 from the front picture:
 
     uv run python -I scripts/project_front.py out/model_lowpoly.obj front.png out
 
 Faces towards the viewer take the picture; faces away take it mirrored with eyes and other small
 features smoothed out; sides are stretched. `front.png` is the picture on a plain background as the
 model saw it (the graph saves it as `*_input_*.png`). Then unfold `out/model_projected.obj` with
-`out/model_projected.png`. This is what the end-to-end test here used.
+`out/model_projected.png`.
 
 **Without a GPU**: model it yourself, or export a GLB from any image-to-3D service, then continue
 from step 2. An uncoloured mesh still unfolds, to blank pieces you can colour by hand.
@@ -92,8 +96,9 @@ from step 2. An uncoloured mesh still unfolds, to blank pieces you can colour by
 
     blender -b -P scripts/blender_lowpoly.py -- model.glb out --faces 630 --height-mm 170
 
-Makes one clean outer shell, drops loose fragments, collapses to the triangle budget and bakes the
-colours onto the result: `out/model_lowpoly.obj` and `.png`. Budgets from the archive: about 410
+Makes one clean outer shell, drops loose fragments, collapses to the triangle budget and carries the
+colours over (a texture is baked; vertex colours are looked up directly, taking the outer surface):
+`out/model_lowpoly.obj` and `.png`. Budgets from the archive: about 410
 triangles for an Easy model, 630 for Medium, 1090 for Hard. It prints how many edges would be under
 5 mm at the chosen height; if that is more than a tenth, use fewer faces or build taller.
 
@@ -104,6 +109,17 @@ triangles for an Easy model, 630 for Medium, 1090 for Hard. It prints how many e
 Chooses cuts, flattens, adds numbered glue tabs and writes `out/unfold/model_lowpoly.pdf` (A4, or
 `--page letter`). Solid lines are cuts, dashed are mountain folds, dash-dot are valley folds; a tab
 and the edge it glues to carry the same number.
+
+It also writes building instructions, the way the Paperpokes packs pair their pages with the
+designer's PDO as "3D instructions" and sometimes a short building-suggestions text:
+
+- `model_lowpoly_instructions.txt`: the pieces in the order to build them (top down, as the
+  designers' notes advise), where each sits, which earlier pieces it glues to along which numbered
+  tabs, and which steps close a hole.
+- `model_lowpoly_guide.png`: the finished model from four sides, tinted and numbered by piece.
+- On the pages, each piece carries its step number in a circle.
+
+`scripts/instructions.py out/unfold/model_lowpoly_unfold.json` writes them again for an existing net.
 
 The unfolder then folds its own net back up (`scripts/assemble.py`) and prints whether it closes
 and what would be awkward to build. To check any net again, or to get the folded-up model as an OBJ:
@@ -124,8 +140,14 @@ Each edge is ranked by how likely a designer would be to cut it, from a small mo
 
 Cross-validated on 629 models (868,000 edges), scoring each model only with a fit that never saw
 it: the ranking separates cut from fold edges with AUC 0.81 (0.70 using the fold angle alone), and
-64% of the automatic cuts are cuts the designer also made (36% would be chance). Piece count,
-piece size and compactness match the designers' medians; about 12% of cuts still get no tab.
+63% of the automatic cuts are cuts the designer also made (36% would be chance).
+
+Ranked strictly by that model, the unfolder spent its cuts on sharp edges: it cut 75% of edges
+folded more than 60 degrees and 10% of flat ones, where the designers cut 63% and 19%. So the fold
+angle counts for 0.55 of its fitted weight when ranking (`ANGLE_SCALE` in `unfold.py`, stored in the
+model file). On 60 archive models that gives 64% and 14%, at a cost of under one point of shared
+cuts. Piece count, piece size and compactness match the designers' medians; about 6% of cuts still
+get no tab.
 
 ## Development
 

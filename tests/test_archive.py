@@ -122,3 +122,45 @@ def test_simulation_catches_a_net_that_cannot_close():
     sim = assemble.simulate(net)
     assert sim["closure gap max mm"] > 5
     assert any("does not close" in w for w in assemble.warnings(sim))
+
+
+def test_instructions_cover_every_piece_and_every_cut(tmp_path):
+    import instructions
+    import unfold as uf
+
+    mesh = _cube()
+    stats = uf.run(mesh, tmp_path, "cube", (210.0, 297.0), 10.0, 4, 5.0, 60, False, tri_per_piece=4.0,
+                   weights=uf.HAND_WEIGHTS)  # fmt: skip
+    assert stats["pieces"] >= 3  # at most 4 triangles a piece
+    net = __import__("json").loads((tmp_path / "cube_unfold.json").read_text("utf-8"))
+    rows = instructions.build_steps(net)
+    assert [r["step"] for r in rows] == list(range(1, stats["pieces"] + 1))
+    assert sorted(r["piece"] for r in rows) == list(range(stats["pieces"]))
+    assert not rows[0]["glue_to"]
+    for r in rows[1:]:  # a closed model: every later piece glues to something already built
+        assert r["glue_to"] and all(q < r["step"] for q in r["glue_to"])
+    glued = [i for r in rows for ids in r["glue_to"].values() for i in ids] + [
+        i for r in rows for i in r["self_glue"]
+    ]
+    assert sorted(glued) == list(range(1, stats["cut_edges"] + 1))  # each cut is glued in exactly one step
+    text = (tmp_path / "cube_instructions.txt").read_text("utf-8")
+    assert "Start here." in text and f"Piece {stats['pieces']} (page" in text
+    assert (tmp_path / "cube_guide.png").stat().st_size > 1000
+
+
+def test_angle_scale_turns_the_fold_angle_down_in_the_ranking():
+    import numpy as np
+
+    import unfold as uf
+
+    mesh = _cube()
+    model = {"mean": [0.0] * 14, "std": [1.0] * 14, "coef": [5.0] + [0.0] * 3 + [1.0] + [0.0] * 9}
+    cut = {}
+    for scale in (1.0, 0.0):
+        _, _, folded, edges = uf.unfold(mesh, (190, 277), 40, False, tri_per_piece=6.0, seam_model=model,
+                                        angle_scale=scale)  # fmt: skip
+        flat = [e for e in edges if e.angle < 0.1]
+        assert len(flat) == 6  # the diagonals of the six square sides
+        cut[scale] = np.mean([e.key not in folded for e in flat])
+    assert cut[1.0] == 0.0  # ranked by angle: every diagonal is folded, all cuts are on corners
+    assert cut[0.0] > 0.0  # ranked by length alone: the long diagonals are cut first

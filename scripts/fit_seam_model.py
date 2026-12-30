@@ -44,7 +44,7 @@ def fit(x, y):
         if np.abs(step).max() < 1e-8:
             break
     return {"features": uf.FEATURES, "mean": mean.tolist(), "std": std.tolist(), "coef": w[:-1].tolist(),
-            "intercept": float(w[-1])}  # fmt: skip
+            "intercept": float(w[-1]), "angle_scale": uf.ANGLE_SCALE}  # fmt: skip
 
 
 def score(model, x):
