@@ -392,6 +392,12 @@ def report(root: Path):
             html.append(f"<div><img src='{d}/sheet.png' style='height:auto;max-width:900px'></div>"
                         "<p>the generated model from four sides: its shape, and as painted</p>")  # fmt: skip
         html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
+        if (base / d / "hunyuan" / "compare.png").exists():
+            extra = (f"<h3>Texturing model tried on this one (Hunyuan3D-2.1 Paint)</h3><div><img src='{d}/hunyuan/compare.png' "
+                     "style='height:auto;max-width:900px'></div><p>top: its own textured model; middle: its colours on the "
+                     "low-poly shape; bottom: the route used above (picture plus painted grey renders)</p>")  # fmt: skip
+        else:
+            extra = ""
         if "designer" in r:
             html.append(f"<iframe src='{d}/designer/model_viewer.html'></iframe>")
         how = r.get("painted_from_%")
@@ -403,6 +409,7 @@ def report(root: Path):
             html.append(
                 f"<p>painted from the picture or its mirror: {r['painted_from_picture_%']}% of the surface</p>"
             )
+        html.append(extra)
         if r.get("note"):
             html.append(f"<p>{r['note']}</p>")
         if (base / d / "guided").is_dir():
