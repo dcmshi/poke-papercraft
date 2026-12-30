@@ -579,8 +579,11 @@ class Model:
             draw.append(np.hstack([m[:, :3] * a, m[:, 3:]]))
         return draw
 
-    def mesh(self, flames: bool = True) -> uf.Mesh:
+    def mesh(self, flames: bool = True, weld: bool = True) -> uf.Mesh:
         """The model in its pose as an unfold.Mesh: positions welded, one texture per material.
+
+        weld=False keeps every corner of every triangle, so each frame of a clip has the same
+        triangles in the same order (for playing a clip back).
 
         flames: a flame the game draws at a joint while it runs (Charmander's tail) is added as a
         flat two-sided shape cut to the flame's outline.
@@ -625,11 +628,11 @@ class Model:
                     if bone >= 0:
                         p = draw[bone][:, :3] @ p + draw[bone][:, 3]
                     p = p * self.root_scale
-                    k = tuple(np.round(p, 3))
+                    k = tuple(np.round(p, 3)) if weld else (len(pos),)
                     face.append(index.setdefault(k, len(pos)))
                     if face[-1] == len(pos):
                         pos.append(p)
-                if len(set(face)) == 3:
+                if len(set(face)) == 3 or not weld:
                     faces.append(face)
                     uvs.append(np.array([(v[3] * us, v[4] * vs) for v in tri]))
                     mats.append(slot)

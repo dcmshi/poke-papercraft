@@ -397,3 +397,21 @@ def test_a_paper_thin_sheet_gets_a_back_of_its_own():
     )  # a closed pocket
     assert np.allclose(sorted(set(thick.verts[:, 2].round(6))), [-0.1, 0.0])  # the back sits behind the front
     assert len(jp.weld(thick, 1e-9).faces) == 12 and len(jp.weld(mesh, 1e-9).faces) == 0  # a flap is dropped
+
+
+def test_unwelded_mesh_keeps_every_corner():
+    import numpy as np
+
+    import stadium
+
+    model = stadium.Model.__new__(stadium.Model)
+    corner = lambda x, y: (x, y, 0, 0, 0, -1, bytes([200, 100, 50, 255]))  # noqa: E731
+    model.prims = {(-1, -1, None, 1.0, 1.0): {"tris": [[corner(0, 0), corner(1, 0), corner(0, 1)],
+                                                       [corner(0, 0), corner(0, 0), corner(1, 1)]]}}  # fmt: skip
+    model.bones, model.clip, model.frame, model.callbacks = [], None, 0, []
+    model.tex_recs, model.tluts, model.root_scale, model.d = [], [], (1.0, 1.0, 1.0), b""
+    assert len(model.mesh().faces) == 1  # the triangle with a repeated corner is dropped when welding
+    loose = model.mesh(weld=False)
+    assert (
+        len(loose.faces) == 2 and len(loose.verts) == 6 and np.array_equal(loose.faces.ravel(), np.arange(6))
+    )

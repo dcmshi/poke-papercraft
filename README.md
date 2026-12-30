@@ -248,6 +248,14 @@ can be posed at any frame of one:
     uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 4 --pose-sheet     # six frames of its idle, numbered
     uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 4 --pose idle --frame 24 --unfold --blender blender
 
+To choose a frame, play the animation first:
+
+    uv run python -I scripts/pose_viewer.py stadium2.z64 out/poses --dex 4 152 155     # add --clips all for every animation
+
+`out/poses/NNN_poses.html` plays the idle while the model turns: pause, step with the arrow keys
+or drag the slider, and the command for unfolding the frame on show is under the model. It reads
+only the model, so it takes a second or two a species.
+
 `--pose` takes `idle`, `entrance`, `faint`, `hit`, `asleep`, or an animation's number. A flame
 the game only draws while it runs (Charmander's tail) is added as a flat two-sided shape cut to
 the outline of the game's flame picture. Each run also writes `NNN_sides.png`, the model from four
