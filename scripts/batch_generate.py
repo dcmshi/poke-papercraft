@@ -5,8 +5,8 @@
     uv run python -I scripts/batch_generate.py post ROOT --dex 1 4 7 --comfy-output DIR --blender EXE
     uv run python -I scripts/batch_generate.py report ROOT
 
-prepare downloads each species' official artwork (PokeAPI sprites), puts it on a plain grey
-background in ComfyUI's input folder and writes one vertex-colour graph per species.
+prepare downloads each species' official artwork (PokeAPI sprites), puts it on a plain background
+(a colour far from the subject's own) in ComfyUI's input folder and writes one vertex-colour graph per species.
 post finds each species' GLB under --comfy-output (newest file named papercraft_<dex>_*.glb),
 reduces it to the designer's triangle count, colours it from the artwork, unfolds it, and measures
 it against the designer's own model of that species: net properties side by side, and how close
@@ -67,6 +67,19 @@ def designer_mesh(root: Path, row: dict):
     raise FileNotFoundError(f"{row['pdo']} in {row['pack']}")
 
 
+def plain_background(im: Image.Image) -> tuple[int, int, int]:
+    """A plain colour far from every colour of the subject, so background removal can tell them apart
+    (a grey-purple subject on mid grey came back as a flat card with the picture on it)."""
+    px = np.asarray(im.convert("RGBA")).reshape(-1, 4).astype(float)
+    subject = px[px[:, 3] > 128][::7, :3]
+    choices = [(255, 255, 255), (128, 128, 128), (0, 0, 0), (0, 160, 70), (230, 60, 200), (40, 110, 230)]
+    if not len(subject):
+        return choices[0]
+    # distance to the nearest tenth of the subject's pixels, so one stray colour does not decide
+    score = [np.percentile(np.linalg.norm(subject - np.array(c), axis=1), 10) for c in choices]
+    return choices[int(np.argmax(score))]
+
+
 def prepare(root: Path, dex: list[int], comfy_input: Path):
     graph = json.loads((root / "comfy" / "trellis2_vertex_colour_image_to_3d_api.json").read_text("utf-8"))
     for d in dex:
@@ -77,7 +90,7 @@ def prepare(root: Path, dex: list[int], comfy_input: Path):
             with urllib.request.urlopen(ARTWORK.format(d), timeout=60) as r:
                 art.write_bytes(r.read())
         im = Image.open(art).convert("RGBA")
-        bg = Image.new("RGBA", im.size, (128, 128, 128, 255))
+        bg = Image.new("RGBA", im.size, (*plain_background(im), 255))
         bg.alpha_composite(im)
         name = f"papercraft_{d:03d}.png"
         comfy_input.mkdir(parents=True, exist_ok=True)
@@ -150,6 +163,14 @@ def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
                 (folder / f"{glbs[-1].stem}_lowpoly.{ext}").replace(folder / f"model_lowpoly.{ext}")
             tmp.unlink(missing_ok=True)
         mesh = uf.mesh_from_obj(low, folder / "model_lowpoly.png")
+        dims = np.ptp(mesh.verts, axis=0)
+        if dims.min() < 0.08 * dims.max():  # the 3D model drew the picture on a flat card
+            failed = {"dex": d, "failed": "the 3D model returned a flat card, not a solid shape"}
+            if row:
+                failed["designer_model"] = {"title": row["title"], "triangles": row["triangles"]}
+            (folder / "compare.json").write_text(json.dumps(failed, indent=1), "utf-8")
+            print(d, "FAILED:", failed["failed"])
+            continue
         picture = Image.open(folder / "artwork.png")
         mask = pv.subject_mask(picture)
         rgb = np.asarray(picture.convert("RGB"))
@@ -195,13 +216,17 @@ def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
 
 def report(root: Path):
     base = root / "out" / "batch"
-    rows = [json.loads(p.read_text("utf-8")) for p in sorted(base.glob("*/compare.json"))]
+    every = [json.loads(p.read_text("utf-8")) for p in sorted(base.glob("*/compare.json"))]
+    rows = [r for r in every if "failed" not in r]
     keys = ["pieces", "tri per piece (median)", "cuts closing a piece on itself %", "closure gap mm (simulated assembly)",
             "build: largest plug (edges)", "cut rate at 60-180 deg %", "cut rate at 0-10 deg %"]  # fmt: skip
     html = ["<!doctype html><meta charset='utf-8'><title>Generated against designer</title>",
             "<style>body{font:14px system-ui;margin:20px}td,th{padding:4px 10px;text-align:right}"
             "iframe{width:420px;height:330px;border:1px solid #ccc}img{height:150px}h2{margin-top:36px}</style>",
-            "<h1>Generated models against the designers'</h1>"]  # fmt: skip
+            "<h1>Generated models against the designers'</h1>",
+            f"<p>{len(rows)} of {len(every)} species generated a usable shape. For each: the artwork, the artwork "
+            "beside the painted model from the camera angle found, then the generated model (left) and the "
+            "designer's (right), both of which turn and can be dragged.</p>"]  # fmt: skip
     both = [r for r in rows if "designer" in r]
     if both:
         html.append(
@@ -228,6 +253,11 @@ def report(root: Path):
             html.append(f"<iframe src='{d}/designer/model_viewer.html'></iframe>")
         html.append(f"<p>colour distance to the artwork: {r['colour distance to the artwork']}; "
                     f"painted from the picture or its mirror: {r['painted_from_picture_%']}% of the surface</p>")  # fmt: skip
+    for r in every:
+        if "failed" in r:
+            d = f"{r['dex']:03d}"
+            html.append(f"<h2>#{r['dex']} &mdash; {r.get('designer_model', {}).get('title', '')}: not generated</h2>"
+                        f"<div><img src='{d}/artwork.png'></div><p>{r['failed']}</p>")  # fmt: skip
     (base / "report.html").write_text("\n".join(html), "utf-8")
     print("wrote", base / "report.html", "for", len(rows), "species")
 

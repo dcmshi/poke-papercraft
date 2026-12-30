@@ -237,6 +237,72 @@ def translate_colours(
     return table[nearest[key[todo]]].astype(np.float32)
 
 
+def soften(texture: np.ndarray, used: np.ndarray, radius: float = 6.0) -> np.ndarray:
+    """The texture blurred within its islands (empty texels do not darken their neighbours)."""
+    w = Image.fromarray((used * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius))
+    w = np.maximum(np.asarray(w).astype(np.float32) / 255, 1e-3)
+    held = texture.astype(np.float32) * used[..., None]
+    blur = np.asarray(Image.fromarray(held.astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius)))
+    return np.clip(blur / w[..., None], 0, 255).astype(np.uint8)
+
+
+def same_colour(a: np.ndarray, b: np.ndarray) -> bool:
+    """Two picture colours that are one flat colour: close, or the same hue a little lighter or darker
+    (the artist's shading, which has no place on a surface the picture does not light)."""
+    if np.linalg.norm(a - b) < 50:
+        return True
+    la, lb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if min(la, lb) < 1:
+        return False
+    angle = math.degrees(math.acos(min(1.0, float(a @ b) / (la * lb))))
+    return angle < 8 and 0.7 < la / lb < 1 / 0.7
+
+
+def main_colours(pixels: np.ndarray, most: int = 10, share: float = 0.03) -> np.ndarray:
+    """The flat colours a picture is drawn in: its commonest coarse colours, shades merged, each
+    covering at least `share` of the subject (so not the pupil of an eye or the inside of a mouth)."""
+    q = (pixels // 24).astype(int)
+    key = (q[:, 0] * 16 + q[:, 1]) * 16 + q[:, 2]
+    n = np.bincount(key, minlength=4096)
+    mean = np.stack([np.bincount(key, weights=pixels[:, c], minlength=4096) for c in range(3)], 1)
+    out: list[np.ndarray] = []
+    weight: list[float] = []
+    for k in np.argsort(-n)[:60]:
+        if n[k] < 0.002 * len(pixels):
+            break
+        c = mean[k] / n[k]
+        twin = next((i for i, o in enumerate(out) if same_colour(c, o)), None)
+        if twin is None:
+            out.append(c)
+            weight.append(float(n[k]))
+        else:
+            weight[twin] += float(n[k])
+    keep = [i for i in np.argsort(weight)[::-1][:most] if weight[i] >= share * len(pixels)] or [
+        int(np.argmax(weight))
+    ]
+    out = [out[i] for i in keep]
+    return np.array(out, np.float32)
+
+
+def flatten(texture: np.ndarray, where: np.ndarray, pixels: np.ndarray) -> np.ndarray:
+    """Colours for the texels in `where`, snapped to the picture's flat colours and despeckled.
+
+    The model's texture is mottled; the pictures are drawn in a handful of flat colours, and so
+    are the designers' models. Each texel takes the nearest of the picture's main colours, then
+    the commonest choice around it.
+    """
+    palette = main_colours(pixels)
+    if not len(palette):
+        return texture[where]
+    cols = texture[where]
+    index = np.argmin(np.linalg.norm(cols[:, None] - palette[None], axis=2), axis=1).astype(np.uint8)
+    img = np.full(where.shape, 255, np.uint8)
+    img[where] = index
+    smooth = np.asarray(Image.fromarray(img).filter(ImageFilter.ModeFilter(15)))[where]
+    index = np.where(smooth == 255, index, smooth)
+    return palette[index]
+
+
 def paint(
     mesh: uf.Mesh,
     cam: Camera,
@@ -304,7 +370,8 @@ def paint(
     # colours when there is one (guide, an image on the same UVs), else the nearest painted surface
     done, todo = (state == 1) | (state == 2), state == 3
     if guide is not None and todo.any() and (state == 1).any():
-        out[todo] = translate_colours(guide, out, state == 1, todo)
+        out[todo] = translate_colours(soften(guide, state > 0), out, state == 1, todo)
+        out[todo] = flatten(out, todo, picture[safe])
     elif todo.any() and done.any():
         res = 32
         lo = v.min(0)
@@ -333,6 +400,13 @@ def paint(
             cnt = cnt.reshape(r, 2, r, 2, r, 2).sum((1, 3, 5))
             tot = tot.reshape(r, 2, r, 2, r, 2, 3).sum((1, 3, 5))
         out[todo] = colours
+    filled = state > 0  # spread colour a little past every island, so scaled copies do not pick up black
+    for _ in range(12):
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            src = np.roll(filled, (dy, dx), (0, 1))
+            take = src & ~filled
+            out[take] = np.roll(out, (dy, dx), (0, 1))[take]
+            filled |= take
     used = max(int((state > 0).sum()), 1)
     share = {
         k: 100 * int((state == n).sum()) / used for k, n in (("picture", 1), ("mirror", 2), ("filled", 3))

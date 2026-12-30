@@ -64,7 +64,9 @@ const texs = D.textures.map(src => {
   const t = gl.createTexture(), im = new Image();
   im.onload = () => { gl.bindTexture(gl.TEXTURE_2D, t);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im);
-    gl.generateMipmap(gl.TEXTURE_2D); draw(); };
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);   // no mipmaps: they blur the
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);   // texture's empty parts into the pieces
+    draw(); };
   im.src = src; return t;
 });
 let yaw = 0.6, pitch = 0.15, zoom = 1, pieces = false, spin = true, drag = null;
@@ -126,7 +128,7 @@ window.addEventListener('resize', draw); draw(); requestAnimationFrame(tick);
 """
 
 
-def _data_url(tex, size: int = 1024) -> str:
+def _data_url(tex, size: int = 2048) -> str:
     """A texture as an embedded JPEG, resized to a power of two so it may repeat."""
     im = tex if isinstance(tex, Image.Image) else Image.fromarray(np.asarray(tex))
     buf = io.BytesIO()

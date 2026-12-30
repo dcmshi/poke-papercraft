@@ -50,6 +50,88 @@ def drop_small_islands(mesh, min_share: float) -> int:
     return len(small) if len(small) < len(islands) else 0
 
 
+def _grow(a: np.ndarray, rounds: int) -> np.ndarray:
+    """Each round, every True cell spreads to its six neighbours."""
+    for _ in range(rounds):
+        b = a.copy()
+        for axis in range(3):
+            b[tuple(slice(1, None) if i == axis else slice(None) for i in range(3))] |= a[
+                tuple(slice(None, -1) if i == axis else slice(None) for i in range(3))
+            ]
+            b[tuple(slice(None, -1) if i == axis else slice(None) for i in range(3))] |= a[
+                tuple(slice(1, None) if i == axis else slice(None) for i in range(3))
+            ]
+        a = b
+    return a
+
+
+def solid_blocks(high, low_obj, res: int = 220, close: int = 2) -> float:
+    """Replace low_obj's mesh with a solid block model of the dense mesh `high`. Returns the block size.
+
+    The dense mesh's vertices mark the surface in a grid; the marks are thickened by `close` cells
+    to seal pinholes; everything the outside cannot reach is solid; the solid is thinned back.
+    """
+    co = np.empty(len(high.vertices) * 3, np.float32)
+    high.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    lo = co.min(0)
+    cell = float((co.max(0) - lo).max()) / res
+    pad = close + 2
+    dims = np.ceil((co.max(0) - lo) / cell).astype(int) + 1 + 2 * pad
+    idx = ((co - lo) / cell).astype(np.int64) + pad
+    occ = np.zeros(dims, bool)
+    occ[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+    wall = _grow(occ, close)
+    outside = np.zeros(dims, bool)
+    for axis in range(3):  # whatever can be seen from outside along an axis, from either end
+        seen = np.maximum.accumulate(wall, axis)
+        outside |= ~seen
+        flipped = np.flip(np.maximum.accumulate(np.flip(wall, axis), axis), axis)
+        outside |= ~flipped
+    for _ in range(400):  # then round corners: the outside spreads through free cells
+        more = _grow(outside, 1) & ~wall
+        if more.sum() == outside.sum():
+            break
+        outside = more
+    solid = ~_grow(outside, close)  # thin back by what the walls were thickened
+    solid |= occ
+
+    # the faces between solid and empty cells, as quads on a shared grid of corners
+    quads = []
+    corner = np.array([[0, 0, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1]])
+    for axis in range(3):
+        for side in (0, 1):
+            other = np.roll(solid, -1 if side else 1, axis)
+            cells = np.argwhere(solid & ~other)
+            if not len(cells):
+                continue
+            c = np.roll(corner, axis, 1)  # the quad lies across `axis`
+            if side == 0:
+                c = c[::-1]
+            pts = cells[:, None, :] + c[None]
+            pts[..., axis] += side
+            quads.append(pts)
+    quads = np.concatenate(quads).reshape(-1, 3)
+    key = (quads[:, 0] * (dims[1] + 1) + quads[:, 1]) * (dims[2] + 1) + quads[:, 2]
+    uniq, inv = np.unique(key, return_inverse=True)
+    grid = np.stack([uniq // ((dims[1] + 1) * (dims[2] + 1)), uniq // (dims[2] + 1) % (dims[1] + 1),
+                     uniq % (dims[2] + 1)], 1)  # fmt: skip
+    verts = ((grid - pad) * cell + lo).astype(np.float32)
+    mesh = bpy.data.meshes.new("solid")
+    mesh.vertices.add(len(verts))
+    mesh.vertices.foreach_set("co", verts.ravel())
+    n = len(inv) // 4
+    mesh.loops.add(len(inv))
+    mesh.loops.foreach_set("vertex_index", inv.astype(np.int32))
+    mesh.polygons.add(n)
+    mesh.polygons.foreach_set("loop_start", np.arange(n, dtype=np.int32) * 4)
+    mesh.polygons.foreach_set("loop_total", np.full(n, 4, np.int32))
+    mesh.update(calc_edges=True)
+    mesh.validate()
+    low_obj.data = mesh
+    return cell
+
+
 def outer_shell(mesh) -> int:
     """Keep only the connected piece with the largest bounding box. Returns how many tunnels it has."""
     bm = bmesh.new()
@@ -239,13 +321,25 @@ def main():
     def apply(mod):
         bpy.ops.object.modifier_apply(modifier=mod.name)
 
-    if not a.no_remesh:
-        # A generated surface is often a hollow shell with pinholes. Remeshed finely, its outer and
+    if not a.no_remesh and len(high.data.vertices) >= 500_000:
+        # A generated surface is a hollow shell with pinholes: remeshed as it is, its outer and
         # inner walls stay joined through the holes and the result is riddled with tunnels that no
-        # paper model can have. So: the finest voxel size at which the outer shell has none.
+        # paper model can have. So make it solid first, then let Blender smooth the blocks away.
+        cell = solid_blocks(high.data, low)
+        m = low.modifiers.new("remesh", "REMESH")
+        m.mode = "VOXEL"
+        m.voxel_size = cell
+        apply(m)
+        m = low.modifiers.new("smooth", "SMOOTH")
+        m.factor = 0.5
+        m.iterations = 12
+        apply(m)
+        tunnels = outer_shell(low.data)
+        print(f"[lowpoly] solid shell: {len(low.data.polygons)} faces, {tunnels} tunnels")
+    elif not a.no_remesh:
         size = max(high.dimensions)
         best = None
-        for div in (340, 220, 150, 100, 70):
+        for div in (340, 220, 150, 100, 70):  # the finest voxel size whose outer shell has no tunnels
             trial = high.data.copy()
             low.data = trial
             m = low.modifiers.new("remesh", "REMESH")
