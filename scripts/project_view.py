@@ -640,6 +640,65 @@ def spread(out: np.ndarray, filled: np.ndarray, rounds: int = 12):
             filled |= take
 
 
+def render(mesh: uf.Mesh, yaw: float, pitch: float, size: int) -> Image.Image:
+    """The mesh with its textures (or flat colours) from a camera, lightly shaded, on light grey."""
+    rot = rotation(yaw, pitch)
+    v = mesh.verts @ rot.T
+    k = (size - 10) / max(float(np.ptp(mesh.verts, axis=0).max()) * 1.05, 1e-9)
+    mid = (v[:, :2].min(0) + v[:, :2].max(0)) / 2
+    px = np.stack([(v[:, 0] - mid[0]) * k + size / 2, size / 2 - (v[:, 1] - mid[1]) * k], 1)
+    ids, _ = raster(px, v[:, 2], mesh.faces, size)
+    img = np.full((size, size, 3), 235, np.uint8)
+    ys, xs = np.nonzero(ids >= 0)
+    face = ids[ys, xs]
+    t = px[mesh.faces[face]]
+    d = (t[:, 1, 1] - t[:, 2, 1]) * (t[:, 0, 0] - t[:, 2, 0]) + (t[:, 2, 0] - t[:, 1, 0]) * (
+        t[:, 0, 1] - t[:, 2, 1]
+    )
+    d = np.where(np.abs(d) < 1e-9, 1e-9, d)
+    b0 = (
+        (t[:, 1, 1] - t[:, 2, 1]) * (xs + 0.5 - t[:, 2, 0])
+        + (t[:, 2, 0] - t[:, 1, 0]) * (ys + 0.5 - t[:, 2, 1])
+    ) / d
+    b1 = (
+        (t[:, 2, 1] - t[:, 0, 1]) * (xs + 0.5 - t[:, 2, 0])
+        + (t[:, 0, 0] - t[:, 2, 0]) * (ys + 0.5 - t[:, 2, 1])
+    ) / d
+    uv = (
+        b0[:, None] * mesh.uvs[face, 0]
+        + b1[:, None] * mesh.uvs[face, 1]
+        + (1 - b0 - b1)[:, None] * mesh.uvs[face, 2]
+    )
+    col = np.array(
+        [
+            mesh.colors[m][:3] if m < len(mesh.colors) and mesh.colors[m] else (200, 200, 200)
+            for m in mesh.mats
+        ],
+        float,
+    )[face]
+    for m, tex in enumerate(mesh.textures):
+        sel = mesh.mats[face] == m
+        if tex is None or not sel.any():
+            continue
+        a = np.asarray(tex.convert("RGB") if isinstance(tex, Image.Image) else tex)
+        col[sel] = a[np.mod((uv[sel, 1] * a.shape[0]).astype(int), a.shape[0]),
+                     np.mod((uv[sel, 0] * a.shape[1]).astype(int), a.shape[1]), :3]  # fmt: skip
+    tri = v[mesh.faces[face]]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    shade = 0.7 + 0.3 * np.abs(n[:, 2]) / np.maximum(np.linalg.norm(n, axis=1), 1e-12)
+    img[ys, xs] = np.clip(col * shade[:, None], 0, 255)
+    return Image.fromarray(img)
+
+
+def turnaround(meshes: list, size: int = 300, yaws=(330, 60, 150, 240), pitch: float = 12) -> Image.Image:
+    """One row per mesh, seen from four sides."""
+    out = Image.new("RGB", (size * len(yaws), size * len(meshes)), (255, 255, 255))
+    for r, m in enumerate(meshes):
+        for c, y in enumerate(yaws):
+            out.paste(render(m, math.radians(y), math.radians(pitch), size), (c * size, r * size))
+    return out
+
+
 def pose_sheet(mesh: uf.Mesh, cam: Camera, texture: np.ndarray, picture: Image.Image) -> Image.Image:
     """The picture beside the painted mesh from the same camera."""
     rgb = face_colours(

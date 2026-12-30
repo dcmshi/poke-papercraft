@@ -204,6 +204,7 @@ def finish(root: Path, d: int, folder: Path, row: dict | None, info: dict):
     art = np.asarray(picture.convert("RGB"))[pv.subject_mask(picture)]
     mesh = uf.mesh_from_obj(low, folder / "model_painted.png")
     mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
+    pv.turnaround([uf.mesh_from_obj(low, None), mesh]).save(folder / "sheet.png")
     page = uf.PAGES["a4"]
     stats = uf.run(mesh, folder / "ours", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
     net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
@@ -387,6 +388,9 @@ def report(root: Path):
         title = r.get("designer_model", {}).get("title", "no designer model")
         html.append(f"<h2>#{r['dex']} &mdash; designer: {title}</h2><div><img src='{d}/artwork.png'> "
                     f"" + (f"<img src='{d}/model_pose.png'>" if (base / d / "model_pose.png").exists() else "") + "</div>")  # fmt: skip
+        if (base / d / "sheet.png").exists():
+            html.append(f"<div><img src='{d}/sheet.png' style='height:auto;max-width:900px'></div>"
+                        "<p>the generated model from four sides: its shape, and as painted</p>")  # fmt: skip
         html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
         if "designer" in r:
             html.append(f"<iframe src='{d}/designer/model_viewer.html'></iframe>")
