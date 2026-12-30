@@ -72,6 +72,7 @@ class Mesh:
     colors: list  # per material: (r, g, b) 0-255
     designer_fold: set = field(default_factory=set)  # edges (v1, v2) the designer kept as folds
     scale: float = 1.0  # mesh units -> mm
+    source: np.ndarray | None = None  # (m,) the triangle each was cut from, where a model was cut up
 
 
 def mesh_from_pdo(model) -> Mesh:
@@ -452,6 +453,12 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 touching[other][ia] = touching[ia][other]
         return True
 
+    if mesh.source is not None and not keep_seams:  # triangles cut from one triangle stay together
+        for e in edges:
+            if mesh.source[e.f] == mesh.source[e.g]:
+                join(e, 10**9)
+        whole = len(f) / len(np.unique(mesh.source))  # and sizes are counted in triangles as they were
+        tri_per_piece, max_faces = tri_per_piece * whole, round(max_faces * whole)
     target = 1 if keep_seams else max(1, round(len(f) / tri_per_piece))
     if keep_seams or not slit_penalty:
         for e in order:

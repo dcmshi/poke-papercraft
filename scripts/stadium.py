@@ -2,6 +2,11 @@
 
     uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 1 4 7 25        # OBJ + MTL + PNG per species
     uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 7 --unfold      # and unfold it straight away
+    uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 7 --unfold --blender EXE   # parts joined first
+
+The game builds a model from parts sunk into each other (limbs into the body, a mouth inside the
+head). With --blender the parts are made one surface first (join_parts.py): nothing hidden is
+printed, and the line where a limb meets the body is an edge with a fold or a glue tab.
 
 The game's own models are low-poly (about 700 triangles), deliberately built and textured all the
 way round, which is what a papercraft model wants. Nothing from the ROM is stored in this
@@ -186,6 +191,31 @@ def opaque(img: np.ndarray) -> np.ndarray:
             solid = solid | take
     out[..., 3] = 255
     return out
+
+
+def hold_edges(tex: Image.Image, uv: np.ndarray, axes, most: int = 4):
+    """A texture the game holds at its edge colour outside 0-1, widened to cover the triangles.
+
+    The game clamps per pixel: a triangle may reach well past the picture and shows the edge
+    colour there. Squeezing its corners into 0-1 instead would stretch the picture across it.
+    Returns (the widened texture, the coordinates to match).
+    """
+    img, uv = np.asarray(tex), uv.copy()
+    if not len(uv):
+        return tex, uv
+    for axis, on in enumerate(axes):  # 0: across (image axis 1), 1: down (image axis 0)
+        if not on:
+            continue
+        n = img.shape[1 - axis]
+        lo = int(np.clip(np.ceil(-uv[..., axis].min() * n), 0, most * n))
+        hi = int(np.clip(np.ceil((uv[..., axis].max() - 1) * n), 0, most * n))
+        pad = [(0, 0)] * 3
+        pad[1 - axis] = (lo, hi)
+        img = np.pad(img, pad, mode="edge")
+        uv[..., axis] = np.clip(
+            (uv[..., axis] * n + lo) / (n + lo + hi), 0.5 / (n + lo + hi), 1 - 0.5 / (n + lo + hi)
+        )
+    return Image.fromarray(img), uv
 
 
 def rotation_basis(r) -> np.ndarray:
@@ -402,6 +432,7 @@ class Model:
         pos, faces, uvs, mats, textures, colors = [], [], [], [], [], []
         index: dict[tuple, int] = {}
         slots: dict[tuple, tuple] = {}
+        held: dict[int, tuple] = {}  # texture slot -> which axes hold their edge colour
         for (tex, tlut, mat, scale_s, scale_t), prim in self.prims.items():
             if not prim["tris"]:
                 continue
@@ -421,12 +452,12 @@ class Model:
                     textures.append(Image.fromarray(img[..., :3].copy()))
                     colors.append(tuple(int(c) for c in img[..., :3].reshape(-1, 3).mean(0)))
                 slot, mul = slots[key]
-                clamp = (bool(smp["wrap_s"] & 2), bool(smp["wrap_t"] & 2))
+                held[slot] = (smp["wrap_s"] == 2, smp["wrap_t"] == 2)
                 us = scale_s * shift(smp["shift_s"]) * mul[0] / 32 / rec[2]
                 vs = scale_t * shift(smp["shift_t"]) * mul[1] / 32 / rec[3]
             else:  # untextured: the vertices' own colour
                 rgb = np.array([list(v[6][:3]) for tri in prim["tris"] for v in tri], float).mean(0)
-                slot, us, vs, clamp = len(textures), 0.0, 0.0, (False, False)
+                slot, us, vs = len(textures), 0.0, 0.0
                 textures.append(None)
                 colors.append(tuple(int(c) for c in rgb))
             for tri in prim["tris"]:
@@ -442,13 +473,12 @@ class Model:
                         pos.append(p)
                 if len(set(face)) == 3:
                     faces.append(face)
-                    uv = np.array([(v[3] * us, v[4] * vs) for v in tri])
-                    for axis in (0, 1):  # a clamped texture holds its edge colour; ours would wrap round
-                        if clamp[axis]:
-                            uv[:, axis] = np.clip(uv[:, axis], 0.002, 0.998)
-                    uvs.append(uv)
+                    uvs.append(np.array([(v[3] * us, v[4] * vs) for v in tri]))
                     mats.append(slot)
-        return uf.Mesh(np.array(pos), np.array(faces), np.array(uvs), np.array(mats), textures, colors)
+        uvs, mats = np.array(uvs), np.array(mats)
+        for slot, axes in held.items():
+            textures[slot], uvs[mats == slot] = hold_edges(textures[slot], uvs[mats == slot], axes)
+        return uf.Mesh(np.array(pos), np.array(faces), uvs, mats, textures, colors)
 
 
 def load(rom: bytes, dex: int) -> Model:
@@ -486,11 +516,17 @@ def main():
         "--unfold", action="store_true", help="also unfold each model (PDF, instructions, viewer)"
     )
     ap.add_argument("--height-mm", type=float, default=110.0)
+    ap.add_argument("--blender", help="Blender, to join the model's parts into one surface first")
     a = ap.parse_args()
     rom = a.rom.read_bytes()
     for d in a.dex:
         model = load(rom, d)
         mesh = model.mesh()
+        if a.blender:
+            import join_parts
+
+            mesh, info = join_parts.join(mesh, a.blender, height_mm=a.height_mm)
+            print("    joined:", info)
         name = f"{d:03d}"
         write_obj(mesh, a.out_dir / name, name)
         print(f"{d}: species {model.species}, {len(mesh.faces)} triangles, {len(model.bones)} joints, "

@@ -7,6 +7,8 @@
     (run ROOT/out/batch/<dex>/guided/guided_*_api.json in ComfyUI: an image-edit model paints grey
      renders of each model from the sides its picture does not show)
     uv run python -I scripts/batch_generate.py repaint ROOT --dex 1 4 7 --comfy-output DIR
+    uv run python -I scripts/batch_generate.py rom ROOT --dex 1 4 7 --rom stadium2.z64 --blender EXE
+    (the game's own model of each species instead: read from a ROM image you own, parts joined, unfolded)
     uv run python -I scripts/batch_generate.py report ROOT
 
 prepare downloads each species' official artwork (PokeAPI sprites), puts it on a plain background
@@ -350,9 +352,10 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
         finish(root, d, folder, designers.get(d), info)
 
 
-def from_rom(root: Path, dex: list[int], rom_path: Path):
+def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str):
     """The game's own model of each species, read from a Stadium 2 ROM image, unfolded and measured."""
     import eval_unfold as ev
+    import join_parts
     import project_view as pv
     import stadium
     import unfold as uf
@@ -360,7 +363,7 @@ def from_rom(root: Path, dex: list[int], rom_path: Path):
     rom = rom_path.read_bytes()
     for d in dex:
         folder = root / "out" / "batch" / f"{d:03d}"
-        mesh = stadium.load(rom, d).mesh()
+        mesh, joined = join_parts.join(stadium.load(rom, d).mesh(), blender)
         mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
         (folder / "rom").mkdir(parents=True, exist_ok=True)
         pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
@@ -368,7 +371,8 @@ def from_rom(root: Path, dex: list[int], rom_path: Path):
         stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
         net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
         result = {
-            "triangles": len(mesh.faces),
+            "triangles": joined["triangles as modelled"],
+            "joined": joined,
             "pages": stats["pages"],
             "metrics": ev.net_metrics(mesh, *net, tabs=True),
         }
@@ -419,7 +423,9 @@ def report(root: Path):
             m = rom["metrics"]
             html.append(f"<h3>The game's own model, read from the ROM</h3><div><img src='{d}/rom/sheet.png' "
                         f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
-                        f"<p>{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
+                        f"<p>{rom['joined']['parts before']} parts joined into one surface ({rom['joined']['hidden triangles dropped']} "
+                        f"hidden fragments dropped, {rom['joined']['holes filled']} gaps closed). "
+                        f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
                         f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
                         f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
                         f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>"
@@ -475,7 +481,7 @@ def main():
     elif a.step == "guide":
         guide(root, a.dex, a.comfy_input)
     elif a.step == "rom":
-        from_rom(root, a.dex, a.rom)
+        from_rom(root, a.dex, a.rom, a.blender)
     elif a.step == "repaint":
         repaint(root, a.dex, a.comfy_output)
     else:

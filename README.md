@@ -218,25 +218,41 @@ each), built by hand and textured all the way round, which is what a papercraft 
 what a model generated from one picture cannot match. `scripts/stadium.py` reads them from a
 Pokémon Stadium 2 (USA) ROM image **that you own** and unfolds them directly:
 
-    uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 1 4 7 25 94 --unfold
+    uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 1 4 7 25 94 --unfold --blender blender
 
 It needs no GPU and takes a few seconds a model. Nothing from the ROM is in this repository, and
 the output folder is not committed. The reader is a Python port of the Stadium 2 parser in
 TooTallNate/switch-tools (MIT), which follows Deftones565's importer and the pret/pokestadium
-decompilation. Not handled: effects the game draws at run time (Charmander's tail flame), and
-the parts are separate shells (a head, a body, limbs) that the net does not yet join to each other.
+decompilation. Not handled: effects the game draws at run time (Charmander's tail flame).
+
+The game builds a model from parts sunk into each other: Squirtle is seven closed shells (head,
+shell, tail, four limbs), and Gengar has a mouth pocket and a tongue inside its head. With
+`--blender`, `scripts/join_parts.py` makes one surface of them before unfolding:
+
+1. every triangle is cut where another passes through it (Blender's exact intersection, run by
+   `scripts/blender_cut.py`);
+2. triangles that cannot be seen from outside are dropped (from just above each one, 256
+   directions are tried; it stays if a few reach open space);
+3. the short segments this leaves along each join line are collapsed (under 4 mm at print size);
+4. slits such as a shut mouth are zipped up and any hole left is filled.
+
+The line where a limb enters the body is then an ordinary edge, folded or cut with a tab like any
+other, and nothing hidden is printed. Triangles cut from one of the model's triangles stay in one
+piece. Without `--blender` the parts are unfolded as they are.
 
 ### Many species at once
 
     uv run python -I scripts/batch_generate.py prepare . --dex 1 4 7 --comfy-input <ComfyUI>/input/3d_trial
     # run each out/batch/<dex>/graph_api.json in ComfyUI
     uv run python -I scripts/batch_generate.py post . --dex 1 4 7 --comfy-output <ComfyUI>/output --blender blender
+    uv run python -I scripts/batch_generate.py rom . --dex 1 4 7 --rom stadium2.z64 --blender blender   # optional
     uv run python -I scripts/batch_generate.py report .
 
 Fetches official artwork, and after generation reduces, colours and unfolds each species, then
 compares it with the designer's own model of that species from the archive:
 `out/batch/report.html` has net measurements side by side, how close each one's colours are to the
-artwork, and both models turning next to each other. `out/` is not committed.
+artwork, and both models turning next to each other. The `rom` step adds the game's own model of
+each species (see above) at the top of its section. `out/` is not committed.
 
 ## Development
 

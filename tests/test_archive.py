@@ -240,3 +240,80 @@ def test_rom_byte_orders_normalise_to_big_endian():
     assert stadium.to_z64(z64) == stadium.to_z64(v64) == stadium.to_z64(n64) == z64
     with pytest.raises(ValueError):
         stadium.to_z64(b"not a rom image!")
+
+
+def _box(lo, hi):
+    """A closed box as (vertices, triangles wound outward)."""
+    import numpy as np
+
+    v = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], float)
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    return v, [t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))]
+
+
+def _mesh(verts, faces):
+    import numpy as np
+
+    import unfold as uf
+
+    n = len(faces)
+    return uf.Mesh(
+        np.array(verts, float),
+        np.array(faces),
+        np.zeros((n, 3, 2)),
+        np.zeros(n, int),
+        [None],
+        [(200, 200, 200)],
+    )
+
+
+def test_a_box_inside_a_box_cannot_be_seen():
+    import numpy as np
+
+    import join_parts as jp
+
+    v1, f1 = _box((0, 0, 0), (4, 4, 4))
+    v2, f2 = _box((1, 1, 1), (2, 2, 2))
+    mesh = _mesh(np.vstack([v1, v2]), f1 + [tuple(i + 8 for i in t) for t in f2])
+    seen = jp.visible(mesh)
+    assert seen[:12].all() and not seen[12:].any()
+
+
+def test_hold_edges_widens_the_picture_and_leaves_it_unstretched():
+    import numpy as np
+    from PIL import Image
+
+    import stadium
+
+    tex = Image.fromarray(np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3))
+    uv = np.array([[[-1.0, 0.0], [2.0, 0.0], [0.5, 1.0]]])
+    wide, out = stadium.hold_edges(tex, uv, (True, False))
+    assert wide.size == (12, 4)  # one picture's width added each side, nothing added down
+    assert np.allclose(out[0, :, 0], [0.5 / 12, 1 - 0.5 / 12, 0.5])  # the middle is still the middle
+    assert np.array_equal(
+        np.asarray(wide)[:, :4], np.repeat(np.asarray(tex)[:, :1], 4, 1)
+    )  # edge colour held
+
+
+def test_a_hole_is_filled_and_a_sliver_is_given_to_its_neighbour():
+    import join_parts as jp
+
+    v, f = _box((0, 0, 0), (1, 1, 1))
+    holed, n = jp.fill_holes(_mesh(v, f[2:]))  # one square face missing
+    assert n == 1 and jp.open_edges(holed.faces) == (0, 0) and len(holed.faces) == 12
+    # a triangle with all three corners in a line, beside a real one that shares its long edge
+    flat = _mesh([[0, 0, 0], [2, 0, 0], [1, 0, 0], [1, 1, 0]], [(0, 1, 2), (1, 0, 3)])
+    mended = jp.mend_slivers(flat, 1e-6)
+    assert len(mended.faces) == 2 and all(2 in face for face in mended.faces.tolist())
+
+
+def test_pieces_cut_from_one_triangle_stay_in_one_piece():
+    import numpy as np
+
+    import unfold as uf
+
+    v, f = _box((0, 0, 0), (30, 30, 30))
+    mesh = _mesh(v, f)
+    mesh.source = np.arange(12) // 2  # each square face was one triangle, say
+    _, island, folded, _ = uf.unfold(mesh, (180, 260), 40, False)
+    assert all(island[2 * k] == island[2 * k + 1] for k in range(6))
