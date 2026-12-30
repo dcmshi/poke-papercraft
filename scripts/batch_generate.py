@@ -62,7 +62,7 @@ def designer_mesh(root: Path, row: dict):
 
     for pack in sorted((root / "archive" / "packs").rglob(row["pack"])):
         for name, data in extract_models.pdos_in(pack):
-            if name == row["pdo"]:
+            if name.replace("\\", "/").split("/")[-1] == row["pdo"].replace("\\", "/").split("/")[-1]:
                 return uf.mesh_from_pdo(pdo.parse(data))
     raise FileNotFoundError(f"{row['pdo']} in {row['pack']}")
 
@@ -157,7 +157,8 @@ def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
             mesh.verts, mesh.faces, mask, (pv.face_colours(mesh), rgb), log=lambda *_: None
         )
         cam = pv.Camera(mesh.verts, mesh.faces, yaw, pitch, mask)
-        texture, share = pv.paint(mesh, cam, rgb, mask, 2048, log=lambda *_: None)
+        guide = np.asarray(Image.open(folder / "model_lowpoly.png").convert("RGB").resize((2048, 2048)))
+        texture, share = pv.paint(mesh, cam, rgb, mask, 2048, log=lambda *_: None, guide=guide)
         Image.fromarray(texture).save(folder / "model_painted.png")
         pv.pose_sheet(mesh, cam, texture, picture).save(folder / "model_pose.png")
         mesh = uf.mesh_from_obj(low, folder / "model_painted.png")

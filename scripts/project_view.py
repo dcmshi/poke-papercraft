@@ -14,7 +14,10 @@ hues, invented markings). This takes the colours from the picture instead:
    not seen too edge-on, takes the picture's colour there.
 3. Mirror: a point the picture does not show takes the colour of its mirror image across the
    model's left-right middle, when the picture shows that.
-4. Fill the rest (the far back, the underside) from the nearest painted surface.
+4. The rest (the far back, the underside) keeps the pattern of the model's own texture (--guide),
+   with its colours translated into the picture's: wherever the picture shows the surface, both
+   colours are known for the same spot, and that pairing is applied to what it does not show.
+   Without --guide the rest is filled from the nearest painted surface.
 
 PICTURE.png has the subject on a transparent or plain background. Assumes the model stands along y
 and is roughly symmetric left to right. Writes OUT_DIR/<name>_painted.png (same UVs as LOW.obj, so
@@ -206,8 +209,43 @@ def face_colours(mesh: uf.Mesh) -> np.ndarray:
     return tex[y, x].mean(1)
 
 
+def translate_colours(
+    guide: np.ndarray, painted: np.ndarray, seen: np.ndarray, todo: np.ndarray
+) -> np.ndarray:
+    """Colours for the texels the picture does not show, from the model's own texture.
+
+    The model's texture has the right pattern on the far side (a shell, spots, a tail tip) in the
+    wrong hues. Where the picture shows the surface we have both colours for the same spot, so each
+    of the model's colours (in coarse bins) is given the average picture colour seen for it, and
+    the far side is repainted through that table.
+    """
+    step = 32
+    bins = (guide // step).astype(int)
+    key = (bins[..., 0] * 8 + bins[..., 1]) * 8 + bins[..., 2]
+    n = np.bincount(key[seen], minlength=512).astype(np.float32)
+    table = np.stack(
+        [np.bincount(key[seen], weights=painted[seen][:, c], minlength=512) for c in range(3)], 1
+    )
+    known = np.nonzero(n >= 20)[0]
+    if not len(known):
+        return guide[todo].astype(np.float32)
+    table[known] /= n[known, None]
+    centres = (
+        np.stack([np.arange(512) // 64, np.arange(512) // 8 % 8, np.arange(512) % 8], 1) * step + step / 2
+    )
+    nearest = known[np.argmin(np.linalg.norm(centres[:, None] - centres[known][None], axis=2), axis=1)]
+    return table[nearest[key[todo]]].astype(np.float32)
+
+
 def paint(
-    mesh: uf.Mesh, cam: Camera, picture: np.ndarray, mask: np.ndarray, size: int, mirror=True, log=print
+    mesh: uf.Mesh,
+    cam: Camera,
+    picture: np.ndarray,
+    mask: np.ndarray,
+    size: int,
+    mirror=True,
+    log=print,
+    guide: np.ndarray | None = None,
 ):
     """The new texture (size x size x 3, uint8) and the share of the surface painted each way."""
     v, f = mesh.verts, mesh.faces
@@ -262,9 +300,12 @@ def paint(
         state[y0 : y1 + 1, x0 : x1 + 1][inside] = kind
         where[y0 : y1 + 1, x0 : x1 + 1][inside] = p
 
-    # fill what neither the picture nor its mirror shows from the nearest painted surface
+    # what neither the picture nor its mirror shows: the model's own texture in the picture's
+    # colours when there is one (guide, an image on the same UVs), else the nearest painted surface
     done, todo = (state == 1) | (state == 2), state == 3
-    if todo.any() and done.any():
+    if guide is not None and todo.any() and (state == 1).any():
+        out[todo] = translate_colours(guide, out, state == 1, todo)
+    elif todo.any() and done.any():
         res = 32
         lo = v.min(0)
         cell = span / res * 1.0001
@@ -338,7 +379,8 @@ def main():
         guide = (face_colours(mesh), rgb) if a.guide else None
         yaw, pitch = find_camera(mesh.verts, mesh.faces, mask, guide)
     cam = Camera(mesh.verts, mesh.faces, yaw, pitch, mask)
-    texture, _ = paint(mesh, cam, rgb, mask, a.size, not a.no_mirror)
+    guide_img = np.asarray(Image.open(a.guide).convert("RGB").resize((a.size, a.size))) if a.guide else None
+    texture, _ = paint(mesh, cam, rgb, mask, a.size, not a.no_mirror, guide=guide_img)
     a.out_dir.mkdir(parents=True, exist_ok=True)
     Image.fromarray(texture).save(a.out_dir / f"{a.obj.stem}_painted.png")
     pose_sheet(mesh, cam, texture, picture).save(a.out_dir / f"{a.obj.stem}_pose.png")

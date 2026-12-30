@@ -40,7 +40,8 @@ PLUG_EDGES_OK = 16  # the designers' median is 10
 def _frame(p2, p3):
     """(O, U, V) with p3[i] = O + x_i U + y_i V for a triangle's 2D and 3D corners."""
     m = np.array([p2[1] - p2[0], p2[2] - p2[0]])
-    uv = np.linalg.solve(m, np.array([p3[1] - p3[0], p3[2] - p3[0]]))
+    # least squares, so a triangle squashed to a line (zero area) still gets a frame
+    uv = np.linalg.lstsq(m, np.array([p3[1] - p3[0], p3[2] - p3[0]]), rcond=None)[0]
     return p3[0] - p2[0][0] * uv[0] - p2[0][1] * uv[1], uv[0], uv[1]
 
 

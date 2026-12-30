@@ -50,6 +50,39 @@ def drop_small_islands(mesh, min_share: float) -> int:
     return len(small) if len(small) < len(islands) else 0
 
 
+def outer_shell(mesh) -> int:
+    """Keep only the connected piece with the largest bounding box. Returns how many tunnels it has."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.faces.ensure_lookup_table()
+    seen, islands = set(), []
+    for f in bm.faces:
+        if f.index in seen:
+            continue
+        stack, group = [f], []
+        seen.add(f.index)
+        while stack:
+            g = stack.pop()
+            group.append(g)
+            for e in g.edges:
+                for h in e.link_faces:
+                    if h.index not in seen:
+                        seen.add(h.index)
+                        stack.append(h)
+        islands.append(group)
+
+    def extent(group):
+        pts = np.array([v.co[:] for f in group[:: max(1, len(group) // 5000)] for v in f.verts])
+        return float(np.linalg.norm(np.ptp(pts, axis=0)))
+
+    keep = max(islands, key=extent)
+    bmesh.ops.delete(bm, geom=[f for g in islands if g is not keep for f in g], context="FACES")
+    euler = len(bm.verts) - len(bm.edges) + len(bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    return max(0, (2 - euler) // 2)
+
+
 def paint_from_vertex_colours(high, attr, low, img, res: int = 256, reach: int = 6, smooth: int = 2):
     """Fill img (the low mesh's UV atlas) from the high mesh's vertex colours.
 
@@ -207,13 +240,33 @@ def main():
         bpy.ops.object.modifier_apply(modifier=mod.name)
 
     if not a.no_remesh:
-        m = low.modifiers.new("remesh", "REMESH")
-        m.mode = "VOXEL"
-        m.voxel_size = height / 160
-        apply(m)
-    dropped = drop_small_islands(low.data, 0.02)
-    if dropped:
-        print(f"[lowpoly] removed {dropped} loose fragments (each under 2% of the surface)")
+        # A generated surface is often a hollow shell with pinholes. Remeshed finely, its outer and
+        # inner walls stay joined through the holes and the result is riddled with tunnels that no
+        # paper model can have. So: the finest voxel size at which the outer shell has none.
+        size = max(high.dimensions)
+        best = None
+        for div in (340, 220, 150, 100, 70):
+            trial = high.data.copy()
+            low.data = trial
+            m = low.modifiers.new("remesh", "REMESH")
+            m.mode = "VOXEL"
+            m.voxel_size = size / div
+            apply(m)
+            tunnels = outer_shell(low.data)
+            print(f"[lowpoly] shell at 1/{div} of the model's size: {tunnels} tunnels")
+            if best is None or tunnels < best[0]:
+                best = (tunnels, low.data)
+            if tunnels == 0:
+                break
+        low.data = best[1]
+        if best[0]:
+            print(
+                f"[lowpoly] WARNING: the shell still has {best[0]} tunnels; the net may not reduce or close"
+            )
+    else:
+        dropped = drop_small_islands(low.data, 0.02)
+        if dropped:
+            print(f"[lowpoly] removed {dropped} loose fragments (each under 2% of the surface)")
     m = low.modifiers.new("tri", "TRIANGULATE")
     apply(m)
     # collapse to the budget (welding short edges afterwards tears the surface, so it is not done)
