@@ -568,55 +568,35 @@ def paint_views(mesh: uf.Mesh, views: list, size: int, log=print):
     return np.clip(out, 0, 255).astype(np.uint8), share
 
 
-def match_colours(mesh: uf.Mesh, views: list, size: int = 768, reach: float = 40.0) -> list:
+def match_colours(views: list, reach: float = 40.0, pair: float = 75.0) -> list:
     """The views after the first, with their main flat colours moved onto the first's (the picture's).
 
     An image model asked to paint another side picks its own shades (a brighter blue, a yellower
-    cream). For each main colour of the painted views, the picture's average colour is taken over
-    the spots both see squarely; pixels near that painted colour move by the difference, fading
+    cream). Each main colour of the painted views is paired with the nearest main colour of the
+    picture, if one is near enough; pixels near that painted colour move by the difference, fading
     out with distance, so whites, blacks, outlines and colours the picture never shows stay put.
+    (Pairing colours spot by spot where both views see the surface was tried: at the slanted
+    angles where they overlap the picture mostly shows outlines and shading, and it darkened them.)
     """
     if len(views) < 2:
         return views
-    tol = 0.012 * float(np.ptp(mesh.verts, axis=0).max())
-    painted = np.concatenate([rgb[mask][::23, :3] for _, rgb, mask, _, _ in views[1:]])
-    mains = main_colours(painted, most=8, share=0.04)
-    n = np.zeros(len(mains))
-    total = np.zeros((len(mains), 3))
-    ref_rgb, ref_cam = views[0][1], views[0][3]
-    for _, _, _, p, normal in texels(mesh, size):
-        normals = np.repeat(normal[None], len(p), 0)
-        a, px = ref_cam.facing(p, normals, tol)
-        ia = np.clip(
-            ref_cam.picture_xy(px).round().astype(int), 0, (ref_rgb.shape[1] - 1, ref_rgb.shape[0] - 1)
-        )
-        for _, rgb, _, cam, _ in views[1:]:
-            b, px = cam.facing(p, normals, tol)
-            both = (a > 0.45) & (b > 0.45)
-            if not both.any():
-                continue
-            ib = np.clip(cam.picture_xy(px).round().astype(int), 0, (rgb.shape[1] - 1, rgb.shape[0] - 1))[
-                both
-            ]
-            theirs = rgb[ib[:, 1], ib[:, 0], :3].astype(np.float32)
-            dist = np.linalg.norm(theirs[:, None] - mains[None], axis=2)
-            k = dist.argmin(1)
-            near = dist.min(1) < reach
-            n += np.bincount(k[near], minlength=len(mains))
-            for c in range(3):
-                total[:, c] += np.bincount(
-                    k[near], weights=ref_rgb[ia[both, 1], ia[both, 0], c][near], minlength=len(mains)
-                )
-    known = n >= 200
+    ours = main_colours(views[0][1][views[0][2]][::23, :3], most=8, share=0.04)
+    theirs = main_colours(
+        np.concatenate([rgb[mask][::23, :3] for _, rgb, mask, _, _ in views[1:]]), most=8, share=0.04
+    )
+    if not len(ours) or not len(theirs):
+        return views
+    dist = np.linalg.norm(theirs[:, None] - ours[None], axis=2)
+    known = dist.min(1) < pair
     if not known.any():
         return views
-    shift = total[known] / n[known, None] - mains[known]
-    centre = mains[known]
+    centre = theirs[known]
+    shift = ours[dist.argmin(1)[known]] - centre
     out = [views[0]]
     for name, rgb, mask, cam, weight in views[1:]:
         pix = rgb[..., :3].astype(np.float32)
-        dist = np.linalg.norm(pix[..., None, :] - centre, axis=-1)  # (h, w, colours)
-        w = np.exp(-((dist / reach) ** 2))
+        d = np.linalg.norm(pix[..., None, :] - centre, axis=-1)  # (h, w, colours)
+        w = np.exp(-((d / reach) ** 2))
         w = w * (w >= w.max(-1, keepdims=True))  # only the nearest main colour pulls
         moved = np.clip(pix + (w[..., None] * shift).sum(-2), 0, 255).astype(np.uint8)
         out.append((name, moved, mask, cam, weight))

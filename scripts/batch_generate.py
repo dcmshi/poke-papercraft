@@ -341,7 +341,7 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
                 (f"painted {SIDES[int(turn)]}", np.asarray(picture), mask, cam, 1.2 if turn == "0" else 1.0)
             )
         if not from_views:
-            views = pv.match_colours(mesh, views)
+            views = pv.match_colours(views)
         texture, share = pv.paint_views(mesh, views, 2048, log=lambda *_: None)
         Image.fromarray(texture).save(folder / "model_painted.png")
         info = {"painted_from_%": share, "camera_deg": known.get("camera_deg"),
@@ -386,12 +386,24 @@ def report(root: Path):
         d = f"{r['dex']:03d}"
         title = r.get("designer_model", {}).get("title", "no designer model")
         html.append(f"<h2>#{r['dex']} &mdash; designer: {title}</h2><div><img src='{d}/artwork.png'> "
-                    f"<img src='{d}/model_pose.png'></div>")  # fmt: skip
+                    f"" + (f"<img src='{d}/model_pose.png'>" if (base / d / "model_pose.png").exists() else "") + "</div>")  # fmt: skip
         html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
         if "designer" in r:
             html.append(f"<iframe src='{d}/designer/model_viewer.html'></iframe>")
-        html.append(f"<p>colour distance to the artwork: {r['colour distance to the artwork']}; "
-                    f"painted from the picture or its mirror: {r['painted_from_picture_%']}% of the surface</p>")  # fmt: skip
+        how = r.get("painted_from_%")
+        if how:
+            html.append(
+                "<p>surface painted from: " + ", ".join(f"{k} {v:.0f}%" for k, v in how.items()) + "</p>"
+            )
+        else:
+            html.append(
+                f"<p>painted from the picture or its mirror: {r['painted_from_picture_%']}% of the surface</p>"
+            )
+        if r.get("note"):
+            html.append(f"<p>{r['note']}</p>")
+        if (base / d / "guided").is_dir():
+            html.append("<div>" + "".join(f"<img src='{d}/guided/{p.name}'> " for p in sorted((base / d / "guided").glob("painted_*.png"))) + "</div>"
+                        "<p>the sides the picture does not show, as an image model painted grey renders of this model</p>")  # fmt: skip
     for r in every:
         if "failed" in r:
             d = f"{r['dex']:03d}"
