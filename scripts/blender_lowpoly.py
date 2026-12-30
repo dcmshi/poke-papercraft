@@ -281,6 +281,9 @@ def main():
     ap.add_argument("--height-mm", type=float, default=170.0)
     ap.add_argument("--min-edge-mm", type=float, default=5.0)
     ap.add_argument("--texture", type=int, default=2048)
+    ap.add_argument(
+        "--colour-from", type=Path, help="take the colours from this textured GLB of the same model"
+    )
     ap.add_argument("--shell-out", type=Path, help="also write the dense solid shell here (OBJ)")
     ap.add_argument("--symmetry", action="store_true", help="force left/right symmetry while reducing")
     ap.add_argument("--no-remesh", action="store_true", help="skip the voxel remesh (input is already clean)")
@@ -418,6 +421,35 @@ def main():
     bake.cage_extrusion = height * 0.03
     bake.max_ray_distance = height * 0.08
     bake.margin = 8
+    if a.colour_from:
+        # colours from another file of the same model (a textured copy made by a texturing model):
+        # brought to the same place and size as the shape, then baked across
+        before = set(bpy.context.scene.objects)
+        bpy.ops.import_scene.gltf(filepath=str(a.colour_from))
+        parts = [o for o in bpy.context.scene.objects if o not in before and o.type == "MESH"]
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in parts:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = parts[0]
+        if len(parts) > 1:
+            bpy.ops.object.join()
+        src = bpy.context.view_layer.objects.active
+        bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+        def box(o):
+            co = np.empty(len(o.data.vertices) * 3, np.float32)
+            o.data.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            return co.min(0), co.max(0)
+
+        (lo_s, hi_s), (lo_h, hi_h) = box(src), box(high)
+        k = float((hi_h - lo_h).max() / max((hi_s - lo_s).max(), 1e-9))
+        src.scale = (k, k, k)
+        src.location = tuple(float(x) for x in (lo_h + hi_h) / 2 - k * (lo_s + hi_s) / 2)
+        bpy.ops.object.transform_apply(location=True, rotation=False, scale=True)
+        print(f"[lowpoly] colour from {a.colour_from.name} (scaled x{k:.3f} to fit the shape)")
+        high = src
     bpy.ops.object.select_all(action="DESELECT")
     high.select_set(True)
     low.select_set(True)
