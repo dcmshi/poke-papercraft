@@ -19,6 +19,12 @@ hues, invented markings). This takes the colours from the picture instead:
    colours are known for the same spot, and that pairing is applied to what it does not show.
    Without --guide the rest is filled from the nearest painted surface.
 
+The best way found to colour what the picture does not show: render the mesh itself in plain grey
+from the far side (--clay YAW,PITCH), have an image-edit model that knows the subject paint that
+grey model "in the character's colours, keeping the exact outline" (comfy/qwen_paint_grey_model_api.json),
+and give the painted view back with its camera: --view front=PICTURE.png --view back=PAINTED.png@YAW,PITCH.
+Because it was painted over the mesh's own outline it lands back exactly.
+
 With --view front=F.png --view left=L.png --view back=B.png --view right=R.png (views of the
 subject from four sides, such as a multiple-angles image model draws from the one picture) each
 face is painted from the view that sees it best. That recovers what one picture cannot show (the
@@ -59,7 +65,23 @@ def subject_mask(img: Image.Image, tolerance: int = 24) -> np.ndarray:
     if (rgba[..., 3] < 250).any():
         return rgba[..., 3] > 128
     corner = rgba[0, 0, :3]
-    return np.abs(rgba[..., :3] - corner).max(-1) > tolerance
+    plain = np.abs(rgba[..., :3] - corner).max(-1) <= tolerance
+    # only background that reaches the picture's edge: white teeth on a white page stay subject
+    seed = Image.fromarray((plain * 255).astype(np.uint8)).copy()  # a copy: fromarray images are read-only
+    h, w = plain.shape
+    for x, y in (
+        (0, 0),
+        (w - 1, 0),
+        (0, h - 1),
+        (w - 1, h - 1),
+        (w // 2, 0),
+        (w // 2, h - 1),
+        (0, h // 2),
+        (w - 1, h // 2),
+    ):
+        if plain[y, x]:
+            ImageDraw.floodfill(seed, (x, y), 128)
+    return np.asarray(seed) != 128
 
 
 def fit_square(mask: np.ndarray, size: int) -> np.ndarray:
@@ -86,6 +108,48 @@ def outline(view_xy: np.ndarray, faces: np.ndarray, size: int) -> np.ndarray:
     for tri in faces:
         d.polygon([tuple(p[i]) for i in tri], fill=1)
     return np.asarray(img)
+
+
+def clay(mesh: uf.Mesh, yaw: float, pitch: float, size: int = 1024) -> Image.Image:
+    """The mesh as plain grey clay, smoothly shaded, on white, seen from (yaw, pitch) in radians.
+
+    For asking an image-edit model to paint a side the picture does not show: it colours this
+    very outline, so its picture lands back on the mesh exactly (see paint_views).
+    """
+    rot = rotation(yaw, pitch)
+    v = mesh.verts @ rot.T
+    tri = mesh.verts[mesh.faces]
+    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    vn = np.zeros_like(mesh.verts)
+    for k in range(3):
+        np.add.at(vn, mesh.faces[:, k], fn)
+    vn = (vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)) @ rot.T
+    lo, hi = v[:, :2].min(0), v[:, :2].max(0)
+    k = 0.8 * size / max(float((hi - lo).max()), 1e-9)
+    mid = (lo + hi) / 2
+    px = np.stack([(v[:, 0] - mid[0]) * k + size / 2, size / 2 - (v[:, 1] - mid[1]) * k], 1)
+    ids, _ = raster(px, v[:, 2], mesh.faces, size)
+    img = np.full((size, size, 3), 255, np.uint8)
+    ys, xs = np.nonzero(ids >= 0)
+    t = px[mesh.faces[ids[ys, xs]]]  # (n, 3, 2): the corners of the face under each pixel
+    d = (t[:, 1, 1] - t[:, 2, 1]) * (t[:, 0, 0] - t[:, 2, 0]) + (t[:, 2, 0] - t[:, 1, 0]) * (
+        t[:, 0, 1] - t[:, 2, 1]
+    )
+    d = np.where(np.abs(d) < 1e-9, 1e-9, d)
+    b0 = (
+        (t[:, 1, 1] - t[:, 2, 1]) * (xs + 0.5 - t[:, 2, 0])
+        + (t[:, 2, 0] - t[:, 1, 0]) * (ys + 0.5 - t[:, 2, 1])
+    ) / d
+    b1 = (
+        (t[:, 2, 1] - t[:, 0, 1]) * (xs + 0.5 - t[:, 2, 0])
+        + (t[:, 0, 0] - t[:, 2, 0]) * (ys + 0.5 - t[:, 2, 1])
+    ) / d
+    n = vn[mesh.faces[ids[ys, xs]]]
+    nn = b0[:, None] * n[:, 0] + b1[:, None] * n[:, 1] + (1 - b0 - b1)[:, None] * n[:, 2]
+    nn /= np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-12)
+    light = np.array([0.3, 0.5, 0.8]) / np.linalg.norm([0.3, 0.5, 0.8])
+    img[ys, xs] = (110 + 120 * np.clip(nn @ light, 0, 1))[:, None]
+    return Image.fromarray(img)
 
 
 def raster(px: np.ndarray, depth: np.ndarray, faces: np.ndarray, size: int):
@@ -504,6 +568,61 @@ def paint_views(mesh: uf.Mesh, views: list, size: int, log=print):
     return np.clip(out, 0, 255).astype(np.uint8), share
 
 
+def match_colours(mesh: uf.Mesh, views: list, size: int = 768, reach: float = 40.0) -> list:
+    """The views after the first, with their main flat colours moved onto the first's (the picture's).
+
+    An image model asked to paint another side picks its own shades (a brighter blue, a yellower
+    cream). For each main colour of the painted views, the picture's average colour is taken over
+    the spots both see squarely; pixels near that painted colour move by the difference, fading
+    out with distance, so whites, blacks, outlines and colours the picture never shows stay put.
+    """
+    if len(views) < 2:
+        return views
+    tol = 0.012 * float(np.ptp(mesh.verts, axis=0).max())
+    painted = np.concatenate([rgb[mask][::23, :3] for _, rgb, mask, _, _ in views[1:]])
+    mains = main_colours(painted, most=8, share=0.04)
+    n = np.zeros(len(mains))
+    total = np.zeros((len(mains), 3))
+    ref_rgb, ref_cam = views[0][1], views[0][3]
+    for _, _, _, p, normal in texels(mesh, size):
+        normals = np.repeat(normal[None], len(p), 0)
+        a, px = ref_cam.facing(p, normals, tol)
+        ia = np.clip(
+            ref_cam.picture_xy(px).round().astype(int), 0, (ref_rgb.shape[1] - 1, ref_rgb.shape[0] - 1)
+        )
+        for _, rgb, _, cam, _ in views[1:]:
+            b, px = cam.facing(p, normals, tol)
+            both = (a > 0.45) & (b > 0.45)
+            if not both.any():
+                continue
+            ib = np.clip(cam.picture_xy(px).round().astype(int), 0, (rgb.shape[1] - 1, rgb.shape[0] - 1))[
+                both
+            ]
+            theirs = rgb[ib[:, 1], ib[:, 0], :3].astype(np.float32)
+            dist = np.linalg.norm(theirs[:, None] - mains[None], axis=2)
+            k = dist.argmin(1)
+            near = dist.min(1) < reach
+            n += np.bincount(k[near], minlength=len(mains))
+            for c in range(3):
+                total[:, c] += np.bincount(
+                    k[near], weights=ref_rgb[ia[both, 1], ia[both, 0], c][near], minlength=len(mains)
+                )
+    known = n >= 200
+    if not known.any():
+        return views
+    shift = total[known] / n[known, None] - mains[known]
+    centre = mains[known]
+    out = [views[0]]
+    for name, rgb, mask, cam, weight in views[1:]:
+        pix = rgb[..., :3].astype(np.float32)
+        dist = np.linalg.norm(pix[..., None, :] - centre, axis=-1)  # (h, w, colours)
+        w = np.exp(-((dist / reach) ** 2))
+        w = w * (w >= w.max(-1, keepdims=True))  # only the nearest main colour pulls
+        moved = np.clip(pix + (w[..., None] * shift).sum(-2), 0, 255).astype(np.uint8)
+        out.append((name, moved, mask, cam, weight))
+    return out
+
+
 def nearest_fill(mesh: uf.Mesh, where, out, done, todo, res: int = 32) -> np.ndarray:
     """Colours for the texels in `todo` from the nearest painted surface (coarser and coarser grids)."""
     lo = mesh.verts.min(0)
@@ -571,9 +690,13 @@ def several_views(a):
     views = []
     for item in a.view:
         side, _, path = item.partition("=")
+        path, _, at = path.partition("@")
         picture = Image.open(path)
         mask = subject_mask(picture)
-        yaw, pitch = find_camera(mesh.verts, mesh.faces, mask, yaws=SIDE_YAWS[side], log=lambda *_: None)
+        if at:  # the camera is known: the view was painted over a clay render made from it
+            yaw, pitch = (math.radians(float(x)) for x in at.split(","))
+        else:
+            yaw, pitch = find_camera(mesh.verts, mesh.faces, mask, yaws=SIDE_YAWS[side], log=lambda *_: None)
         print(
             f"{side}: camera yaw {round(math.degrees(yaw)) % 360} deg, pitch {round(math.degrees(pitch))} deg"
         )
@@ -596,10 +719,22 @@ def main():
     ap.add_argument("--view", action="append", default=[], metavar="SIDE=PNG",
                     help="paint from several pictures instead: front=, left=, back=, right= (PICTURE is then "
                          "ignored unless given as front=). 'left' shows the subject's left side.")  # fmt: skip
+    ap.add_argument("--clay", metavar="YAW,PITCH", action="append", default=[],
+                    help="write OUT_DIR/<name>_clay_<yaw>.png, the mesh in plain grey from that camera (degrees), "
+                         "for an image-edit model to paint; give the result back as --view NAME=PNG@YAW,PITCH")  # fmt: skip
     ap.add_argument("--no-mirror", action="store_true", help="the subject is not symmetric left to right")
     ap.add_argument("--size", type=int, default=2048, help="texture size in pixels")
     a = ap.parse_args()
 
+    if a.clay:
+        mesh = uf.mesh_from_obj(a.obj, None)
+        a.out_dir.mkdir(parents=True, exist_ok=True)
+        for item in a.clay:
+            yaw, pitch = (float(x) for x in item.split(","))
+            out = a.out_dir / f"{a.obj.stem}_clay_{round(yaw) % 360}.png"
+            clay(mesh, math.radians(yaw), math.radians(pitch)).save(out)
+            print("wrote", out)
+        return None
     if a.view:
         return several_views(a)
     mesh = uf.mesh_from_obj(a.obj, a.guide)

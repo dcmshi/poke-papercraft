@@ -3,6 +3,10 @@
     uv run python -I scripts/batch_generate.py prepare ROOT --dex 1 4 7 --comfy-input DIR
     (run the graphs it wrote, ROOT/out/batch/<dex>/graph_api.json, in ComfyUI)
     uv run python -I scripts/batch_generate.py post ROOT --dex 1 4 7 --comfy-output DIR --blender EXE
+    uv run python -I scripts/batch_generate.py guide ROOT --dex 1 4 7 --comfy-input DIR
+    (run ROOT/out/batch/<dex>/guided/guided_*_api.json in ComfyUI: an image-edit model paints grey
+     renders of each model from the sides its picture does not show)
+    uv run python -I scripts/batch_generate.py repaint ROOT --dex 1 4 7 --comfy-output DIR
     uv run python -I scripts/batch_generate.py report ROOT
 
 prepare downloads each species' official artwork (PokeAPI sprites), puts it on a plain background
@@ -141,7 +145,6 @@ def surface_colours(mesh) -> np.ndarray:
 def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
     import project_view as pv
 
-    import eval_unfold as ev
     import unfold as uf
 
     designers = designer_rows(root)
@@ -182,36 +185,172 @@ def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
         texture, share = pv.paint(mesh, cam, rgb, mask, 2048, log=lambda *_: None, guide=guide)
         Image.fromarray(texture).save(folder / "model_painted.png")
         pv.pose_sheet(mesh, cam, texture, picture).save(folder / "model_pose.png")
-        mesh = uf.mesh_from_obj(low, folder / "model_painted.png")
-        mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
-        page = uf.PAGES["a4"]
-        stats = uf.run(mesh, folder / "ours", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
-        net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
-        result: dict = {"dex": d, "ours": ev.net_metrics(mesh, *net, tabs=True), "pages": stats["pages"],
-                  "camera_deg": [round(float(np.degrees(yaw))), round(float(np.degrees(pitch)))],
-                  "painted_from_picture_%": round(share["picture"] + share["mirror"], 1)}  # fmt: skip
-        art = rgb[np.asarray(Image.fromarray(mask))]
-        result["colour distance to the artwork"] = {
-            "model's own texture": round(palette_distance(surface_colours(uf.mesh_from_obj(low, folder / "model_lowpoly.png")), art), 1),
-            "painted from the artwork": round(palette_distance(surface_colours(mesh), art), 1),
-        }  # fmt: skip
-        if row:
-            dmesh = designer_mesh(root, row)
-            dpage = tuple(row["page_size"])
-            dnet = uf.unfold(dmesh, (dpage[0] - 30, dpage[1] - 30), 10**9, True)
-            result["designer"] = ev.net_metrics(dmesh, *dnet)
-            result["designer_model"] = {
-                "title": row["title"],
-                "triangles": row["triangles"],
-                "pages": row["pages"],
-            }
-            result["colour distance to the artwork"]["designer's model"] = round(
-                palette_distance(surface_colours(dmesh), art), 1
-            )
+        finish(root, d, folder, row, {
+            "camera_deg": [round(float(np.degrees(yaw))), round(float(np.degrees(pitch)))],
+            "painted_from_picture_%": round(share["picture"] + share["mirror"], 1),
+        })  # fmt: skip
+
+
+def finish(root: Path, d: int, folder: Path, row: dict | None, info: dict):
+    """Unfold folder/model_lowpoly.obj with model_painted.png, measure it against the designer's model
+    and write compare.json (info = what is known about how it was painted)."""
+    import project_view as pv
+
+    import eval_unfold as ev
+    import unfold as uf
+
+    low = folder / "model_lowpoly.obj"
+    picture = Image.open(folder / "artwork.png")
+    art = np.asarray(picture.convert("RGB"))[pv.subject_mask(picture)]
+    mesh = uf.mesh_from_obj(low, folder / "model_painted.png")
+    mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
+    page = uf.PAGES["a4"]
+    stats = uf.run(mesh, folder / "ours", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
+    net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
+    result: dict = {"dex": d, "ours": ev.net_metrics(mesh, *net, tabs=True), "pages": stats["pages"], **info}
+    result["colour distance to the artwork"] = {
+        "painted from the artwork": round(palette_distance(surface_colours(mesh), art), 1)
+    }
+    if (folder / "model_lowpoly.png").exists():
+        own = uf.mesh_from_obj(low, folder / "model_lowpoly.png")
+        result["colour distance to the artwork"]["model's own texture"] = round(
+            palette_distance(surface_colours(own), art), 1
+        )
+    if row:
+        dmesh = designer_mesh(root, row)
+        dpage = tuple(row["page_size"])
+        dnet = uf.unfold(dmesh, (dpage[0] - 30, dpage[1] - 30), 10**9, True)
+        result["designer"] = ev.net_metrics(dmesh, *dnet)
+        result["designer_model"] = {
+            "title": row["title"],
+            "triangles": row["triangles"],
+            "pages": row["pages"],
+        }
+        result["colour distance to the artwork"]["designer's model"] = round(
+            palette_distance(surface_colours(dmesh), art), 1
+        )
+        if not (folder / "designer" / "model_viewer.html").exists():
             uf.run(dmesh, folder / "designer", "model", dpage, 10.0, 10**9, 5.0, 100, True)
-        (folder / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
-        print(d, "done:", result["colour distance to the artwork"], "pieces", result["ours"]["pieces"],
-              "vs", result.get("designer", {}).get("pieces"))  # fmt: skip
+    (folder / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
+    print(d, "done:", result["colour distance to the artwork"], "pieces", result["ours"]["pieces"],
+          "vs", result.get("designer", {}).get("pieces"))  # fmt: skip
+
+
+SIDES = {0: "the front", 90: "one side", 180: "behind", 270: "the other side"}
+
+
+def guide(root: Path, dex: list[int], comfy_input: Path):
+    """Grey renders of each model from the sides its picture does not show, and one graph per render
+    asking an image-edit model to paint it in the character's colours (see project_view.clay)."""
+    import project_view as pv
+
+    import unfold as uf
+
+    template = json.loads((root / "comfy" / "qwen_paint_grey_model_api.json").read_text("utf-8"))
+    for d in dex:
+        folder = root / "out" / "batch" / f"{d:03d}"
+        out = folder / "guided"
+        out.mkdir(parents=True, exist_ok=True)
+        known = (
+            json.loads((folder / "compare.json").read_text("utf-8"))
+            if (folder / "compare.json").exists()
+            else {}
+        )
+        mv = sorted((folder / "mv").glob("*_lowpoly.obj"))
+        if mv and "camera_deg" not in known:  # shape built from generated views: paint every side
+            mesh, base, turns = uf.mesh_from_obj(mv[0], None), 0, (0, 90, 180, 270)
+        else:
+            mesh, base, turns = (
+                uf.mesh_from_obj(folder / "model_lowpoly.obj", None),
+                known["camera_deg"][0],
+                (180, 90, 270),
+            )
+        im = Image.open(folder / "artwork.png").convert("RGBA")
+        white = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        white.alpha_composite(im)
+        comfy_input.mkdir(parents=True, exist_ok=True)
+        white.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS).save(
+            comfy_input / f"papercraft_{d:03d}_white.png"
+        )
+        cameras = {}
+        for turn in turns:
+            yaw = (base + turn) % 360
+            cameras[str(turn)] = [yaw, 8]
+            render = pv.clay(mesh, np.radians(yaw), np.radians(8))
+            render.save(out / f"clay_{turn}.png")
+            render.save(comfy_input / f"papercraft_{d:03d}_clay_{turn}.png")
+            g = json.loads(json.dumps(template))
+            g["10"]["inputs"]["image"] = f"{comfy_input.name}/papercraft_{d:03d}_white.png"
+            g["12"]["inputs"]["image"] = f"{comfy_input.name}/papercraft_{d:03d}_clay_{turn}.png"
+            g["6"]["inputs"]["prompt"] = g["6"]["inputs"]["prompt"].replace(
+                "seen from behind", f"seen from {SIDES[turn]}"
+            )
+            g["9"]["inputs"]["filename_prefix"] = f"papercraft_{d:03d}_guided_{turn}"
+            (out / f"guided_{turn}_api.json").write_text(json.dumps(g, indent=1), "utf-8")
+        (out / "cameras.json").write_text(json.dumps(cameras), "utf-8")
+        print("guide", d, cameras)
+
+
+def repaint(root: Path, dex: list[int], comfy_output: Path):
+    """Paint each model from its picture plus the painted grey renders, unfold and measure it again."""
+    import project_view as pv
+
+    import unfold as uf
+
+    designers = designer_rows(root)
+    for d in dex:
+        folder = root / "out" / "batch" / f"{d:03d}"
+        cameras = json.loads((folder / "guided" / "cameras.json").read_text("utf-8"))
+        known = (
+            json.loads((folder / "compare.json").read_text("utf-8"))
+            if (folder / "compare.json").exists()
+            else {}
+        )
+        from_views = "0" in cameras
+        if from_views:  # the shape came from generated views: it replaces the failed single-picture one
+            src = sorted((folder / "mv").glob("*_lowpoly.obj"))[0]
+            (folder / "model_lowpoly.obj").write_bytes(src.read_bytes())
+            (folder / "model_lowpoly.png").unlink(missing_ok=True)
+        mesh = uf.mesh_from_obj(folder / "model_lowpoly.obj", None)
+        views = []
+        if not from_views:
+            picture = Image.open(folder / "artwork.png")
+            mask = pv.subject_mask(picture)
+            yaw, pitch = (np.radians(x) for x in known["camera_deg"])
+            views.append(
+                (
+                    "picture",
+                    np.asarray(picture.convert("RGB")),
+                    mask,
+                    pv.Camera(mesh.verts, mesh.faces, yaw, pitch, mask),
+                    1.3,
+                )
+            )
+        for turn, (yaw, pitch) in cameras.items():
+            found = sorted(
+                comfy_output.rglob(f"papercraft_{d:03d}_guided_{turn}_*.png"), key=lambda p: p.stat().st_mtime
+            )
+            if not found:
+                print(d, "no painted view for turn", turn)
+                continue
+            picture = Image.open(found[-1]).convert("RGB")
+            picture.save(folder / "guided" / f"painted_{turn}.png")
+            mask = pv.subject_mask(picture)
+            cam = pv.Camera(mesh.verts, mesh.faces, np.radians(yaw), np.radians(pitch), mask)
+            views.append(
+                (f"painted {SIDES[int(turn)]}", np.asarray(picture), mask, cam, 1.2 if turn == "0" else 1.0)
+            )
+        if not from_views:
+            views = pv.match_colours(mesh, views)
+        texture, share = pv.paint_views(mesh, views, 2048, log=lambda *_: None)
+        Image.fromarray(texture).save(folder / "model_painted.png")
+        info = {"painted_from_%": share, "camera_deg": known.get("camera_deg"),
+                "painted_from_picture_%": share.get("picture", 0.0)}  # fmt: skip
+        if from_views:
+            info["note"] = (
+                "single-picture generation gave a flat card; this shape was built from four generated views"
+            )
+        finish(root, d, folder, designers.get(d), info)
 
 
 def report(root: Path):
@@ -264,7 +403,7 @@ def report(root: Path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["prepare", "post", "report"])
+    ap.add_argument("step", choices=["prepare", "post", "guide", "repaint", "report"])
     ap.add_argument("root", type=Path)
     ap.add_argument("--dex", type=int, nargs="+", default=[])
     ap.add_argument("--comfy-input", type=Path)
@@ -276,6 +415,10 @@ def main():
         prepare(root, a.dex, a.comfy_input)
     elif a.step == "post":
         post(root, a.dex, a.comfy_output, a.blender)
+    elif a.step == "guide":
+        guide(root, a.dex, a.comfy_input)
+    elif a.step == "repaint":
+        repaint(root, a.dex, a.comfy_output)
     else:
         report(root)
 

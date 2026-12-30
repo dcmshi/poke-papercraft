@@ -92,6 +92,20 @@ for what it does not, and fills the rest from nearby. `out/model_lowpoly_pose.pn
 beside the painted model to check the match. Then unfold `out/model_lowpoly.obj` with
 `--texture out/model_lowpoly_painted.png`.
 
+**What the picture does not show: paint the model itself.** The best result here. Render the
+low-poly model in plain grey from each side the picture misses, and have an image-edit model that
+knows the subject paint that grey model (`comfy/qwen_paint_grey_model_api.json`: Qwen Image 2.1,
+image 1 the picture, image 2 the grey render). It colours the model's own outline, so the painted
+view lands back on the model exactly, with the far eye, the pattern on the back and the rest in
+place:
+
+    uv run python -I scripts/project_view.py out/model_lowpoly.obj - out --clay 146,8          # grey render from yaw 146, pitch 8
+    # paint it in ComfyUI, then give every view with its camera (the picture's camera is printed by the single-picture run)
+    uv run python -I scripts/project_view.py out/model_lowpoly.obj - out --view front=picture.png@326,0 --view back=painted.png@146,8
+
+`batch_generate.py guide` and `repaint` do this for a list of species, and move the painted views'
+main colours onto the picture's so the sides match.
+
 **Views from four sides.** A multiple-angles image model (here Qwen Image 2.1 with a
 multiple-angles LoRA, prompts like `<mva> back view, eye-level`) can draw the subject from the
 front, side and back from the one picture; mirror the left view for the right. Those views can
