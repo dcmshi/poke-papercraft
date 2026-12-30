@@ -154,7 +154,8 @@ def test_angle_scale_turns_the_fold_angle_down_in_the_ranking():
     import unfold as uf
 
     mesh = _cube()
-    model = {"mean": [0.0] * 14, "std": [1.0] * 14, "coef": [5.0] + [0.0] * 3 + [1.0] + [0.0] * 9}
+    n = len(uf.FEATURES)
+    model = {"mean": [0.0] * n, "std": [1.0] * n, "coef": [5.0] + [0.0] * 3 + [1.0] + [0.0] * (n - 5)}
     cut = {}
     for scale in (1.0, 0.0):
         _, _, folded, edges = uf.unfold(mesh, (190, 277), 40, False, tri_per_piece=6.0, seam_model=model,
@@ -181,8 +182,9 @@ def test_tree_scores_walk_each_tree_to_a_leaf():
     }
     x = np.array([[0.5, 9.0], [0.6, 2.0], [0.6, 2.1]])
     assert uf.tree_scores(trees, x).tolist() == [101.25, 110.25, 120.25]
-    model = {"mean": [0.0] * 14, "std": [1.0] * 14, "coef": [2.0] + [0.0] * 13}
-    feats = np.zeros((1, 14))
+    n = len(uf.FEATURES)
+    model = {"mean": [0.0] * n, "std": [1.0] * n, "coef": [2.0] + [0.0] * (n - 1)}
+    feats = np.zeros((1, n))
     feats[0, 0] = 3.0
     assert uf.seam_scores(model, feats, 1.0)[0] == 6.0
     assert uf.seam_scores(model, feats, 0.5)[0] == 3.0  # half of the fold-angle term taken off

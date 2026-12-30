@@ -80,7 +80,19 @@ This is the route the end-to-end test here used. Two things to know:
 - Do not put ComfyUI's `DecimateMesh` in front of it to get a smaller file: its output is torn
   (open and three-way edges) and will not reduce to a clean low-poly shell in step 2.
 
-**If you have a shape but no colour**, colour it after step 2 from the front picture:
+**The texture model's colours are its own guess** and can be far from the picture (on the test
+here: red ruffs, a pale face and green specks on a brown, cream-faced subject). After step 2, take
+the colours from the picture instead:
+
+    uv run python -I scripts/project_view.py out/model_lowpoly.obj picture.png out --guide out/model_lowpoly.png
+
+It finds the camera angle the picture was drawn from (by outline, with the model's own texture
+deciding between a view and its mirror twin), paints what the picture shows, takes the mirror side
+for what it does not, and fills the rest from nearby. `out/model_lowpoly_pose.png` shows the picture
+beside the painted model to check the match. Then unfold `out/model_lowpoly.obj` with
+`--texture out/model_lowpoly_painted.png`.
+
+**If you have a shape but no colour at all** and the picture is a straight front view:
 
     uv run python -I scripts/project_front.py out/model_lowpoly.obj front.png out
 
@@ -141,29 +153,50 @@ the pieces that have to plug a hole with nothing left open to reach through.
 ### How the cuts are chosen, and how good they are
 
 Each edge is ranked by how likely a designer would be to cut it, by gradient-boosted trees
-(`scripts/seam_model.json`) fitted to the designers' own cut and fold choices in the archive, from
-14 measurements of the edge (fold angle, valley or mountain, length, curvature, colour boundary and
-so on). Fitting needs scikit-learn; unfolding does not.
+(`scripts/seam_model.json`) fitted to the designers' own cut and fold choices in the archive. The
+trees see 32 measurements: 14 of the edge itself (fold angle, valley or mountain, length,
+curvature, colour boundary and so on) and 18 of what surrounds it (the folds meeting at each end,
+whether a crease carries straight on, the other edges of its two faces, where its angle ranks in
+the mesh). Fitting needs scikit-learn; unfolding does not.
+
+Two things a builder dislikes are then steered away from: cutting an edge under 5 mm, and leaving
+slits inside a piece (`SHORT_PENALTY`, `SLIT_PENALTY` in `unfold.py`).
 
     uv run --group fit python -I scripts/fit_seam_model.py .   # 5-fold cross-validation over all models, then the final fit
     uv run python -I scripts/eval_unfold.py . --n 60  # designer's net vs automatic net of the same mesh
 
 Cross-validated on 629 models (868,000 edges), scoring each model only with a fit that never saw
-it: the ranking separates cut from fold edges with AUC 0.86 (0.70 using the fold angle alone; 0.81
-for a plain logistic fit), and 68% of the automatic cuts are cuts the designer also made (36% would
-be chance, hand-written rules reach 60%).
+it: the ranking separates cut from fold edges with AUC 0.88, and 70% of the automatic cuts are cuts
+the designer also made (36% would be chance). How that was reached, same folds throughout:
 
-Ranked strictly, the unfolder still spends too many cuts on sharp edges (73% of edges folded over
-60 degrees, where the designers cut 65%), so a quarter of the fold-angle term is taken off
-(`ANGLE_SCALE` in `unfold.py`). Cut rates by fold angle then follow the designers' within a few
-points, as do piece count, piece size and compactness.
+| Ranking | AUC | Cuts shared with the designer |
+|---|---|---|
+| Fold angle alone | 0.70 | |
+| Hand-written rules | | 60% |
+| Logistic fit, 14 measurements | 0.81 | 63% |
+| Boosted trees, 14 measurements | 0.86 | 68% |
+| Boosted trees, 32 measurements, with the penalties | 0.88 | 70% |
 
-Two unfoldings of one mesh can both be good, so the third of cuts that differ is not an error
-count. On 60 archive models the cuts only the unfolder makes are no more often on the face than the
-ones only the designer makes (11% each) and sit on similar folds; they are more often on edges
-under 5 mm (14% against 7%) and more often slits inside a piece (54% against 46%). Whether a net
-can be built is checked separately, by folding it up: the automatic nets close as tightly as the
-designers' (0.05 mm against 0.04 mm) with the same hardest closing piece (10 edges).
+On 60 archive models the automatic nets match the designers' medians for piece count, piece size
+and compactness, and leave fewer slits (26% of cuts against 34%). They still cut sharp folds more
+often (72% of edges folded over 60 degrees against 63%) and flat ones less (15% against 19%), and
+their hardest closing piece has 12 edges to close where the designers' has 10.
+
+Two unfoldings of one mesh can both be good, so the cuts that differ are not an error count.
+Whether a net can be built is checked separately, by folding it up: the automatic nets close as
+tightly as the designers' (0.05 mm against 0.04 mm).
+
+### Many species at once
+
+    uv run python -I scripts/batch_generate.py prepare . --dex 1 4 7 --comfy-input <ComfyUI>/input/3d_trial
+    # run each out/batch/<dex>/graph_api.json in ComfyUI
+    uv run python -I scripts/batch_generate.py post . --dex 1 4 7 --comfy-output <ComfyUI>/output --blender blender
+    uv run python -I scripts/batch_generate.py report .
+
+Fetches official artwork, and after generation reduces, colours and unfolds each species, then
+compares it with the designer's own model of that species from the archive:
+`out/batch/report.html` has net measurements side by side, how close each one's colours are to the
+artwork, and both models turning next to each other. `out/` is not committed.
 
 ## Development
 

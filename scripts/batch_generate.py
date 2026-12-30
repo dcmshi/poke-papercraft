@@ -1,0 +1,254 @@
+"""Run the whole pipeline over a list of species and compare the result with the designers' models.
+
+    uv run python -I scripts/batch_generate.py prepare ROOT --dex 1 4 7 --comfy-input DIR
+    (run the graphs it wrote, ROOT/out/batch/<dex>/graph_api.json, in ComfyUI)
+    uv run python -I scripts/batch_generate.py post ROOT --dex 1 4 7 --comfy-output DIR --blender EXE
+    uv run python -I scripts/batch_generate.py report ROOT
+
+prepare downloads each species' official artwork (PokeAPI sprites), puts it on a plain grey
+background in ComfyUI's input folder and writes one vertex-colour graph per species.
+post finds each species' GLB under --comfy-output (newest file named papercraft_<dex>_*.glb),
+reduces it to the designer's triangle count, colours it from the artwork, unfolds it, and measures
+it against the designer's own model of that species: net properties side by side, and how close
+the colours are. report writes ROOT/out/batch/report.html with both models turning side by side.
+
+Everything lands under ROOT/out/batch/, which git ignores.
+"""
+
+import argparse
+import io
+import json
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+ARTWORK = (
+    "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/{}.png"
+)
+
+
+def designer_rows(root: Path) -> dict[int, dict]:
+    """dex -> the dataset row of one designer mesh: a standard model of that species alone, the
+    one nearest 630 triangles (the archive's Medium)."""
+    catalog = json.loads((root / "data" / "catalog.json").read_text("utf-8"))
+    index = json.loads((root / "dataset" / "index.json").read_text("utf-8"))
+    kind = {m["id"]: m for m in catalog["models"]}
+    out: dict[int, dict] = {}
+    for r in index["meshes"]:
+        m = kind.get(r["model_id"])
+        dex = m.get("dex") if m else None
+        dex = dex[0] if isinstance(dex, list) and len(dex) == 1 else dex
+        if not m or r["role"] != "model" or m.get("kind") != "standard" or not isinstance(dex, int):
+            continue
+        if not 150 <= r["triangles"] <= 2000 or r["parts"] <= 3:
+            continue
+        if dex not in out or abs(r["triangles"] - 630) < abs(out[dex]["triangles"] - 630):
+            out[dex] = r
+    return out
+
+
+def designer_mesh(root: Path, row: dict):
+    """The designer's mesh with its textures, read from the PDO in the archive pack."""
+    import extract_models
+
+    import pdo
+    import unfold as uf
+
+    for pack in sorted((root / "archive" / "packs").rglob(row["pack"])):
+        for name, data in extract_models.pdos_in(pack):
+            if name == row["pdo"]:
+                return uf.mesh_from_pdo(pdo.parse(data))
+    raise FileNotFoundError(f"{row['pdo']} in {row['pack']}")
+
+
+def prepare(root: Path, dex: list[int], comfy_input: Path):
+    graph = json.loads((root / "comfy" / "trellis2_vertex_colour_image_to_3d_api.json").read_text("utf-8"))
+    for d in dex:
+        folder = root / "out" / "batch" / f"{d:03d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        art = folder / "artwork.png"
+        if not art.exists():
+            with urllib.request.urlopen(ARTWORK.format(d), timeout=60) as r:
+                art.write_bytes(r.read())
+        im = Image.open(art).convert("RGBA")
+        bg = Image.new("RGBA", im.size, (128, 128, 128, 255))
+        bg.alpha_composite(im)
+        name = f"papercraft_{d:03d}.png"
+        comfy_input.mkdir(parents=True, exist_ok=True)
+        bg.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS).save(comfy_input / name)
+        g = json.loads(json.dumps(graph))
+        g["1"]["inputs"]["image"] = f"{comfy_input.name}/{name}"
+        g["38"]["inputs"]["filename_prefix"] = f"papercraft_{d:03d}"
+        (folder / "graph_api.json").write_text(json.dumps(g, indent=1), "utf-8")
+        print("prepared", d)
+
+
+def palette_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """How far apart two sets of colours are: mean distance (0-255 units) from each colour of one
+    to the nearest of the other, both ways, on coarse colour histograms."""
+
+    def main_colours(px):
+        q = (px // 24).astype(int)
+        keys, counts = np.unique(q[:, 0] * 10000 + q[:, 1] * 100 + q[:, 2], return_counts=True)
+        keep = counts >= 0.01 * len(px)
+        cols = np.stack([keys[keep] // 10000, keys[keep] // 100 % 100, keys[keep] % 100], 1) * 24 + 12
+        return cols.astype(float), counts[keep] / counts[keep].sum()
+
+    (ca, wa), (cb, wb) = main_colours(a), main_colours(b)
+    d = np.linalg.norm(ca[:, None] - cb[None], axis=2)
+    return float(((d.min(1) * wa).sum() + (d.min(0) * wb).sum()) / 2)
+
+
+def surface_colours(mesh) -> np.ndarray:
+    """Colours of a mesh's surface, one sample per face corner region, weighted by nothing (n,3)."""
+    import project_view as pv
+
+    out = []
+    for mat in np.unique(mesh.mats):
+        sel = mesh.mats == mat
+        tex = mesh.textures[mat] if mat < len(mesh.textures) else None
+        if tex is None:
+            out.append(np.repeat(np.array([mesh.colors[mat][:3]], float), int(sel.sum()), 0))
+            continue
+        import unfold as uf
+
+        sub = uf.Mesh(
+            mesh.verts, mesh.faces[sel], mesh.uvs[sel], np.zeros(int(sel.sum()), int), [tex], [None]
+        )
+        out.append(pv.face_colours(sub))
+    return np.concatenate(out)
+
+
+def post(root: Path, dex: list[int], comfy_output: Path, blender: str):
+    import project_view as pv
+
+    import eval_unfold as ev
+    import unfold as uf
+
+    designers = designer_rows(root)
+    for d in dex:
+        folder = root / "out" / "batch" / f"{d:03d}"
+        glbs = sorted(comfy_output.rglob(f"papercraft_{d:03d}_*.glb"), key=lambda p: p.stat().st_mtime)
+        if not glbs:
+            print(d, "no GLB yet")
+            continue
+        row = designers.get(d)
+        faces = row["triangles"] if row else 630
+        low = folder / "model_lowpoly.obj"
+        if not low.exists():
+            tmp = folder / "model.glb"
+            cmd = [blender, "-b", "-P", str(HERE / "blender_lowpoly.py"), "--", str(glbs[-1]), str(folder),
+                   "--faces", str(faces), "--height-mm", "110"]  # fmt: skip
+            subprocess.run(cmd, check=True, capture_output=True)
+            for ext in ("obj", "png"):
+                (folder / f"{glbs[-1].stem}_lowpoly.{ext}").replace(folder / f"model_lowpoly.{ext}")
+            tmp.unlink(missing_ok=True)
+        mesh = uf.mesh_from_obj(low, folder / "model_lowpoly.png")
+        picture = Image.open(folder / "artwork.png")
+        mask = pv.subject_mask(picture)
+        rgb = np.asarray(picture.convert("RGB"))
+        yaw, pitch = pv.find_camera(
+            mesh.verts, mesh.faces, mask, (pv.face_colours(mesh), rgb), log=lambda *_: None
+        )
+        cam = pv.Camera(mesh.verts, mesh.faces, yaw, pitch, mask)
+        texture, share = pv.paint(mesh, cam, rgb, mask, 2048, log=lambda *_: None)
+        Image.fromarray(texture).save(folder / "model_painted.png")
+        pv.pose_sheet(mesh, cam, texture, picture).save(folder / "model_pose.png")
+        mesh = uf.mesh_from_obj(low, folder / "model_painted.png")
+        mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
+        page = uf.PAGES["a4"]
+        stats = uf.run(mesh, folder / "ours", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
+        net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
+        result: dict = {"dex": d, "ours": ev.net_metrics(mesh, *net, tabs=True), "pages": stats["pages"],
+                  "camera_deg": [round(float(np.degrees(yaw))), round(float(np.degrees(pitch)))],
+                  "painted_from_picture_%": round(share["picture"] + share["mirror"], 1)}  # fmt: skip
+        art = rgb[np.asarray(Image.fromarray(mask))]
+        result["colour distance to the artwork"] = {
+            "model's own texture": round(palette_distance(surface_colours(uf.mesh_from_obj(low, folder / "model_lowpoly.png")), art), 1),
+            "painted from the artwork": round(palette_distance(surface_colours(mesh), art), 1),
+        }  # fmt: skip
+        if row:
+            dmesh = designer_mesh(root, row)
+            dpage = tuple(row["page_size"])
+            dnet = uf.unfold(dmesh, (dpage[0] - 30, dpage[1] - 30), 10**9, True)
+            result["designer"] = ev.net_metrics(dmesh, *dnet)
+            result["designer_model"] = {
+                "title": row["title"],
+                "triangles": row["triangles"],
+                "pages": row["pages"],
+            }
+            result["colour distance to the artwork"]["designer's model"] = round(
+                palette_distance(surface_colours(dmesh), art), 1
+            )
+            uf.run(dmesh, folder / "designer", "model", dpage, 10.0, 10**9, 5.0, 100, True)
+        (folder / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
+        print(d, "done:", result["colour distance to the artwork"], "pieces", result["ours"]["pieces"],
+              "vs", result.get("designer", {}).get("pieces"))  # fmt: skip
+
+
+def report(root: Path):
+    base = root / "out" / "batch"
+    rows = [json.loads(p.read_text("utf-8")) for p in sorted(base.glob("*/compare.json"))]
+    keys = ["pieces", "tri per piece (median)", "cuts closing a piece on itself %", "closure gap mm (simulated assembly)",
+            "build: largest plug (edges)", "cut rate at 60-180 deg %", "cut rate at 0-10 deg %"]  # fmt: skip
+    html = ["<!doctype html><meta charset='utf-8'><title>Generated against designer</title>",
+            "<style>body{font:14px system-ui;margin:20px}td,th{padding:4px 10px;text-align:right}"
+            "iframe{width:420px;height:330px;border:1px solid #ccc}img{height:150px}h2{margin-top:36px}</style>",
+            "<h1>Generated models against the designers'</h1>"]  # fmt: skip
+    both = [r for r in rows if "designer" in r]
+    if both:
+        html.append(
+            "<h2>Medians over the species with a designer model</h2><table><tr><th></th><th>designer</th><th>generated</th></tr>"
+        )
+        for k in keys:
+            html.append(f"<tr><th>{k}</th><td>{np.nanmedian([r['designer'][k] for r in both]):.2f}</td>"
+                        f"<td>{np.nanmedian([r['ours'][k] for r in both]):.2f}</td></tr>")  # fmt: skip
+        html.append("</table>")
+    names = ["model's own texture", "painted from the artwork", "designer's model"]
+    html.append("<h2>Colour distance to the artwork (0 = same main colours)</h2><table><tr><th>median</th>")
+    html += [
+        f"<td>{n}: {np.median([r['colour distance to the artwork'][n] for r in rows if n in r['colour distance to the artwork']]):.1f}</td>"
+        for n in names
+    ]
+    html.append("</tr></table>")
+    for r in rows:
+        d = f"{r['dex']:03d}"
+        title = r.get("designer_model", {}).get("title", "no designer model")
+        html.append(f"<h2>#{r['dex']} &mdash; designer: {title}</h2><div><img src='{d}/artwork.png'> "
+                    f"<img src='{d}/model_pose.png'></div>")  # fmt: skip
+        html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
+        if "designer" in r:
+            html.append(f"<iframe src='{d}/designer/model_viewer.html'></iframe>")
+        html.append(f"<p>colour distance to the artwork: {r['colour distance to the artwork']}; "
+                    f"painted from the picture or its mirror: {r['painted_from_picture_%']}% of the surface</p>")  # fmt: skip
+    (base / "report.html").write_text("\n".join(html), "utf-8")
+    print("wrote", base / "report.html", "for", len(rows), "species")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("step", choices=["prepare", "post", "report"])
+    ap.add_argument("root", type=Path)
+    ap.add_argument("--dex", type=int, nargs="+", default=[])
+    ap.add_argument("--comfy-input", type=Path)
+    ap.add_argument("--comfy-output", type=Path)
+    ap.add_argument("--blender", default="blender")
+    a = ap.parse_args()
+    root = a.root.resolve()
+    if a.step == "prepare":
+        prepare(root, a.dex, a.comfy_input)
+    elif a.step == "post":
+        post(root, a.dex, a.comfy_output, a.blender)
+    else:
+        report(root)
+
+
+if __name__ == "__main__":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
+    main()

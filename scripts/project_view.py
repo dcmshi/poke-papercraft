@@ -1,0 +1,350 @@
+"""Colour a low-poly mesh from the picture it was made from, seen from whatever angle it was drawn.
+
+    uv run python -I scripts/project_view.py LOW.obj PICTURE.png OUT_DIR [--guide LOW.png]
+                                             [--yaw DEG --pitch DEG] [--no-mirror]
+
+The texture an image-to-3D model paints is its own guess and can be far from the picture (wrong
+hues, invented markings). This takes the colours from the picture instead:
+
+1. Find the camera. The mesh's outline is compared with the subject's outline in the picture over
+   a sweep of turn (yaw) and tilt (pitch). An outline cannot tell a view from its mirror twin on
+   the far side, so the best few are also compared in light and dark with the mesh as the model
+   painted it (--guide, the texture from blender_lowpoly.py). --yaw/--pitch set the camera by hand.
+2. Paint what the picture shows: every point of the surface that is visible from that camera, and
+   not seen too edge-on, takes the picture's colour there.
+3. Mirror: a point the picture does not show takes the colour of its mirror image across the
+   model's left-right middle, when the picture shows that.
+4. Fill the rest (the far back, the underside) from the nearest painted surface.
+
+PICTURE.png has the subject on a transparent or plain background. Assumes the model stands along y
+and is roughly symmetric left to right. Writes OUT_DIR/<name>_painted.png (same UVs as LOW.obj, so
+unfold with LOW.obj and this texture) and <name>_pose.png, the picture beside the painted model
+from the camera found, to check the match.
+"""
+
+import argparse
+import io
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import unfold as uf  # noqa: E402
+
+RENDER = 768  # pixels across the depth render used for visibility
+FACING = 0.25  # cosine below which a surface is too edge-on to take colour from the picture
+
+
+def rotation(yaw: float, pitch: float) -> np.ndarray:
+    """Model to view: x right, y up, z towards the viewer. Yaw turns about y, then pitch tilts about x."""
+    cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+    return np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+
+
+def subject_mask(img: Image.Image, tolerance: int = 24) -> np.ndarray:
+    """True where the picture shows the subject: by alpha if it has any, else by the corner colour."""
+    rgba = np.asarray(img.convert("RGBA")).astype(int)
+    if (rgba[..., 3] < 250).any():
+        return rgba[..., 3] > 128
+    corner = rgba[0, 0, :3]
+    return np.abs(rgba[..., :3] - corner).max(-1) > tolerance
+
+
+def fit_square(mask: np.ndarray, size: int) -> np.ndarray:
+    """The mask's bounding box, scaled evenly to fit a size x size square, centred."""
+    ys, xs = np.nonzero(mask)
+    crop = Image.fromarray(mask[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1])
+    k = (size - 2) / max(crop.size)
+    crop = crop.resize(
+        (max(1, round(crop.width * k)), max(1, round(crop.height * k))), Image.Resampling.NEAREST
+    )
+    out = Image.new("1", (size, size))
+    out.paste(crop, ((size - crop.width) // 2, (size - crop.height) // 2))
+    return np.asarray(out)
+
+
+def outline(view_xy: np.ndarray, faces: np.ndarray, size: int) -> np.ndarray:
+    """Filled outline of the mesh from projected vertices, fitted to a square like fit_square()."""
+    lo, hi = view_xy.min(0), view_xy.max(0)
+    k = (size - 2) / max(float((hi - lo).max()), 1e-9)
+    p = (view_xy - (lo + hi) / 2) * k
+    p = np.stack([p[:, 0] + size / 2, size / 2 - p[:, 1]], 1)
+    img = Image.new("1", (size, size))
+    d = ImageDraw.Draw(img)
+    for tri in faces:
+        d.polygon([tuple(p[i]) for i in tri], fill=1)
+    return np.asarray(img)
+
+
+def raster(px: np.ndarray, depth: np.ndarray, faces: np.ndarray, size: int):
+    """Depth render. px (n,2) pixel positions, depth (n,) larger = nearer. Returns (face id, depth) images."""
+    ids = np.full((size, size), -1, int)
+    zbuf = np.full((size, size), -np.inf)
+    for i, tri in enumerate(faces):
+        t, z = px[tri], depth[tri]
+        x0, y0 = np.maximum(np.floor(t.min(0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(t.max(0)).astype(int), size - 1)
+        d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
+        if abs(d) < 1e-9 or x1 < x0 or y1 < y0:
+            continue
+        xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        b0 = ((t[1, 1] - t[2, 1]) * (xs - t[2, 0]) + (t[2, 0] - t[1, 0]) * (ys - t[2, 1])) / d
+        b1 = ((t[2, 1] - t[0, 1]) * (xs - t[2, 0]) + (t[0, 0] - t[2, 0]) * (ys - t[2, 1])) / d
+        b2 = 1 - b0 - b1
+        zz = b0 * z[0] + b1 * z[1] + b2 * z[2]
+        view_z, view_i = zbuf[y0 : y1 + 1, x0 : x1 + 1], ids[y0 : y1 + 1, x0 : x1 + 1]
+        hit = (b0 >= -1e-6) & (b1 >= -1e-6) & (b2 >= -1e-6) & (zz > view_z)
+        view_z[hit] = zz[hit]
+        view_i[hit] = i
+    return ids, zbuf
+
+
+class Camera:
+    """An orthographic view of the mesh, with its depth render and the mapping onto the picture."""
+
+    def __init__(self, verts, faces, yaw, pitch, mask):
+        self.rot = rotation(yaw, pitch)
+        v = verts @ self.rot.T
+        lo, hi = v[:, :2].min(0), v[:, :2].max(0)
+        self.k = (RENDER - 8) / max(float((hi - lo).max()), 1e-9)
+        self.mid = (lo + hi) / 2
+        self.ids, self.zbuf = raster(self.pixels(v), v[:, 2], faces, RENDER)
+        ys, xs = np.nonzero(self.ids >= 0)
+        my, mx = np.nonzero(mask)
+        # the mesh's outline box onto the subject's outline box in the picture
+        self.sx = (mx.max() - mx.min()) / max(xs.max() - xs.min(), 1), mx.min() - xs.min()
+        self.sy = (my.max() - my.min()) / max(ys.max() - ys.min(), 1), my.min() - ys.min()
+        self.box = (xs.min(), ys.min())
+
+    def pixels(self, view: np.ndarray) -> np.ndarray:
+        return np.stack([(view[:, 0] - self.mid[0]) * self.k + RENDER / 2,
+                         RENDER / 2 - (view[:, 1] - self.mid[1]) * self.k], 1)  # fmt: skip
+
+    def picture_xy(self, px: np.ndarray) -> np.ndarray:
+        return np.stack([(px[:, 0] - self.box[0]) * self.sx[0] + self.box[0] + self.sx[1],
+                         (px[:, 1] - self.box[1]) * self.sy[0] + self.box[1] + self.sy[1]], 1)  # fmt: skip
+
+    def sees(self, points: np.ndarray, normals: np.ndarray, tol: float):
+        """(visible and well faced, pixel in the render) for surface points with their normals."""
+        v = points @ self.rot.T
+        px = self.pixels(v)
+        ix = np.clip(px.astype(int), 0, RENDER - 1)
+        front = v[:, 2] >= self.zbuf[ix[:, 1], ix[:, 0]] - tol
+        return front & ((normals @ self.rot.T)[:, 2] > FACING), px
+
+
+def find_camera(verts, faces, mask, guide=None, log=print):
+    """(yaw, pitch) in radians whose outline best matches the picture's; guide = (face colours, picture)."""
+    target = fit_square(mask, 96)
+
+    def iou(yaw, pitch):
+        m = outline((verts @ rotation(yaw, pitch).T)[:, :2], faces, 96)
+        return float((m & target).sum() / max((m | target).sum(), 1))
+
+    grid = [
+        (iou(math.radians(y), math.radians(p)), y, p) for y in range(0, 360, 10) for p in range(-10, 41, 10)
+    ]
+    grid.sort(reverse=True)
+    picks = []
+    for s, y, p in grid:  # the best few that are not near-duplicates of a better one
+        if all(min(abs(y - q[1]), 360 - abs(y - q[1])) >= 30 for q in picks):
+            picks.append((s, y, p))
+        if len(picks) == 4:
+            break
+    refined = []
+    for _, y, p in picks:
+        best = max((iou(math.radians(y + dy), math.radians(p + dp)), y + dy, p + dp)
+                   for dy in range(-8, 9, 2) for dp in range(-6, 7, 2))  # fmt: skip
+        refined.append(best)
+    refined = [r for r in refined if r[0] >= 0.9 * max(x[0] for x in refined)]
+    if guide is not None and len(refined) > 1:
+        face_rgb, picture = guide
+        scored = []
+        for s, y, p in refined:
+            cam = Camera(verts, faces, math.radians(y), math.radians(p), mask)
+            scored.append((light_match(cam, face_rgb, picture, mask), s, y, p))
+            log(
+                f"  yaw {y:4d} pitch {p:3d}: outline match {s:.3f}, light and dark match {scored[-1][0]:+.3f}"
+            )
+        _, s, y, p = max(scored)
+    else:
+        s, y, p = max(refined)
+    log(f"camera: yaw {y} deg, pitch {p} deg (outline match {s:.3f})")
+    return math.radians(y), math.radians(p)
+
+
+def light_match(cam: Camera, face_rgb: np.ndarray, picture: np.ndarray, mask: np.ndarray) -> float:
+    """Correlation of brightness between the guide-coloured render and the picture, both blurred small."""
+    ys, xs = np.nonzero(cam.ids >= 0)
+    px = np.stack([xs, ys], 1).astype(float)
+    pic = np.clip(cam.picture_xy(px).round().astype(int), 0, (picture.shape[1] - 1, picture.shape[0] - 1))
+    inside = mask[pic[:, 1], pic[:, 0]]
+    a = face_rgb[cam.ids[ys, xs]].mean(1)
+    b = picture[pic[:, 1], pic[:, 0], :3].mean(1)
+    cell = (ys // 32) * 64 + xs // 32  # compare 32-pixel block averages, not single pixels
+    n = np.bincount(cell[inside], minlength=64 * 64)
+    keep = n > 200
+    am = np.bincount(cell[inside], weights=a[inside], minlength=64 * 64)[keep] / n[keep]
+    bm = np.bincount(cell[inside], weights=b[inside], minlength=64 * 64)[keep] / n[keep]
+    if len(am) < 4 or am.std() < 1e-6 or bm.std() < 1e-6:
+        return 0.0
+    return float(np.corrcoef(am, bm)[0, 1])
+
+
+def face_colours(mesh: uf.Mesh) -> np.ndarray:
+    """Mean texture colour of each face (sampled at a few points), 0-255."""
+    tex = np.asarray(mesh.textures[0]).astype(float)[..., :3]
+    h, w = tex.shape[:2]
+    weights = np.array([[1, 1, 1], [4, 1, 1], [1, 4, 1], [1, 1, 4]], float)
+    weights /= weights.sum(1, keepdims=True)
+    uv = np.einsum("sk,fkc->fsc", weights, mesh.uvs)
+    x = np.clip((uv[..., 0] * w).astype(int), 0, w - 1)
+    y = np.clip((uv[..., 1] * h).astype(int), 0, h - 1)
+    return tex[y, x].mean(1)
+
+
+def paint(
+    mesh: uf.Mesh, cam: Camera, picture: np.ndarray, mask: np.ndarray, size: int, mirror=True, log=print
+):
+    """The new texture (size x size x 3, uint8) and the share of the surface painted each way."""
+    v, f = mesh.verts, mesh.faces
+    span = float(np.ptp(v, axis=0).max())
+    tol = 0.012 * span * 1.0
+    mid_x = (v[:, 0].min() + v[:, 0].max()) / 2
+    tri = v[f]
+    nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    safe = np.asarray(Image.fromarray(mask).filter(ImageFilter.MinFilter(7)))  # keep off the outline
+    ph, pw = picture.shape[:2]
+
+    def sample(points, normals):
+        ok, px = cam.sees(points, normals, tol)
+        xy = cam.picture_xy(px)
+        ix = np.clip(xy.round().astype(int), 0, (pw - 1, ph - 1))
+        ok &= safe[ix[:, 1], ix[:, 0]]
+        return ok, picture[ix[:, 1], ix[:, 0], :3].astype(np.float32)
+
+    out = np.zeros((size, size, 3), np.float32)
+    state = np.zeros((size, size), np.uint8)  # 0 outside, 1 from the picture, 2 mirrored, 3 to fill
+    where = np.zeros((size, size, 3), np.float32)
+    for i in range(len(f)):
+        t = mesh.uvs[i] * size
+        x0, y0 = np.maximum(np.floor(t.min(0)).astype(int) - 2, 0)
+        x1, y1 = np.minimum(np.ceil(t.max(0)).astype(int) + 2, size - 1)
+        d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
+        if abs(d) < 1e-9 or x1 < x0 or y1 < y0:
+            continue
+        xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        b0 = ((t[1, 1] - t[2, 1]) * (xs - t[2, 0]) + (t[2, 0] - t[1, 0]) * (ys - t[2, 1])) / d
+        b1 = ((t[2, 1] - t[0, 1]) * (xs - t[2, 0]) + (t[0, 0] - t[2, 0]) * (ys - t[2, 1])) / d
+        b2 = 1 - b0 - b1
+        edge = 2.0 / max(math.sqrt(abs(d)), 1.0)  # a margin of about two texels round each island
+        inside = (b0 >= -edge) & (b1 >= -edge) & (b2 >= -edge) & (state[y0 : y1 + 1, x0 : x1 + 1] == 0)
+        if not inside.any():
+            continue
+        bc = np.clip(np.stack([b0[inside], b1[inside], b2[inside]], 1), 0, 1)
+        bc /= bc.sum(1, keepdims=True)
+        p = bc @ tri[i]
+        n = np.repeat(nrm[i][None], len(p), 0)
+        ok, col = sample(p, n)
+        kind = np.where(ok, 1, 3).astype(np.uint8)
+        if mirror and not ok.all():
+            flip = np.array([-1.0, 1.0, 1.0])
+            pm = p[~ok] * flip + (2 * mid_x, 0, 0)
+            ok2, col2 = sample(pm, n[~ok] * flip)
+            rest = np.nonzero(~ok)[0]
+            col[rest[ok2]] = col2[ok2]
+            kind[rest[ok2]] = 2
+        out[y0 : y1 + 1, x0 : x1 + 1][inside] = col
+        state[y0 : y1 + 1, x0 : x1 + 1][inside] = kind
+        where[y0 : y1 + 1, x0 : x1 + 1][inside] = p
+
+    # fill what neither the picture nor its mirror shows from the nearest painted surface
+    done, todo = (state == 1) | (state == 2), state == 3
+    if todo.any() and done.any():
+        res = 32
+        lo = v.min(0)
+        cell = span / res * 1.0001
+        idx = np.minimum(((where[done] - lo) / cell).astype(int), res - 1)
+        flat = (idx[:, 0] * res + idx[:, 1]) * res + idx[:, 2]
+        cnt = np.bincount(flat, minlength=res**3).astype(np.float32).reshape(res, res, res)
+        tot = np.stack([np.bincount(flat, weights=out[done][:, c], minlength=res**3) for c in range(3)], 1)
+        tot = tot.reshape(res, res, res, 3).astype(np.float32)
+        pts, colours, left = (
+            where[todo],
+            np.zeros((int(todo.sum()), 3), np.float32),
+            np.ones(int(todo.sum()), bool),
+        )
+        r = res
+        while left.any() and r >= 1:
+            q = np.clip(((pts[left] - lo) / (cell * res / r)).astype(int), 0, r - 1)
+            c = cnt[q[:, 0], q[:, 1], q[:, 2]]
+            got = c > 0
+            rows = np.nonzero(left)[0][got]
+            colours[rows] = tot[q[got, 0], q[got, 1], q[got, 2]] / c[got, None]
+            left[rows] = False
+            if r == 1:
+                break
+            r //= 2
+            cnt = cnt.reshape(r, 2, r, 2, r, 2).sum((1, 3, 5))
+            tot = tot.reshape(r, 2, r, 2, r, 2, 3).sum((1, 3, 5))
+        out[todo] = colours
+    used = max(int((state > 0).sum()), 1)
+    share = {
+        k: 100 * int((state == n).sum()) / used for k, n in (("picture", 1), ("mirror", 2), ("filled", 3))
+    }
+    log("surface painted from the picture {picture:.0f}%, from its mirror side {mirror:.0f}%, "
+        "filled from nearby {filled:.0f}%".format(**share))  # fmt: skip
+    return np.clip(out, 0, 255).astype(np.uint8), share
+
+
+def pose_sheet(mesh: uf.Mesh, cam: Camera, texture: np.ndarray, picture: Image.Image) -> Image.Image:
+    """The picture beside the painted mesh from the same camera."""
+    rgb = face_colours(
+        uf.Mesh(mesh.verts, mesh.faces, mesh.uvs, mesh.mats, [Image.fromarray(texture)], mesh.colors)
+    )
+    img = np.full((RENDER, RENDER, 3), 128, np.uint8)
+    img[cam.ids >= 0] = rgb[cam.ids[cam.ids >= 0]].astype(np.uint8)
+    sheet = Image.new("RGB", (RENDER * 2, RENDER), (128, 128, 128))
+    pic = picture.convert("RGBA")
+    pic.thumbnail((RENDER, RENDER))
+    sheet.paste(pic, ((RENDER - pic.width) // 2, (RENDER - pic.height) // 2), pic)
+    sheet.paste(Image.fromarray(img), (RENDER, 0))
+    return sheet
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("obj", type=Path)
+    ap.add_argument("picture", type=Path)
+    ap.add_argument("out_dir", type=Path)
+    ap.add_argument("--guide", type=Path, help="the model's own texture for LOW.obj, to tell front from back")
+    ap.add_argument("--yaw", type=float, help="camera turn in degrees (with --pitch: skip the search)")
+    ap.add_argument("--pitch", type=float, default=None, help="camera tilt in degrees")
+    ap.add_argument("--no-mirror", action="store_true", help="the subject is not symmetric left to right")
+    ap.add_argument("--size", type=int, default=2048, help="texture size in pixels")
+    a = ap.parse_args()
+
+    mesh = uf.mesh_from_obj(a.obj, a.guide)
+    picture = Image.open(a.picture)
+    mask = subject_mask(picture)
+    rgb = np.asarray(picture.convert("RGB"))
+    if a.yaw is not None:
+        yaw, pitch = math.radians(a.yaw), math.radians(a.pitch or 0.0)
+    else:
+        guide = (face_colours(mesh), rgb) if a.guide else None
+        yaw, pitch = find_camera(mesh.verts, mesh.faces, mask, guide)
+    cam = Camera(mesh.verts, mesh.faces, yaw, pitch, mask)
+    texture, _ = paint(mesh, cam, rgb, mask, a.size, not a.no_mirror)
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(texture).save(a.out_dir / f"{a.obj.stem}_painted.png")
+    pose_sheet(mesh, cam, texture, picture).save(a.out_dir / f"{a.obj.stem}_pose.png")
+    print("wrote", a.out_dir / f"{a.obj.stem}_painted.png")
+
+
+if __name__ == "__main__":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
+    main()

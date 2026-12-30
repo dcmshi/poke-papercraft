@@ -13,6 +13,7 @@ Whatever is not joined becomes a cut and gets a glue tab and a matching edge num
 """
 
 import argparse
+import heapq
 import io
 import json
 import math
@@ -35,11 +36,28 @@ HAND_WEIGHTS = (2.6, 1.0, 1.7, 1.1)
 FEATURES = ["angle", "angle squared", "valley", "valley angle", "log length", "colour boundary", "horizontal",
             "on mirror plane", "curvature", "shortest edge of its faces", "faces down", "height", "valence",
             "log face area ratio"]  # fmt: skip
+# What surrounds the edge. For each end: the other edges meeting there (sharpest, mean, how many
+# are sharp) and the one that carries straight on (its angle, how straight, its signed angle);
+# "more"/"less" = the larger/smaller of the two ends. Then the other edges of its two faces, its
+# rank among all the mesh's edges, the size of the mesh and its own signed angle.
+END_FEATURES = ["sharpest neighbour", "mean neighbour angle", "sharp neighbours", "continuation angle",
+                "continuation straightness", "continuation signed angle"]  # fmt: skip
+FEATURES += [f"{name}, {which} end" for which in ("more", "less") for name in END_FEATURES]
+FEATURES += ["sharpest edge of its faces", "mean angle of its faces' edges", "sharpest of its faces",
+             "angle rank in the mesh", "log edge count", "signed angle"]  # fmt: skip
 ANGLE_FEATURES = [0, 1, 3]  # columns of FEATURES that carry the fold angle
-# Share of the logistic fold-angle term left in the ranking. Ranked strictly, the unfolder cut 73% of
-# edges folded over 60 degrees and 14% of flat ones; the designers cut 65% and 18%. 0.75 gives 68%
-# and 16% and costs under half a point of the cuts shared with them (100 held-out archive models).
-ANGLE_SCALE = 0.75
+# Share of the logistic fold-angle term left in the ranking (1 = the model's ranking as fitted).
+# Lower values moved cuts from sharp edges to flat ones with the 14-measurement model; with the
+# neighbourhood measurements they cost six points of the cuts shared with the designers, so off.
+ANGLE_SCALE = 1.0
+SHORT_EDGE_MM = 5.0  # edges shorter than this are hard to glue
+# See unfold(). Tuned on 40 archive models against no penalty: slits fall from 35% of cuts to 25%
+# (the designers leave 31%) and cuts on short edges from 5.9% to 5.4% (designers 5.0%), with the
+# same share of cuts shared with the designers. The price: the hardest closing piece has 12 edges
+# to close, up from 9. Fewer scraps are left to merge away, hence 14 triangles a piece, not 12.
+SHORT_PENALTY = 2.0
+SLIT_PENALTY = 0.2
+TRI_PER_PIECE = 14.0
 MIN_TAB_MM = 1.0  # a tab lower than this is not worth cutting out
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
@@ -242,7 +260,52 @@ def edge_features(mesh: Mesh, edges: list) -> np.ndarray:
             (valence[e.key[0]] + valence[e.key[1]]) / 12,
             abs(math.log(area[e.f] / area[e.g])),
         ])  # fmt: skip
-    return np.array(rows, float).reshape(-1, len(FEATURES))
+    own = np.array(rows, float).reshape(-1, len(FEATURES) - 18)
+    return np.hstack([own, edge_context(mesh, edges)]) if len(edges) else np.zeros((0, len(FEATURES)))
+
+
+def edge_context(mesh: Mesh, edges: list) -> np.ndarray:
+    """The 18 neighbourhood columns of FEATURES, one row per edge."""
+    v = mesh.verts
+    at: dict[int, list[int]] = {}
+    of_face: dict[int, list[int]] = {}
+    for i, e in enumerate(edges):
+        at.setdefault(e.key[0], []).append(i)
+        at.setdefault(e.key[1], []).append(i)
+        of_face.setdefault(e.f, []).append(i)
+        of_face.setdefault(e.g, []).append(i)
+    ang = np.array([e.angle for e in edges]) / math.pi
+    signed = np.array([(1 if e.convex else -1) * e.angle for e in edges]) / math.pi
+    rank = np.argsort(np.argsort(ang)) / max(len(edges) - 1, 1)
+    rows = []
+    for i, e in enumerate(edges):
+        ends = []
+        for a, b in ((e.key[0], e.key[1]), (e.key[1], e.key[0])):
+            others = [j for j in at[a] if j != i]
+            if not others:
+                ends.append([0.0] * 6)
+                continue
+            d = v[a] - v[b]  # the direction that carries on past this end
+            d = d / max(float(np.linalg.norm(d)), 1e-12)
+            best, straight = others[0], -2.0
+            for j in others:
+                o = edges[j].key[0] if edges[j].key[1] == a else edges[j].key[1]
+                u = v[o] - v[a]
+                c = float(u @ d) / max(float(np.linalg.norm(u)), 1e-12)
+                if c > straight:
+                    best, straight = j, c
+            oa = ang[others]
+            ends.append(
+                [oa.max(), oa.mean(), float((oa > 30 / 180).sum()), ang[best], straight, signed[best]]
+            )
+        ends = np.array(ends)
+        fo = [j for j in of_face[e.f] + of_face[e.g] if j != i]
+        fa = ang[fo] if fo else np.zeros(1)
+        rows.append(np.concatenate([
+            ends.max(0), ends.min(0),
+            [fa.max(), fa.mean(), float(ang[i] >= fa.max()), rank[i], math.log(len(edges)), signed[i]],
+        ]))  # fmt: skip
+    return np.array(rows, float).reshape(-1, 18)
 
 
 def tree_scores(trees: dict, x: np.ndarray) -> np.ndarray:
@@ -279,15 +342,21 @@ def seam_scores(model: dict, feats: np.ndarray, angle_scale: float | None = None
     return base - (1.0 - scale) * angle_term
 
 
-def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = 12.0, min_faces: int = 3,
-           weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None):  # fmt: skip
+def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = TRI_PER_PIECE, min_faces: int = 3,
+           weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
+           short_penalty: float | None = None, slit_penalty: float | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
     exists (fitted to the Paperpokes designers' unfolds by fit_seam_model.py), otherwise by weights =
     (fold angle, valley fold, colour boundary, edge length), default HAND_WEIGHTS. Joining stops at about one piece per tri_per_piece triangles (their
-    median is 12), then pieces smaller than min_faces are joined to a neighbour where possible.
+    median is 12; see TRI_PER_PIECE), then pieces smaller than min_faces are joined to a neighbour where possible.
     angle_scale overrides the model's own (ANGLE_SCALE when it was fitted).
+
+    Two things a builder dislikes are steered away from: cutting an edge shorter than SHORT_EDGE_MM
+    (short_penalty is taken off its score, in full at zero length), and slits inside a piece
+    (joining two pieces that touch along n other edges would leave n slits, so that join waits
+    as if its edge scored slit_penalty * n higher).
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -304,22 +373,35 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     model = seam_model if isinstance(seam_model, dict) else None
     if seam_model == "auto" and weights is None and SEAM_MODEL.exists():
         model = json.loads(SEAM_MODEL.read_text("utf-8"))
+        if len(model["mean"]) != len(FEATURES):  # fitted to another set of measurements: refit it
+            model = None
     if model and edges:
         feats = edge_features(mesh, edges)
         score = dict(zip((id(e) for e in edges), seam_scores(model, feats, angle_scale), strict=True))
 
-        def cost(e: Edge):
+        def rank(e: Edge):
             return score[id(e)]
     else:
         w_angle, w_valley, w_mat, w_len = weights or HAND_WEIGHTS
 
-        def cost(e: Edge):
+        def rank(e: Edge):
             return (
                 w_angle * min(math.degrees(e.angle) / 90.0, 1.0)
                 + (w_valley if not e.convex and e.angle > math.radians(5) else 0.0)
                 + (w_mat if mesh.mats[e.f] != mesh.mats[e.g] else 0.0)
                 - w_len * math.log(max(e.length / mean_len, 0.05))
             )
+
+    short_penalty = SHORT_PENALTY if short_penalty is None else short_penalty
+    slit_penalty = SLIT_PENALTY if slit_penalty is None else slit_penalty
+
+    def cost(e: Edge):
+        return rank(e) - short_penalty * max(0.0, 1.0 - e.length * mesh.scale / SHORT_EDGE_MM)
+
+    touching: dict[int, dict[int, int]] = {i: {} for i in range(len(f))}  # piece -> piece -> shared edges
+    for e in edges:
+        touching[e.f][e.g] = touching[e.f].get(e.g, 0) + 1
+        touching[e.g][e.f] = touching[e.g].get(e.f, 0) + 1
 
     if keep_seams:
         order = [e for e in edges if e.key in mesh.designer_fold]
@@ -363,13 +445,31 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
         ma.extend(mb)
         del members[ib]
         folded.add(e.key)
+        for other, n in touching.pop(ib).items():  # ib's neighbours are now ia's
+            del touching[other][ib]
+            if other != ia:
+                touching[ia][other] = touching[ia].get(other, 0) + n
+                touching[other][ia] = touching[ia][other]
         return True
 
     target = 1 if keep_seams else max(1, round(len(f) / tri_per_piece))
-    for e in order:
-        if len(members) <= target:
-            break
-        join(e)
+    if keep_seams or not slit_penalty:
+        for e in order:
+            if len(members) <= target:
+                break
+            join(e)
+    else:
+        heap = [(cost(e), n, e) for n, e in enumerate(order)]  # sorted already, so a valid heap
+        while heap and len(members) > target:
+            c, n, e = heapq.heappop(heap)
+            ia, ib = int(island[e.f]), int(island[e.g])
+            if ia == ib:
+                continue
+            now = cost(e) + slit_penalty * (touching[ia].get(ib, 1) - 1)
+            if now > c + 1e-9:  # the two pieces have grown together since: this join now leaves slits
+                heapq.heappush(heap, (now, n, e))
+                continue
+            join(e)
     if not keep_seams and min_faces > 1:
         by_face: dict[int, list[Edge]] = {}
         for e in order:  # already sorted, so each face's list is cheapest first
@@ -755,7 +855,7 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
 
 
 def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, flap, dpi, keep_seams, lines=True,
-        tri_per_piece=12.0, **kw):  # fmt: skip
+        tri_per_piece=TRI_PER_PIECE, **kw):  # fmt: skip
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
     pos, island, folded, edges = unfold(mesh, area, max_faces, keep_seams, tri_per_piece, **kw)
     flaps = make_flaps(mesh, pos, island, folded, edges, flap)
@@ -812,7 +912,9 @@ def main():
     ap.add_argument("--height-mm", type=float, help="height of the built model (default: designer's scale)")
     ap.add_argument("--max-faces", type=int, default=MAX_FACES, help="most triangles in one piece")
     ap.add_argument("--flap", type=float, default=5.0, help="glue tab width in mm")
-    ap.add_argument("--tri-per-piece", type=float, default=12.0, help="aim for this many triangles a piece")
+    ap.add_argument(
+        "--tri-per-piece", type=float, default=TRI_PER_PIECE, help="aim for this many triangles a piece"
+    )
     ap.add_argument("--dpi", type=int, default=200)
     ap.add_argument("--texture", type=Path, help="texture image for an OBJ")
     ap.add_argument("--keep-seams", action="store_true", help="PDO only: keep the designer's cuts")

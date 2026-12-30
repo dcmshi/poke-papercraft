@@ -103,10 +103,15 @@ function draw(){
     c.fillStyle = '#000'; c.fillText(L.step, px, py);
   }
 }
-function tick(){ if (spin && !drag){ yaw += 0.006; draw(); } requestAnimationFrame(tick); }
+let last = 0;
+function tick(now){   // one turn in about 40 seconds, whatever the screen's refresh rate
+  if (spin && !drag){ yaw += Math.min(now - last, 100) * 0.00016; draw(); }
+  last = now; requestAnimationFrame(tick); }
 cv.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; cv.setPointerCapture(e.pointerId); });
 cv.addEventListener('pointermove', e => { if (!drag) return;
-  yaw += (e.clientX - drag[0]) * 0.01; pitch = Math.max(-1.5, Math.min(1.5, pitch + (e.clientY - drag[1]) * 0.01));
+  // across the whole view = one full turn; top to bottom = a quarter turn of tilt
+  yaw += (e.clientX - drag[0]) / cv.clientWidth * 6.2832;
+  pitch = Math.max(-1.2, Math.min(1.2, pitch - (e.clientY - drag[1]) / cv.clientHeight * 1.5708));
   drag = [e.clientX, e.clientY]; draw(); });
 cv.addEventListener('pointerup', () => { drag = null; });
 cv.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.3, Math.min(6, zoom * Math.exp(-e.deltaY * 0.001))); draw(); }, {passive: false});
@@ -116,7 +121,7 @@ document.getElementById('mColour').onclick = () => mode(false);
 document.getElementById('mPieces').onclick = () => mode(true);
 document.getElementById('spin').onclick = e => { spin = !spin; e.target.className = spin ? 'on' : ''; };
 document.getElementById('reset').onclick = () => { yaw = 0.6; pitch = 0.15; zoom = 1; draw(); };
-window.addEventListener('resize', draw); draw(); tick();
+window.addEventListener('resize', draw); draw(); requestAnimationFrame(tick);
 </script></body></html>
 """
 
