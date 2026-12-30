@@ -848,15 +848,15 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
         gid, has_tab, tab_face = tab.get(e.key, (0, 0, -1))
         rows.append({
             "v": [int(e.key[0]), int(e.key[1])], "f": int(e.f), "g": int(e.g),
-            "length_mm": round(e.length * mesh.scale, 3), "angle_deg": round(math.degrees(e.angle), 3),
+            "length_mm": round(e.length * mesh.scale, 3), "angle_deg": round(math.degrees(e.angle), 5),
             "convex": bool(e.convex), "consistent": bool(e.consistent), "folded": e.key in folded,
             "glue_id": gid, "tab": has_tab, "tab_face": int(tab_face),
         })  # fmt: skip
     return {
-        "verts3d_mm": np.round(mesh.verts * mesh.scale, 3).tolist(),
+        "verts3d_mm": np.round(mesh.verts * mesh.scale, 5).tolist(),
         "faces": mesh.faces.tolist(),
         "piece": [remap[int(i)] for i in island],
-        "pos2d_mm": np.round(pos, 3).tolist(),
+        "pos2d_mm": np.round(pos, 5).tolist(),
         "edges": rows,
     }
 

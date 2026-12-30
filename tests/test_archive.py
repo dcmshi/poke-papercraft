@@ -317,3 +317,83 @@ def test_pieces_cut_from_one_triangle_stay_in_one_piece():
     mesh.source = np.arange(12) // 2  # each square face was one triangle, say
     _, island, folded, _ = uf.unfold(mesh, (180, 260), 40, False)
     assert all(island[2 * k] == island[2 * k + 1] for k in range(6))
+
+
+def test_packed_bit_stream_values_are_signed():
+    import stadium
+
+    data = bytes([0x7F, 0xF8, 0x00, 0x0F, 0xF0])  # 12-bit values: 0x7FF, 0x800, 0x0FF
+    assert [stadium._bits(data, 0, i, 12) for i in range(3)] == [2047, -2048, 255]
+    assert stadium._bits(data, 1, 0, 16) == -2048  # 0xF800 from byte 1
+
+
+def _clip(flags: int, rows: list[tuple], scale=b"", rot=b"", trans=b"", frames: int = 4) -> bytes:
+    """A clip file: tracks, then the channel table, then the header the first word points at."""
+    body = bytearray(4)
+    at = {}
+    for name, data in (("scale", scale), ("rot", rot), ("trans", trans)):
+        at[name] = len(body)
+        body += data + bytes(-len(data) % 4)
+    table = len(body)
+    for ns, nr, nt, interp, os_, or_, ot in rows:
+        body += struct.pack(">BBBBHHH", ns, nr, nt, interp, os_, or_, ot)
+    body += bytes(-len(body) % 4)
+    head = len(body)
+    body += struct.pack(
+        ">hhhhHHIIII", flags, 0, 0, 0, len(rows), frames, table, at["scale"], at["rot"], at["trans"]
+    )
+    struct.pack_into(">I", body, 0, head)
+    return bytes(body)
+
+
+def test_clip_gives_a_value_per_frame_and_holds_the_last():
+    import stadium
+
+    # one joint; x: a 12-bit translation per frame, a constant turn, scale 1; y and z: constants
+    trans = bytes([0x00, 0x10, 0x02, 0x00, 0x30])  # 1, 2, 3
+    rows = [(1, 1, 3, 0, 1000, 0x400, 0), (1, 1, 1, 0, 2000, 0, 0xFFF), (1, 1, 1, 0, 500, 0, 5)]
+    clip = stadium.Clip(_clip(0, rows, trans=trans))
+    t, r, s = clip.sample(0, 1)
+    assert t == [2, -1, 5] and r == [0x4000, 0, 0] and s == [1.0, 2.0, 0.5]
+    assert clip.sample(0, 99)[0][0] == 3  # past the end: the last frame
+    assert clip.sample(1, 0) == (None, None, None)  # a channel the clip does not have
+
+
+def test_keyframed_clip_passes_through_its_keys():
+    import stadium
+
+    keys = struct.pack(">hhhhhh", 0, 100, 0, 30, 400, 0)  # (time, value, tangent) twice
+    rows = [(1, 1, 2, 0, 100, 0, 0), (1, 1, 1, 0, 100, 0, 0), (1, 1, 1, 0, 100, 0, 0)]
+    clip = stadium.Clip(_clip(8, rows, trans=keys, frames=31))
+    assert clip.sample(0, 0)[0][0] == 100 and clip.sample(0, 30)[0][0] == 400
+    assert clip.sample(0, 15)[0][0] == pytest.approx(250)  # halfway, flat tangents
+
+
+def test_flame_card_is_two_sided_and_follows_the_outline():
+    import numpy as np
+
+    import stadium
+
+    ia = np.zeros((64, 32, 4), np.uint8)
+    ia[8:56, 12:20] = 255  # a column of flame in the middle
+    img, verts, tri, uv = stadium.flame_card(ia)
+    assert img.size == (32, 64) and len(tri) == 32 and uv.shape == (32, 3, 2) and len(verts) == 18
+    assert verts[:, 0].min() > -25 and verts[:, 0].max() < 25  # narrower than the 100-wide card
+    normal = np.cross(verts[tri[:, 1]] - verts[tri[:, 0]], verts[tri[:, 2]] - verts[tri[:, 0]])[:, 2]
+    assert (normal[:16] > 0).all() and (normal[16:] < 0).all()  # one side faces each way
+
+
+def test_a_paper_thin_sheet_gets_a_back_of_its_own():
+    import numpy as np
+
+    import join_parts as jp
+
+    # a square drawn from both sides on the same four corners
+    front = [(0, 1, 2), (0, 2, 3)]
+    mesh = _mesh([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], front + [t[::-1] for t in front])
+    thick = jp.thicken(mesh, 0.1)
+    assert (
+        len(thick.verts) == 8 and len(thick.faces) == 12 and jp.open_edges(thick.faces) == (0, 0)
+    )  # a closed pocket
+    assert np.allclose(sorted(set(thick.verts[:, 2].round(6))), [-0.1, 0.0])  # the back sits behind the front
+    assert len(jp.weld(thick, 1e-9).faces) == 12 and len(jp.weld(mesh, 1e-9).faces) == 0  # a flap is dropped

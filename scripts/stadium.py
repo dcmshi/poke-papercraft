@@ -1,8 +1,11 @@
 """Read the 3D Pokémon models out of a Pokémon Stadium 2 (N64) ROM image you own.
 
-    uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 1 4 7 25        # OBJ + MTL + PNG per species
+    uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 1 4 7 25        # OBJ + MTL + PNG per species,
+                                                                              # and a picture from four sides
     uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 7 --unfold      # and unfold it straight away
     uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 7 --unfold --blender EXE   # parts joined first
+    uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 4 --pose-sheet             # six frames of its idle
+    uv run python -I scripts/stadium.py ROM.z64 OUT_DIR --dex 4 --pose idle --frame 24 --unfold --blender EXE
 
 The game builds a model from parts sunk into each other (limbs into the body, a mouth inside the
 head). With --blender the parts are made one surface first (join_parts.py): nothing hidden is
@@ -21,9 +24,18 @@ Format (Stadium 2 USA, model archive at 0x27ED000, record N = Pokédex number N)
 Parts are stored in their joint's own space; the joints' translation / rotation / scale give the
 rest pose.
 
+Animation (pose archive at 0x2D7D000, record N = species N, a nested archive of clips; which clip
+is the idle, the faint and so on comes from the per-species table at 0x1718000): a clip holds, per
+joint channel and axis, a translation, rotation and scale track, either one bit-packed value per
+frame or Hermite keyframes, and a posed joint takes the clip's values in place of its own.
+A flame the game draws at run time (Charmander's tail) is a callback on a joint with eight flame
+pictures; it is added as a flat two-sided shape cut to the first picture's outline.
+
 This is a Python port of the Stadium 2 parser in TooTallNate/switch-tools
 (packages/pokestadium, MIT licence), which in turn follows Deftones565's
-gen1recomp-mod-stadium2-importer and the pret/pokestadium decompilation.
+gen1recomp-mod-stadium2-importer and the pret/pokestadium decompilation. The animation reader
+follows the sampler in pret/pokestadium (src/17300.c, src/F420.c), the loader in
+team-hippodrome/pokestadiumgs and the importer's notes.
 """
 
 import argparse
@@ -40,6 +52,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unfold as uf  # noqa: E402
 
 MODEL_ARCHIVE = 0x27ED000  # Stadium 2 (USA)
+POSE_ARCHIVE = 0x2D7D000  # per species, a nested archive of animation clips
+MOVE_ARCHIVE = 0x1718000  # per species (record N-1), which clip plays for each move and situation
+CLIPS = {
+    "idle": 251,
+    "entrance": 252,
+    "faint": 253,
+    "hit": 254,
+    "asleep": 261,
+}  # rows of a MOVE_ARCHIVE record
+FLAME = 0x81000038  # the callback that draws a flame at a joint
 CMD_SIZES = {
     0x00: 8, 0x01: 4, 0x02: 8, 0x03: 8, 0x04: 4, 0x05: 4, 0x06: 4, 0x07: 8,
     0x08: 12, 0x09: 4, 0x0A: 8, 0x0B: 0x18, 0x0C: 4, 0x0D: 4, 0x0E: 4, 0x0F: 4,
@@ -96,8 +118,8 @@ def to_z64(rom: bytes) -> bytes:
     raise ValueError("not an N64 ROM image")
 
 
-def record(rom: bytes, index: int, archive: int = MODEL_ARCHIVE) -> bytes:
-    """Record `index` of an archive, decompressed."""
+def record(rom: bytes, index: int, archive: int = MODEL_ARCHIVE, raw: bool = False) -> bytes:
+    """Record `index` of an archive, decompressed (raw: as stored)."""
     _, _, _, count = struct.unpack_from(">IIII", rom, archive)
     if not 0 <= index < count:
         raise IndexError(f"the archive has {count} records")
@@ -105,6 +127,8 @@ def record(rom: bytes, index: int, archive: int = MODEL_ARCHIVE) -> bytes:
     if size == 0:
         raise ValueError(f"record {index} is empty")
     data = rom[archive + off : archive + off + size]
+    if raw:
+        return data
     if data[:8] == b"PERS-SZP":
         return yay0(data, struct.unpack_from(">I", data, 8)[0])
     return yay0(data) if data[:4] == b"Yay0" else data
@@ -193,6 +217,87 @@ def opaque(img: np.ndarray) -> np.ndarray:
     return out
 
 
+def _s16(d: bytes, o: int) -> int:
+    return struct.unpack_from(">h", d, o)[0] if o >= 0 and o + 2 <= len(d) else 0
+
+
+def _bits(d: bytes, base: int, i: int, n: int) -> int:
+    """The i-th signed n-bit value of the big-endian bit stream starting at byte `base`."""
+    at = base * 8 + i * n
+    word = int.from_bytes(d[at // 8 : at // 8 + 4].ljust(4, b"\0"), "big")
+    v = (word >> (32 - n - at % 8)) & ((1 << n) - 1)
+    return v - (1 << n) if v >> (n - 1) else v
+
+
+def _hermite(d: bytes, at: int, n: int, wide: bool, f: float) -> float:
+    """A keyframed track at frame f: keys of (time, value, tangent) or (time, value, tangent in, tangent out)."""
+    step = 8 if wide else 6
+    key = [[_s16(d, at + step * i + 2 * k) for k in range(step // 2)] for i in range(n)]
+    if key[0][0] >= f:
+        return key[0][1]
+    if f >= key[-1][0]:
+        return key[-1][1]
+    i = next((i for i in range(n - 1) if f < key[i + 1][0]), n - 2)
+    a, b = key[i], key[i + 1]
+    x, y = (f - a[0]) / 30, 30 / max(b[0] - a[0], 1)
+    out, into = a[-1], b[2]
+    return (a[1] * (2 * x**3 * y**3 - 3 * x**2 * y**2 + 1) + b[1] * (-2 * x**3 * y**3 + 3 * x**2 * y**2)
+            + out * (x**3 * y**2 - 2 * x**2 * y + x) + into * (x**3 * y**2 - x**2 * y))  # fmt: skip
+
+
+class Clip:
+    """One animation clip: for each joint channel and frame, a translation, rotation and scale."""
+
+    def __init__(self, blob: bytes):
+        if blob[:8] == b"PERS-SZP":
+            blob = yay0(blob, struct.unpack_from(">I", blob, 8)[0])
+        self.d = blob
+        h = struct.unpack_from(">I", blob, 0)[0]
+        self.flags = blob[h + 1]
+        self.start, self.loop = struct.unpack_from(">hh", blob, h + 4)
+        self.channels, self.frames = struct.unpack_from(">HH", blob, h + 8)
+        self.table, self.scale, self.rot, self.trans = struct.unpack_from(">IIII", blob, h + 0xC)
+
+    def sample(self, channel: int, frame: int):
+        """(translation, rotation in binary angles, scale), each three numbers or None to keep the joint's own."""
+        if channel < 0 or channel * 3 + 2 >= self.channels:
+            return None, None, None
+        d, f = self.d, max(0, min(frame, self.frames - 1))
+        t, r, s = [], [], []
+        for axis in range(3):
+            row = self.table + (channel * 3 + axis) * 10
+            ns, nr, nt, interp = d[row : row + 4]
+            os_, or_, ot = struct.unpack_from(">HHH", d, row + 4)
+            if self.flags & 8:  # keyframes
+                s.append(
+                    (
+                        _s16(d, row + 4)
+                        if ns < 2
+                        else _hermite(d, self.scale + os_ * 2, ns, bool(interp & 4), f)
+                    )
+                    / 100
+                )
+                deg = (
+                    _s16(d, row + 6) if nr < 2 else _hermite(d, self.rot + or_ * 2, nr, bool(interp & 2), f)
+                ) / 10
+                r.append(deg % 360 / 360 * 65536)
+                t.append(
+                    _s16(d, row + 8) if nt < 2 else _hermite(d, self.trans + ot * 2, nt, bool(interp & 1), f)
+                )
+            else:  # a value per frame, bit-packed
+                wide = bool(self.flags & 4)
+                s.append((os_ if ns <= 1 else _s16(d, self.scale + 2 * (os_ + min(f, ns - 1)))) / 1000)
+                r.append(
+                    ((or_ if nr <= 1 else _bits(d, self.rot, or_ + min(f, nr - 1), 12)) * 16 + 32768) % 65536
+                    - 32768
+                )
+                if nt <= 1:
+                    t.append(_s16(d, row + 8) if wide else (ot & 0xFFF) - (0x1000 if ot & 0x800 else 0))
+                else:
+                    t.append(_bits(d, self.trans, ot + min(f, nt - 1), 16 if wide else 12))
+        return t, r, s
+
+
 def hold_edges(tex: Image.Image, uv: np.ndarray, axes, most: int = 4):
     """A texture the game holds at its edge colour outside 0-1, widened to cover the triangles.
 
@@ -218,6 +323,43 @@ def hold_edges(tex: Image.Image, uv: np.ndarray, axes, most: int = 4):
     return Image.fromarray(img), uv
 
 
+def flame_card(ia: np.ndarray, bands: int = 8, sink: float = 12.0):
+    """A flame picture (intensity, alpha) as a flat two-sided shape following its outline.
+
+    The game draws the flame on a card 100 wide and 200 tall standing on its joint (x -50..50,
+    y 0..200) and tints it as it flickers. Returns (the picture in flame colours on white,
+    vertices in the joint's space, triangles, their texture coordinates). The two sides share
+    their corners (join_parts.thicken gives the back its own), and the foot is sunk below the
+    joint so that it stands in whatever it is attached to.
+    """
+    lum, alpha = ia[..., 0:1] / 255.0, ia[..., 3:4] / 255.0
+    rgb = np.array([235.0, 70, 10]) * (1 - lum) + np.array([255.0, 235, 120]) * lum
+    img = Image.fromarray((rgb * alpha + 255 * (1 - alpha)).astype(np.uint8))
+    h, w = ia.shape[:2]
+    solid = ia[..., 3] > 48
+    rows = np.nonzero(solid.any(1))[0]
+    top, bottom = (int(rows[0]), int(rows[-1]) + 1) if len(rows) else (0, h)
+    cuts = np.linspace(top, bottom, bands + 1)
+    rim = []  # (row, left, right) down the picture
+    for y in cuts:
+        near = solid[max(0, int(y) - 4) : min(h, int(y) + 5)]
+        cols = np.nonzero(near.any(0))[0]
+        left, right = (cols[0] - 1, cols[-1] + 2) if len(cols) else (w / 2 - 1, w / 2 + 1)
+        rim.append((y, max(left, 0), min(right, w)))
+    verts, uv_of, tri, uv = [], [], [], []
+    for n, (y, left, right) in enumerate(rim):
+        for x in (left, right):
+            verts.append(((x / w - 0.5) * 100, -sink if n == bands else (1 - y / h) * 200, 0.0))
+            uv_of.append((x / w, y / h))
+    for side in (1, -1):
+        for k in range(bands):
+            a, b, c, d = (2 * k + n for n in range(4))  # left, right of this row; left, right of the next
+            for t in ((a, c, b), (b, c, d)) if side > 0 else ((a, b, c), (b, d, c)):
+                tri.append(t)
+                uv.append([uv_of[i] for i in t])
+    return img, np.array(verts), np.array(tri), np.array(uv)
+
+
 def rotation_basis(r) -> np.ndarray:
     """Rz . Ry . Rx from s16 binary angles (65536 = a full turn)."""
     (sx, cx), (sy, cy), (sz, cz) = ((math.sin(v / 32768 * math.pi), math.cos(v / 32768 * math.pi)) for v in r)
@@ -231,7 +373,10 @@ def rotation_basis(r) -> np.ndarray:
 class Model:
     """One Pokémon module, walked: bones, textures, and triangles grouped by material."""
 
-    def __init__(self, module: bytes):
+    def __init__(self, module: bytes, clip: "Clip | None" = None, frame: int | None = None):
+        self.clip = clip
+        self.frame = (clip.start if frame is None else frame) if clip else 0
+        self.callbacks: list[tuple] = []  # (handler, argument, joint)
         self.d, root = fragment_image(module)
         self.base = root & 0xFFF00000
         self.tex_recs: list[tuple] = []
@@ -249,6 +394,10 @@ class Model:
         self.steps = 0
         r = root - self.base
         self.species = self.u16(r)
+        tracks = self.ptr(r + 0xC)  # per animation, the clip's number in the species' pose record
+        self.clip_files = [
+            self.u16(tracks + 4 * i + 2) for i in range(self.u8(r + 4) if tracks is not None else 0)
+        ]
         lst = self.ptr(r + 8)
         layout = None if lst is None else self.ptr(lst)
         if layout is None:
@@ -339,13 +488,15 @@ class Model:
             elif cmd == 0x1D:
                 idx = len(self.bones)
                 self.bones.append({
-                    "parent": self.cur_bone(), "id": self.u8(o + 1),
+                    "parent": self.cur_bone(), "id": self.u8(o + 1), "channel": self.u8(o + 3),
                     "t": [self.s16(o + k) for k in (4, 6, 8)],
                     "r": [self.s16(o + k) for k in (0xA, 0xC, 0xE)],
                     "s": [self.s32(o + k) / 65536 for k in (0x10, 0x14, 0x18)],
                 })  # fmt: skip
                 self.bone_by_id[self.u8(o + 1)] = idx
                 self.stack[-1] = idx
+            elif cmd == 0x08:
+                self.callbacks.append((self.u32(o + 4), self.u32(o + 8), self.cur_bone()))
             elif cmd == 0x23:
                 self.cur = (self.s16(o + 8), self.s16(o + 0xA), self.ptr(o + 4))
             elif cmd == 0x22:
@@ -415,6 +566,9 @@ class Model:
         """Rest-pose 3x4 matrix per joint. Scale is kept out of the chain and applied at the end."""
         pivot, acc, draw = [], [], []
         for b in self.bones:
+            if self.clip is not None:  # the clip's values replace the joint's own
+                t, r, s = self.clip.sample(b["channel"] if b["channel"] != 0xFF else -1, self.frame)
+                b = {**b, "t": t or b["t"], "r": r or b["r"], "s": s or b["s"]}
             pa = acc[b["parent"]] if b["parent"] >= 0 else np.ones(3)
             pm = pivot[b["parent"]] if b["parent"] >= 0 else np.hstack([np.eye(3), np.zeros((3, 1))])
             local = np.hstack([rotation_basis(b["r"]), (np.array(b["t"]) * pa)[:, None]])
@@ -425,8 +579,12 @@ class Model:
             draw.append(np.hstack([m[:, :3] * a, m[:, 3:]]))
         return draw
 
-    def mesh(self) -> uf.Mesh:
-        """The model in its rest pose as an unfold.Mesh: positions welded, one texture per material."""
+    def mesh(self, flames: bool = True) -> uf.Mesh:
+        """The model in its pose as an unfold.Mesh: positions welded, one texture per material.
+
+        flames: a flame the game draws at a joint while it runs (Charmander's tail) is added as a
+        flat two-sided shape cut to the flame's outline.
+        """
         draw = self.draw_matrices()
         shift = lambda v: 1 / 2**v if v <= 10 else 2 ** (16 - v)  # noqa: E731
         pos, faces, uvs, mats, textures, colors = [], [], [], [], [], []
@@ -478,11 +636,61 @@ class Model:
         uvs, mats = np.array(uvs), np.array(mats)
         for slot, axes in held.items():
             textures[slot], uvs[mats == slot] = hold_edges(textures[slot], uvs[mats == slot], axes)
+        for handler, arg, bone in self.callbacks if flames else ():
+            a = self.off(arg)
+            if handler != FLAME or a is None or bone < 0 or self.ptr(a + 8) is None:
+                continue
+            img, card, tri, uv = flame_card(decode_texture(self.d, 3, 1, 32, 64, self.ptr(a + 8), None, 0))
+            card = (card @ draw[bone][:, :3].T + draw[bone][:, 3]) * self.root_scale
+            faces += (tri + len(pos)).tolist()
+            pos += list(card)
+            uvs = np.concatenate([uvs, uv])
+            mats = np.concatenate([mats, np.full(len(tri), len(textures))])
+            textures.append(img)
+            colors.append((250, 150, 40))
         return uf.Mesh(np.array(pos), np.array(faces), uvs, mats, textures, colors)
 
 
-def load(rom: bytes, dex: int) -> Model:
-    return Model(record(to_z64(rom), dex))
+def clip_number(rom: bytes, dex: int, name: str) -> int:
+    """Which of the species' animations plays for `name` (see CLIPS)."""
+    rows = record(rom, dex - 1, MOVE_ARCHIVE)
+    return rows[CLIPS[name] * 0x14]
+
+
+def load(rom: bytes, dex: int, pose: str | int | None = None, frame: int | None = None) -> Model:
+    """The species' model: as stored (pose None), or at a frame of a clip ("idle", ... or an animation number)."""
+    rom = to_z64(rom)
+    module = record(rom, dex)
+    if pose is None:
+        return Model(module)
+    number = clip_number(rom, dex, pose) if isinstance(pose, str) else pose
+    files = Model(module).clip_files
+    if not 0 <= number < len(files):
+        raise IndexError(f"species {dex} has {len(files)} animations")
+    return Model(
+        module, Clip(record(record(rom, dex, POSE_ARCHIVE, raw=True), files[number], 0, raw=True)), frame
+    )
+
+
+def pose_sheet(
+    rom: bytes, dex: int, pose: str | int = "idle", count: int = 6, size: int = 260
+) -> Image.Image:
+    """The model at `count` frames spread over a clip, each labelled with its frame number, to pick a pose from."""
+    from PIL import ImageDraw
+
+    import project_view
+
+    clip = load(rom, dex, pose).clip
+    frames = clip.frames if clip else 1
+    sheet = Image.new("RGB", (size * count, size), (235, 235, 235))
+    for n in range(count):
+        frame = round(n * (frames - 1) / max(count - 1, 1))
+        view = project_view.render(
+            load(rom, dex, pose, frame).mesh(), math.radians(330), math.radians(12), size
+        )
+        sheet.paste(view, (n * size, 0))
+        ImageDraw.Draw(sheet).text((n * size + 6, 4), f"frame {frame}", fill=(40, 40, 40))
+    return sheet
 
 
 def write_obj(mesh: uf.Mesh, out_dir: Path, name: str):
@@ -517,10 +725,16 @@ def main():
     )
     ap.add_argument("--height-mm", type=float, default=110.0)
     ap.add_argument("--blender", help="Blender, to join the model's parts into one surface first")
+    ap.add_argument(
+        "--pose", help="pose the model from an animation: " + ", ".join(CLIPS) + ", or its number"
+    )
+    ap.add_argument("--frame", type=int, help="which frame of that animation (default: its first)")
+    ap.add_argument("--pose-sheet", action="store_true", help="also a picture of six frames of the animation")
     a = ap.parse_args()
     rom = a.rom.read_bytes()
     for d in a.dex:
-        model = load(rom, d)
+        pose = int(a.pose) if a.pose and a.pose.isdigit() else a.pose
+        model = load(rom, d, pose, a.frame)
         mesh = model.mesh()
         if a.blender:
             import join_parts
@@ -529,6 +743,11 @@ def main():
             print("    joined:", info)
         name = f"{d:03d}"
         write_obj(mesh, a.out_dir / name, name)
+        import project_view
+
+        project_view.turnaround([mesh]).save(a.out_dir / name / f"{name}_sides.png")
+        if a.pose_sheet:
+            pose_sheet(rom, d, pose or "idle").save(a.out_dir / name / f"{name}_poses.png")
         print(f"{d}: species {model.species}, {len(mesh.faces)} triangles, {len(model.bones)} joints, "
               f"{sum(t is not None for t in mesh.textures)} textures")  # fmt: skip
         if a.unfold:

@@ -352,7 +352,7 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
         finish(root, d, folder, designers.get(d), info)
 
 
-def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str):
+def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str, pose=None, frame=None):
     """The game's own model of each species, read from a Stadium 2 ROM image, unfolded and measured."""
     import eval_unfold as ev
     import join_parts
@@ -363,9 +363,10 @@ def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str):
     rom = rom_path.read_bytes()
     for d in dex:
         folder = root / "out" / "batch" / f"{d:03d}"
-        mesh, joined = join_parts.join(stadium.load(rom, d).mesh(), blender)
+        mesh, joined = join_parts.join(stadium.load(rom, d, pose, frame).mesh(), blender)
         mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
         (folder / "rom").mkdir(parents=True, exist_ok=True)
+        stadium.pose_sheet(rom, d).save(folder / "rom" / "poses.png")
         pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
         page = uf.PAGES["a4"]
         stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
@@ -373,12 +374,32 @@ def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str):
         result = {
             "triangles": joined["triangles as modelled"],
             "joined": joined,
+            "pose": "as stored" if pose is None else f"{pose}, frame {frame or 0}",
             "pages": stats["pages"],
             "metrics": ev.net_metrics(mesh, *net, tabs=True),
         }
         (folder / "rom" / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
         print(d, "from the ROM:", len(mesh.faces), "triangles,", stats["pieces"], "pieces,", stats["pages"], "pages, gap",
               stats["closure_gap_mm"])  # fmt: skip
+
+
+def rom_block(base: Path, d: str) -> list[str]:
+    """The report's section for the game's own model of a species, if the rom step made one."""
+    if not (base / d / "rom" / "model_viewer.html").exists():
+        return []
+    rom = json.loads((base / d / "rom" / "compare.json").read_text("utf-8"))
+    m = rom["metrics"]
+    return [f"<h3>The game's own model, read from the ROM</h3><div><img src='{d}/rom/sheet.png' "
+                f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
+                + (f"<div><img src='{d}/rom/poses.png' style='height:auto;max-width:900px'></div><p>frames of "
+                   f"its idle animation; the model above is posed: {rom.get('pose', 'as stored')}</p>"
+                   if (base / d / "rom" / "poses.png").exists() else "") +
+                f"<p>{rom['joined']['parts before']} parts joined into one surface ({rom['joined']['hidden triangles dropped']} "
+                f"hidden fragments dropped, {rom['joined']['holes filled']} gaps closed). "
+                f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
+                f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
+                f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
+                f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>"]  # fmt: skip
 
 
 def report(root: Path):
@@ -418,18 +439,8 @@ def report(root: Path):
         if (base / d / "sheet.png").exists():
             html.append(f"<div><img src='{d}/sheet.png' style='height:auto;max-width:900px'></div>"
                         "<p>the generated model from four sides: its shape, and as painted</p>")  # fmt: skip
-        if (base / d / "rom" / "model_viewer.html").exists():
-            rom = json.loads((base / d / "rom" / "compare.json").read_text("utf-8"))
-            m = rom["metrics"]
-            html.append(f"<h3>The game's own model, read from the ROM</h3><div><img src='{d}/rom/sheet.png' "
-                        f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
-                        f"<p>{rom['joined']['parts before']} parts joined into one surface ({rom['joined']['hidden triangles dropped']} "
-                        f"hidden fragments dropped, {rom['joined']['holes filled']} gaps closed). "
-                        f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
-                        f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
-                        f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
-                        f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>"
-                        "<h3>Generated from the artwork</h3>")  # fmt: skip
+        got = rom_block(base, d)
+        html += got + (["<h3>Generated from the artwork</h3>"] if got else [])
         html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
         if (base / d / "hunyuan" / "compare.png").exists():
             extra = (f"<h3>Texturing model tried on this one (Hunyuan3D-2.1 Paint)</h3><div><img src='{d}/hunyuan/compare.png' "
@@ -459,6 +470,12 @@ def report(root: Path):
             d = f"{r['dex']:03d}"
             html.append(f"<h2>#{r['dex']} &mdash; {r.get('designer_model', {}).get('title', '')}: not generated</h2>"
                         f"<div><img src='{d}/artwork.png'></div><p>{r['failed']}</p>")  # fmt: skip
+    for folder in sorted(base.glob("*/rom")):  # species done from the ROM only
+        if not (folder.parent / "compare.json").exists():
+            html += [
+                f"<h2>#{int(folder.parent.name)} &mdash; from the ROM only</h2>",
+                *rom_block(base, folder.parent.name),
+            ]
     (base / "report.html").write_text("\n".join(html), "utf-8")
     print("wrote", base / "report.html", "for", len(rows), "species")
 
@@ -472,6 +489,10 @@ def main():
     ap.add_argument("--comfy-input", type=Path)
     ap.add_argument("--comfy-output", type=Path)
     ap.add_argument("--blender", default="blender")
+    ap.add_argument(
+        "--pose", help="rom step: pose the models from an animation (idle, faint, ... or its number)"
+    )
+    ap.add_argument("--frame", type=int, help="rom step: which frame of that animation")
     a = ap.parse_args()
     root = a.root.resolve()
     if a.step == "prepare":
@@ -481,7 +502,9 @@ def main():
     elif a.step == "guide":
         guide(root, a.dex, a.comfy_input)
     elif a.step == "rom":
-        from_rom(root, a.dex, a.rom, a.blender)
+        from_rom(
+            root, a.dex, a.rom, a.blender, int(a.pose) if a.pose and a.pose.isdigit() else a.pose, a.frame
+        )
     elif a.step == "repaint":
         repaint(root, a.dex, a.comfy_output)
     else:

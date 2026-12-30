@@ -94,7 +94,7 @@ def edge_users(faces: np.ndarray) -> dict[tuple, list]:
 
 
 def weld(mesh: uf.Mesh, tol: float, only: np.ndarray | None = None, apart=()) -> uf.Mesh:
-    """Vertices closer than tol made one; collapsed and repeated triangles go.
+    """Vertices closer than tol made one; collapsed and repeated triangles go, and so do flaps.
 
     only: a mark per vertex, to weld just those. apart: vertex pairs (low, high) never to be welded.
     """
@@ -125,13 +125,92 @@ def weld(mesh: uf.Mesh, tol: float, only: np.ndarray | None = None, apart=()) ->
     root = np.array([find(i) for i in range(len(v))])
     used, new = np.unique(root, return_inverse=True)
     faces = new[mesh.faces]
-    keep, done = [], set()
-    for i, f in enumerate(faces):
-        key = tuple(sorted(f))
+    keep, done = [], {}
+    for i, f in enumerate(faces.tolist()):
+        k = f.index(min(f))
+        key = (f[k], f[(k + 1) % 3], f[(k + 2) % 3])
         if len(set(key)) == 3 and key not in done:
-            done.add(key)
+            done[key] = i
             keep.append(i)
+    # the same three corners wound both ways is a flap with nothing inside: neither is kept
+    flap = {i for key, i in done.items() if (key[0], key[2], key[1]) in done}
+    keep = [i for i in keep if i not in flap]
     return pick(mesh, keep, v[used], faces)
+
+
+def thicken(mesh: uf.Mesh, gap: float) -> uf.Mesh:
+    """Paper-thin sheets (a leaf, a fin, a flame) given a back of their own.
+
+    A game draws such a sheet as two triangles on the same three corners, one facing each way.
+    As a surface that is no thickness at all, and every edge has four triangles. Here the
+    triangles of one side get their own corners, moved `gap` away behind the other side, and a
+    narrow wall round the rim makes the sheet a thin closed pocket.
+    """
+    faces = mesh.faces.tolist()
+
+    def turn(f):
+        k = f.index(min(f))
+        return (f[k], f[(k + 1) % 3], f[(k + 2) % 3])
+
+    at = {turn(f): i for i, f in enumerate(faces)}
+    twin = {i: at[turn(f[::-1])] for i, f in enumerate(faces) if turn(f[::-1]) in at}
+    if not twin:
+        return mesh
+    going: dict[tuple, list] = {}  # directed edge -> the sheet triangles that run along it
+    for i in twin:
+        for k in range(3):
+            going.setdefault((faces[i][k], faces[i][(k + 1) % 3]), []).append(i)
+    side: dict[int, int] = {}
+    for seed in twin:
+        if seed in side:
+            continue
+        side[seed], side[twin[seed]] = 0, 1
+        stack = [seed]
+        while stack:
+            i = stack.pop()
+            for k in range(3):
+                for j in going.get((faces[i][(k + 1) % 3], faces[i][k]), ()):  # runs the other way: same side
+                    if j != twin[i] and j not in side:
+                        side[j], side[twin[j]] = side[i], 1 - side[i]
+                        stack.append(j)
+                        stack.append(twin[j])
+    v = mesh.verts
+    back = [i for i in twin if side[i] == 1]
+    normal = np.zeros_like(v)
+    for i in back:
+        a, b, c = v[faces[i]]
+        normal[faces[i]] += np.cross(b - a, c - a)
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+    own: dict[int, int] = {}
+    extra = []
+    out = mesh.faces.copy()
+    for i in back:
+        for k in range(3):
+            old = faces[i][k]
+            if old not in own:
+                own[old] = len(v) + len(extra)
+                extra.append(v[old] + gap * normal[old])
+            out[i, k] = own[old]
+    # close the rim: a narrow wall from each edge the front has to itself to the back's copy of it
+    front = {i for i in twin if side[i] == 0}
+    walls, wall_uv, wall_mat = [], [], []
+    for i in front:
+        for k in range(3):
+            a, b = faces[i][k], faces[i][(k + 1) % 3]
+            if any(j in front for j in going.get((b, a), ())):
+                continue
+            ua, ub = mesh.uvs[i, k], mesh.uvs[i, (k + 1) % 3]
+            walls += [(b, a, own[a]), (b, own[a], own[b])]
+            wall_uv += [(ub, ua, ua), (ub, ua, ub)]
+            wall_mat += [mesh.mats[i]] * 2
+    source = mesh.source
+    if source is not None and walls:
+        source = np.concatenate([source, source.max() + 1 + np.arange(len(walls))])
+    if walls:
+        out = np.vstack([out, walls])
+    return uf.Mesh(np.vstack([v, extra]), out, np.concatenate([mesh.uvs, np.array(wall_uv).reshape(-1, 3, 2)]),
+                   np.concatenate([mesh.mats, np.array(wall_mat, int)]), mesh.textures, mesh.colors, scale=mesh.scale,
+                   source=source)  # fmt: skip
 
 
 def mend_slivers(mesh: uf.Mesh, tol: float) -> uf.Mesh:
@@ -140,7 +219,10 @@ def mend_slivers(mesh: uf.Mesh, tol: float) -> uf.Mesh:
     faces, uvs = [list(map(int, f)) for f in mesh.faces], [u.copy() for u in mesh.uvs]
     mats = list(mesh.mats)
     source = None if mesh.source is None else list(mesh.source)
-    for _ in range(30):
+    most = 2 * len(faces)  # a knot of slivers can keep splitting each other: stop there
+    for _ in range(8):
+        if len(faces) > most:
+            break
         users = edge_users(np.array(faces))
         gone: set[int] = set()
         for i in range(len(faces)):
@@ -361,6 +443,7 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
     """(one surface from intersecting parts, what was done to get it). Lengths in mm on a model height_mm tall."""
     mm = float(np.ptp(mesh.verts[:, 1])) / height_mm
     info = {"triangles before": len(mesh.faces), "parts before": int(parts(mesh.faces).max()) + 1}
+    mesh = thicken(mesh, 2 * tol_mm * mm)  # wider than the weld below, narrower than the zip
     whole = mend_slivers(weld(cut(mesh, blender), tol_mm * mm * 0.01), tol_mm * mm * 0.05)
     info["triangles after cutting"] = len(whole.faces)
     seen = visible(whole)

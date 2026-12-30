@@ -223,7 +223,9 @@ Pokémon Stadium 2 (USA) ROM image **that you own** and unfolds them directly:
 It needs no GPU and takes a few seconds a model. Nothing from the ROM is in this repository, and
 the output folder is not committed. The reader is a Python port of the Stadium 2 parser in
 TooTallNate/switch-tools (MIT), which follows Deftones565's importer and the pret/pokestadium
-decompilation. Not handled: effects the game draws at run time (Charmander's tail flame).
+decompilation; the animation reader follows the sampler in pret/pokestadium and the loader in
+team-hippodrome/pokestadiumgs. Not handled: run-time effects other than the flame (smoke, gas,
+Ponyta's fire).
 
 The game builds a model from parts sunk into each other: Squirtle is seven closed shells (head,
 shell, tail, four limbs), and Gengar has a mouth pocket and a tongue inside its head. With
@@ -239,6 +241,17 @@ shell, tail, four limbs), and Gengar has a mouth pocket and a tongue inside its 
 The line where a limb enters the body is then an ordinary edge, folded or cut with a tab like any
 other, and nothing hidden is printed. Triangles cut from one of the model's triangles stay in one
 piece. Without `--blender` the parts are unfolded as they are.
+
+The models are stored standing stiffly. The game's animations are in the ROM as well, and a model
+can be posed at any frame of one:
+
+    uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 4 --pose-sheet     # six frames of its idle, numbered
+    uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 4 --pose idle --frame 24 --unfold --blender blender
+
+`--pose` takes `idle`, `entrance`, `faint`, `hit`, `asleep`, or an animation's number. A flame
+the game only draws while it runs (Charmander's tail) is added as a flat two-sided shape cut to
+the outline of the game's flame picture. Each run also writes `NNN_sides.png`, the model from four
+sides; with `--unfold`, `NNN_viewer.html` is the model turning in the browser.
 
 ### Many species at once
 
