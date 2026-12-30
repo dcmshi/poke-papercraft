@@ -11,6 +11,7 @@ slice unfolded with that model (cuts shared with the designer). The model writte
 scripts/seam_model.json, which unfold.py uses to rank edges, is then fitted on everything.
 """
 
+import importlib
 import io
 import json
 import random
@@ -55,7 +56,10 @@ def score(model, x):
 
 def fit_trees(x, y, rounds: int = 200, leaves: int = 31) -> dict:
     """Gradient-boosted trees (scikit-learn), written out as plain arrays that unfold.tree_scores reads."""
-    from sklearn.ensemble import HistGradientBoostingClassifier  # ty: ignore[unresolved-import]
+    # imported by name: scikit-learn is only in the "fit" dependency group
+    HistGradientBoostingClassifier = importlib.import_module(
+        "sklearn.ensemble"
+    ).HistGradientBoostingClassifier
 
     gb = HistGradientBoostingClassifier(max_iter=rounds, learning_rate=0.1, max_leaf_nodes=leaves,
                                         early_stopping=False, random_state=0).fit(x, y)  # fmt: skip
