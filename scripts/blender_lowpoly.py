@@ -281,6 +281,7 @@ def main():
     ap.add_argument("--height-mm", type=float, default=170.0)
     ap.add_argument("--min-edge-mm", type=float, default=5.0)
     ap.add_argument("--texture", type=int, default=2048)
+    ap.add_argument("--shell-out", type=Path, help="also write the dense solid shell here (OBJ)")
     ap.add_argument("--symmetry", action="store_true", help="force left/right symmetry while reducing")
     ap.add_argument("--no-remesh", action="store_true", help="skip the voxel remesh (input is already clean)")
     a = ap.parse_args(argv)
@@ -363,6 +364,11 @@ def main():
             print(f"[lowpoly] removed {dropped} loose fragments (each under 2% of the surface)")
     m = low.modifiers.new("tri", "TRIANGULATE")
     apply(m)
+    if a.shell_out:  # the clean dense shell, for trying other reducers on
+        bpy.ops.object.select_all(action="DESELECT")
+        low.select_set(True)
+        bpy.ops.wm.obj_export(filepath=str(a.shell_out.resolve()), export_selected_objects=True,
+                              export_materials=False, export_uv=False, export_normals=False)  # fmt: skip
     # collapse to the budget (welding short edges afterwards tears the surface, so it is not done)
     n = len(low.data.polygons)
     if n > a.faces:

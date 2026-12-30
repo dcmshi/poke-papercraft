@@ -19,6 +19,12 @@ hues, invented markings). This takes the colours from the picture instead:
    colours are known for the same spot, and that pairing is applied to what it does not show.
    Without --guide the rest is filled from the nearest painted surface.
 
+With --view front=F.png --view left=L.png --view back=B.png --view right=R.png (views of the
+subject from four sides, such as a multiple-angles image model draws from the one picture) each
+face is painted from the view that sees it best. That recovers what one picture cannot show (the
+far eye, a pattern on the back), but generated views never agree exactly on the pose, so expect
+some colour landing in the wrong place where they differ.
+
 PICTURE.png has the subject on a transparent or plain background. Assumes the model stands along y
 and is roughly symmetric left to right. Writes OUT_DIR/<name>_painted.png (same UVs as LOW.obj, so
 unfold with LOW.obj and this texture) and <name>_pose.png, the picture beside the painted model
@@ -138,24 +144,32 @@ class Camera:
         front = v[:, 2] >= self.zbuf[ix[:, 1], ix[:, 0]] - tol
         return front & ((normals @ self.rot.T)[:, 2] > FACING), px
 
+    def facing(self, points: np.ndarray, normals: np.ndarray, tol: float):
+        """(how squarely each surface point faces the camera, 0 if hidden; pixel in the render)."""
+        ok, px = self.sees(points, normals, tol)
+        return np.where(ok, (normals @ self.rot.T)[:, 2], 0.0), px
 
-def find_camera(verts, faces, mask, guide=None, log=print):
-    """(yaw, pitch) in radians whose outline best matches the picture's; guide = (face colours, picture)."""
+
+def find_camera(verts, faces, mask, guide=None, log=print, yaws=None):
+    """(yaw, pitch) in radians whose outline best matches the picture's; guide = (face colours, picture).
+
+    yaws = the turns (degrees) to try, when the side is already known: a front view is within a
+    quarter turn of 0, a back view of 180.
+    """
     target = fit_square(mask, 96)
+    allowed = sorted({y % 360 for y in yaws}) if yaws is not None else list(range(0, 360, 10))
 
     def iou(yaw, pitch):
         m = outline((verts @ rotation(yaw, pitch).T)[:, :2], faces, 96)
         return float((m & target).sum() / max((m | target).sum(), 1))
 
-    grid = [
-        (iou(math.radians(y), math.radians(p)), y, p) for y in range(0, 360, 10) for p in range(-10, 41, 10)
-    ]
+    grid = [(iou(math.radians(y), math.radians(p)), y, p) for y in allowed for p in range(-10, 41, 10)]
     grid.sort(reverse=True)
     picks = []
     for s, y, p in grid:  # the best few that are not near-duplicates of a better one
         if all(min(abs(y - q[1]), 360 - abs(y - q[1])) >= 30 for q in picks):
             picks.append((s, y, p))
-        if len(picks) == 4:
+        if len(picks) == (4 if yaws is None else 2):
             break
     refined = []
     for _, y, p in picks:
@@ -416,6 +430,117 @@ def paint(
     return np.clip(out, 0, 255).astype(np.uint8), share
 
 
+def texels(mesh: uf.Mesh, size: int):
+    """For each face: (rows, columns, mask of its texels in that window, their 3D points, its normal)."""
+    tri = mesh.verts[mesh.faces]
+    nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    taken = np.zeros((size, size), bool)
+    for i in range(len(mesh.faces)):
+        t = mesh.uvs[i] * size
+        x0, y0 = np.maximum(np.floor(t.min(0)).astype(int) - 2, 0)
+        x1, y1 = np.minimum(np.ceil(t.max(0)).astype(int) + 2, size - 1)
+        d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
+        if abs(d) < 1e-9 or x1 < x0 or y1 < y0:
+            continue
+        xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        b0 = ((t[1, 1] - t[2, 1]) * (xs - t[2, 0]) + (t[2, 0] - t[1, 0]) * (ys - t[2, 1])) / d
+        b1 = ((t[2, 1] - t[0, 1]) * (xs - t[2, 0]) + (t[0, 0] - t[2, 0]) * (ys - t[2, 1])) / d
+        b2 = 1 - b0 - b1
+        edge = 2.0 / max(math.sqrt(abs(d)), 1.0)
+        rows, cols = slice(y0, y1 + 1), slice(x0, x1 + 1)
+        inside = (b0 >= -edge) & (b1 >= -edge) & (b2 >= -edge) & ~taken[rows, cols]
+        if not inside.any():
+            continue
+        taken[rows, cols] |= inside
+        bc = np.clip(np.stack([b0[inside], b1[inside], b2[inside]], 1), 0, 1)
+        bc /= bc.sum(1, keepdims=True)
+        yield rows, cols, inside, bc @ tri[i], nrm[i]
+
+
+def paint_views(mesh: uf.Mesh, views: list, size: int, log=print):
+    """A texture from several pictures of the subject. views = [(name, rgb, mask, Camera, weight)].
+
+    Each face takes its colour from the view that sees it most squarely overall (times that view's
+    weight), and from the next best only where that view cannot see: generated views never quite
+    agree, so mixing them point by point doubles features. What no view sees is filled from the
+    nearest painted surface. Returns (texture, {view name: share %}).
+    """
+    span = float(np.ptp(mesh.verts, axis=0).max())
+    tol = 0.012 * span
+    safe = [np.asarray(Image.fromarray(m).filter(ImageFilter.MinFilter(7))) for _, _, m, _, _ in views]
+    out = np.zeros((size, size, 3), np.float32)
+    state = np.zeros((size, size), np.int16)  # 0 outside, -1 unseen, k+1 = painted from view k
+    where = np.zeros((size, size, 3), np.float32)
+    for rows, cols, inside, p, n in texels(mesh, size):
+        normals = np.repeat(n[None], len(p), 0)
+        scores, colours = [], []
+        for k, (_, rgb, _, cam, weight) in enumerate(views):
+            score, px = cam.facing(p, normals, tol)
+            xy = cam.picture_xy(px)
+            ix = np.clip(xy.round().astype(int), 0, (rgb.shape[1] - 1, rgb.shape[0] - 1))
+            scores.append(np.where(safe[k][ix[:, 1], ix[:, 0]], score * weight, 0.0))
+            colours.append(rgb[ix[:, 1], ix[:, 0], :3])
+        # the whole face from the view that sees it best; other views only where that one cannot see
+        col = np.zeros((len(p), 3), np.float32)
+        pick = np.full(len(p), -1, np.int16)
+        for rank, k in enumerate(np.argsort([-float(sc.mean()) for sc in scores])):
+            # a second-choice view must see the spot squarely: seen at a slant, its drawing of the
+            # subject (a slightly different pose) lands in the wrong place
+            take = (pick == -1) & (scores[k] > (0 if rank == 0 else 0.6 * views[k][4]))
+            col[take] = colours[k][take]
+            pick[take] = k + 1
+        out[rows, cols][inside] = col
+        state[rows, cols][inside] = pick
+        where[rows, cols][inside] = p
+    done, todo = state > 0, state == -1
+    if todo.any() and done.any():
+        out[todo] = nearest_fill(mesh, where, out, done, todo)
+    spread(out, state != 0)
+    used = max(int((state != 0).sum()), 1)
+    share = {v[0]: round(100 * int((state == k + 1).sum()) / used, 1) for k, v in enumerate(views)}
+    share["filled"] = round(100 * int(todo.sum()) / used, 1)
+    log("painted from: " + ", ".join(f"{k} {v:.0f}%" for k, v in share.items()))
+    return np.clip(out, 0, 255).astype(np.uint8), share
+
+
+def nearest_fill(mesh: uf.Mesh, where, out, done, todo, res: int = 32) -> np.ndarray:
+    """Colours for the texels in `todo` from the nearest painted surface (coarser and coarser grids)."""
+    lo = mesh.verts.min(0)
+    cell = float(np.ptp(mesh.verts, axis=0).max()) / res * 1.0001
+    idx = np.minimum(((where[done] - lo) / cell).astype(int), res - 1)
+    flat = (idx[:, 0] * res + idx[:, 1]) * res + idx[:, 2]
+    cnt = np.bincount(flat, minlength=res**3).astype(np.float32).reshape(res, res, res)
+    tot = np.stack([np.bincount(flat, weights=out[done][:, c], minlength=res**3) for c in range(3)], 1)
+    tot = tot.reshape(res, res, res, 3).astype(np.float32)
+    pts = where[todo]
+    colours, left = np.zeros((len(pts), 3), np.float32), np.ones(len(pts), bool)
+    r = res
+    while left.any():
+        q = np.clip(((pts[left] - lo) / (cell * res / r)).astype(int), 0, r - 1)
+        c = cnt[q[:, 0], q[:, 1], q[:, 2]]
+        got = c > 0
+        rows = np.nonzero(left)[0][got]
+        colours[rows] = tot[q[got, 0], q[got, 1], q[got, 2]] / c[got, None]
+        left[rows] = False
+        if r == 1:
+            break
+        r //= 2
+        cnt = cnt.reshape(r, 2, r, 2, r, 2).sum((1, 3, 5))
+        tot = tot.reshape(r, 2, r, 2, r, 2, 3).sum((1, 3, 5))
+    return colours
+
+
+def spread(out: np.ndarray, filled: np.ndarray, rounds: int = 12):
+    """Carry colour a little past every island (in place), so scaled copies do not pick up black."""
+    filled = filled.copy()
+    for _ in range(rounds):
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            take = np.roll(filled, (dy, dx), (0, 1)) & ~filled
+            out[take] = np.roll(out, (dy, dx), (0, 1))[take]
+            filled |= take
+
+
 def pose_sheet(mesh: uf.Mesh, cam: Camera, texture: np.ndarray, picture: Image.Image) -> Image.Image:
     """The picture beside the painted mesh from the same camera."""
     rgb = face_colours(
@@ -431,6 +556,35 @@ def pose_sheet(mesh: uf.Mesh, cam: Camera, texture: np.ndarray, picture: Image.I
     return sheet
 
 
+SIDE_YAWS = {  # where each named view's camera may be, in degrees of turn; sides try both
+    "front": list(range(-30, 31, 5)),
+    "back": list(range(150, 211, 5)),
+    "left": list(range(50, 131, 5)) + list(range(230, 311, 5)),
+    "right": list(range(50, 131, 5)) + list(range(230, 311, 5)),
+}
+SIDE_WEIGHT = {"front": 1.3, "back": 1.2}
+
+
+def several_views(a):
+    """Paint from named views (front / left / back / right), e.g. made by a multiple-angles image model."""
+    mesh = uf.mesh_from_obj(a.obj, None)
+    views = []
+    for item in a.view:
+        side, _, path = item.partition("=")
+        picture = Image.open(path)
+        mask = subject_mask(picture)
+        yaw, pitch = find_camera(mesh.verts, mesh.faces, mask, yaws=SIDE_YAWS[side], log=lambda *_: None)
+        print(
+            f"{side}: camera yaw {round(math.degrees(yaw)) % 360} deg, pitch {round(math.degrees(pitch))} deg"
+        )
+        cam = Camera(mesh.verts, mesh.faces, yaw, pitch, mask)
+        views.append((side, np.asarray(picture.convert("RGB")), mask, cam, SIDE_WEIGHT.get(side, 1.0)))
+    texture, _ = paint_views(mesh, views, a.size)
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(texture).save(a.out_dir / f"{a.obj.stem}_painted.png")
+    print("wrote", a.out_dir / f"{a.obj.stem}_painted.png")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("obj", type=Path)
@@ -439,10 +593,15 @@ def main():
     ap.add_argument("--guide", type=Path, help="the model's own texture for LOW.obj, to tell front from back")
     ap.add_argument("--yaw", type=float, help="camera turn in degrees (with --pitch: skip the search)")
     ap.add_argument("--pitch", type=float, default=None, help="camera tilt in degrees")
+    ap.add_argument("--view", action="append", default=[], metavar="SIDE=PNG",
+                    help="paint from several pictures instead: front=, left=, back=, right= (PICTURE is then "
+                         "ignored unless given as front=). 'left' shows the subject's left side.")  # fmt: skip
     ap.add_argument("--no-mirror", action="store_true", help="the subject is not symmetric left to right")
     ap.add_argument("--size", type=int, default=2048, help="texture size in pixels")
     a = ap.parse_args()
 
+    if a.view:
+        return several_views(a)
     mesh = uf.mesh_from_obj(a.obj, a.guide)
     picture = Image.open(a.picture)
     mask = subject_mask(picture)

@@ -92,6 +92,17 @@ for what it does not, and fills the rest from nearby. `out/model_lowpoly_pose.pn
 beside the painted model to check the match. Then unfold `out/model_lowpoly.obj` with
 `--texture out/model_lowpoly_painted.png`.
 
+**Views from four sides.** A multiple-angles image model (here Qwen Image 2.1 with a
+multiple-angles LoRA, prompts like `<mva> back view, eye-level`) can draw the subject from the
+front, side and back from the one picture; mirror the left view for the right. Those views can
+build the shape (ComfyUI's Pixal3D multi-view template, which also avoided a flat-card failure
+here) and paint it:
+
+    uv run python -I scripts/project_view.py out/model_lowpoly.obj - out --view front=front.png --view left=left.png --view back=back.png --view right=right.png
+
+This recovers the far eye and the pattern on the back, but the generated views do not agree
+exactly on the pose, so some colour lands in the wrong place.
+
 **If you have a shape but no colour at all** and the picture is a straight front view:
 
     uv run python -I scripts/project_front.py out/model_lowpoly.obj front.png out
