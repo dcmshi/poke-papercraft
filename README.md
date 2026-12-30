@@ -118,6 +118,14 @@ designer's PDO as "3D instructions" and sometimes a short building-suggestions t
   tabs, and which steps close a hole.
 - `model_lowpoly_guide.png`: the finished model from four sides, tinted and numbered by piece.
 - On the pages, each piece carries its step number in a circle.
+- `model_lowpoly_viewer.html`: the finished model in 3D, in its printed colours or tinted and
+  numbered by piece. Drag to turn it, scroll to zoom. It is one file that opens offline in any
+  browser.
+
+Every cut gets a glue tab. Where a full tab would overlap a neighbouring face, smaller and more
+tapered ones are tried, then one shaped to fit a slit inside a piece. The few cuts with no room at
+all (under 2% in the archive) get a loose strip with the same number, printed apart, to glue behind
+both edges.
 
 `scripts/instructions.py out/unfold/model_lowpoly_unfold.json` writes them again for an existing net.
 
@@ -132,22 +140,30 @@ the pieces that have to plug a hole with nothing left open to reach through.
 
 ### How the cuts are chosen, and how good they are
 
-Each edge is ranked by how likely a designer would be to cut it, from a small model
-(`scripts/seam_model.json`) fitted to the designers' own cut and fold choices in the archive.
+Each edge is ranked by how likely a designer would be to cut it, by gradient-boosted trees
+(`scripts/seam_model.json`) fitted to the designers' own cut and fold choices in the archive, from
+14 measurements of the edge (fold angle, valley or mountain, length, curvature, colour boundary and
+so on). Fitting needs scikit-learn; unfolding does not.
 
-    uv run python -I scripts/fit_seam_model.py .      # 5-fold cross-validation over all models, then the final fit
+    uv run --group fit python -I scripts/fit_seam_model.py .   # 5-fold cross-validation over all models, then the final fit
     uv run python -I scripts/eval_unfold.py . --n 60  # designer's net vs automatic net of the same mesh
 
 Cross-validated on 629 models (868,000 edges), scoring each model only with a fit that never saw
-it: the ranking separates cut from fold edges with AUC 0.81 (0.70 using the fold angle alone), and
-63% of the automatic cuts are cuts the designer also made (36% would be chance).
+it: the ranking separates cut from fold edges with AUC 0.86 (0.70 using the fold angle alone; 0.81
+for a plain logistic fit), and 68% of the automatic cuts are cuts the designer also made (36% would
+be chance, hand-written rules reach 60%).
 
-Ranked strictly by that model, the unfolder spent its cuts on sharp edges: it cut 75% of edges
-folded more than 60 degrees and 10% of flat ones, where the designers cut 63% and 19%. So the fold
-angle counts for 0.55 of its fitted weight when ranking (`ANGLE_SCALE` in `unfold.py`, stored in the
-model file). On 60 archive models that gives 64% and 14%, at a cost of under one point of shared
-cuts. Piece count, piece size and compactness match the designers' medians; about 6% of cuts still
-get no tab.
+Ranked strictly, the unfolder still spends too many cuts on sharp edges (73% of edges folded over
+60 degrees, where the designers cut 65%), so a quarter of the fold-angle term is taken off
+(`ANGLE_SCALE` in `unfold.py`). Cut rates by fold angle then follow the designers' within a few
+points, as do piece count, piece size and compactness.
+
+Two unfoldings of one mesh can both be good, so the third of cuts that differ is not an error
+count. On 60 archive models the cuts only the unfolder makes are no more often on the face than the
+ones only the designer makes (11% each) and sit on similar folds; they are more often on edges
+under 5 mm (14% against 7%) and more often slits inside a piece (54% against 46%). Whether a net
+can be built is checked separately, by folding it up: the automatic nets close as tightly as the
+designers' (0.05 mm against 0.04 mm) with the same hardest closing piece (10 edges).
 
 ## Development
 

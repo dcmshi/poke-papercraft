@@ -188,6 +188,7 @@ def simulate(net: dict) -> dict:
         "pieces": int(piece.max()) + 1,
         "edges under 5 mm %": 100 * float(np.mean([e["length_mm"] < MIN_EDGE_MM for e in edges])) if edges else 0.0,
         "cuts without a tab %": 100 * float(np.mean([e["tab"] == 0 for e in cuts])) if cuts else 0.0,
+        "cuts with a loose strip %": 100 * float(np.mean([e["tab"] == 2 for e in cuts])) if cuts else 0.0,
         "folds sharper than 120 deg": sum(1 for e in edges if e["folded"] and e["angle_deg"] > SHARP_FOLD_DEG),
         "tiny pieces": int((piece_area < TINY_PIECE_MM2).sum()),
         "edges that cannot be folded or glued flat": sum(1 for e in edges if not e["consistent"]),

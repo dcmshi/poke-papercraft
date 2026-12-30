@@ -164,3 +164,54 @@ def test_angle_scale_turns_the_fold_angle_down_in_the_ranking():
         cut[scale] = np.mean([e.key not in folded for e in flat])
     assert cut[1.0] == 0.0  # ranked by angle: every diagonal is folded, all cuts are on corners
     assert cut[0.0] > 0.0  # ranked by length alone: the long diagonals are cut first
+
+
+def test_tree_scores_walk_each_tree_to_a_leaf():
+    import numpy as np
+
+    import unfold as uf
+
+    trees = {  # tree 1: x0 <= 0.5 ? 1 : (x1 <= 2 ? 10 : 20); tree 2: a single leaf worth 0.25
+        "baseline": 100.0,
+        "feature": [[0, 0, 1, 0, 0], [0]],
+        "threshold": [[0.5, 0.0, 2.0, 0.0, 0.0], [0.0]],
+        "left": [[1, -1, 3, -1, -1], [-1]],
+        "right": [[2, -1, 4, -1, -1], [-1]],
+        "value": [[0.0, 1.0, 0.0, 10.0, 20.0], [0.25]],
+    }
+    x = np.array([[0.5, 9.0], [0.6, 2.0], [0.6, 2.1]])
+    assert uf.tree_scores(trees, x).tolist() == [101.25, 110.25, 120.25]
+    model = {"mean": [0.0] * 14, "std": [1.0] * 14, "coef": [2.0] + [0.0] * 13}
+    feats = np.zeros((1, 14))
+    feats[0, 0] = 3.0
+    assert uf.seam_scores(model, feats, 1.0)[0] == 6.0
+    assert uf.seam_scores(model, feats, 0.5)[0] == 3.0  # half of the fold-angle term taken off
+    assert uf.seam_scores(model | {"trees": trees}, feats, 0.5)[0] == 110.25 - 3.0
+
+
+def test_every_cut_gets_a_tab_or_a_loose_strip(tmp_path):
+    import json
+
+    import unfold as uf
+
+    mesh = _cube()
+    stats = uf.run(mesh, tmp_path, "cube", (210.0, 297.0), 10.0, 4, 5.0, 60, False, tri_per_piece=4.0,
+                   weights=uf.HAND_WEIGHTS)  # fmt: skip
+    net = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))
+    cuts = [e for e in net["edges"] if not e["folded"]]
+    assert all(e["tab"] in (1, 2) for e in cuts)
+    assert stats["tabs"] + stats["loose_tabs"] == stats["cut_edges"] == len(cuts)
+    assert "webgl" in (tmp_path / "cube_viewer.html").read_text("utf-8")
+
+
+def test_a_cut_with_no_room_gets_a_strip_as_long_as_its_edge():
+    import numpy as np
+
+    import unfold as uf
+
+    pos = np.array([[[0.0, 0.0], [20.0, 0.0], [0.0, 10.0]]])
+    flaps = [{"id": 7, "face": 0, "k": 0, "poly": None, "mate": (0, 1)},
+             {"id": 8, "face": 0, "k": 1, "poly": np.zeros((4, 2)), "mate": (0, 0)}]  # fmt: skip
+    strips = uf.loose_strips(pos, flaps, 5.0)
+    assert list(strips) == [-7]
+    assert np.ptp(strips[-7], axis=0).tolist() == [20.0, 8.0]

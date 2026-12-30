@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script 
 import assemble  # noqa: E402
 import instructions  # noqa: E402
 import pdo as pdo_format  # noqa: E402
+import viewer  # noqa: E402
 
 PAGES = {"a4": (210.0, 297.0), "letter": (215.9, 279.4)}
 SEAM_MODEL = Path(__file__).resolve().parent / "seam_model.json"
@@ -35,10 +36,11 @@ FEATURES = ["angle", "angle squared", "valley", "valley angle", "log length", "c
             "on mirror plane", "curvature", "shortest edge of its faces", "faces down", "height", "valence",
             "log face area ratio"]  # fmt: skip
 ANGLE_FEATURES = [0, 1, 3]  # columns of FEATURES that carry the fold angle
-# Share of the fitted fold-angle weight used when ranking edges. At 1.0 the unfolder cut 75% of
-# edges folded over 60 degrees and 10% of flat ones; the designers cut 63% and 19%. 0.55 gives
-# 64% and 14% and costs under one point of the cuts shared with them (60 archive models).
-ANGLE_SCALE = 0.55
+# Share of the logistic fold-angle term left in the ranking. Ranked strictly, the unfolder cut 73% of
+# edges folded over 60 degrees and 14% of flat ones; the designers cut 65% and 18%. 0.75 gives 68%
+# and 16% and costs under half a point of the cuts shared with them (100 held-out archive models).
+ANGLE_SCALE = 0.75
+MIN_TAB_MM = 1.0  # a tab lower than this is not worth cutting out
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
 
@@ -243,6 +245,40 @@ def edge_features(mesh: Mesh, edges: list) -> np.ndarray:
     return np.array(rows, float).reshape(-1, len(FEATURES))
 
 
+def tree_scores(trees: dict, x: np.ndarray) -> np.ndarray:
+    """Sum of the boosted trees' leaf values for each row of x (trees as written by fit_seam_model.py)."""
+    out = np.full(len(x), float(trees["baseline"]))
+    rows = np.arange(len(x))
+    for feat, thr, left, right, value in zip(
+        trees["feature"], trees["threshold"], trees["left"], trees["right"], trees["value"], strict=True
+    ):
+        feat, thr, left, right = np.array(feat), np.array(thr), np.array(left), np.array(right)
+        node = np.zeros(len(x), int)
+        while True:
+            inner = left[node] >= 0
+            if not inner.any():
+                break
+            go_left = x[rows, feat[node]] <= thr[node]
+            node = np.where(inner, np.where(go_left, left[node], right[node]), node)
+        out += np.array(value)[node]
+    return out
+
+
+def seam_scores(model: dict, feats: np.ndarray, angle_scale: float | None = None) -> np.ndarray:
+    """How likely each edge is to be cut (higher = cut), from a seam model and edge_features() rows.
+
+    Boosted trees when the model has them, else its logistic fit. Either way (1 - angle_scale) of
+    the logistic fit's fold-angle term is taken off, so that cuts spread over flat and sharp edges
+    the way the designers' do (a strict ranking spends nearly all of them on sharp ones).
+    """
+    x = (feats - np.array(model["mean"])) / np.array(model["std"])
+    coef = np.array(model["coef"], float)
+    scale = model.get("angle_scale", 1.0) if angle_scale is None else angle_scale
+    angle_term = x[:, ANGLE_FEATURES] @ coef[ANGLE_FEATURES]
+    base = tree_scores(model["trees"], feats) if model.get("trees") else x @ coef
+    return base - (1.0 - scale) * angle_term
+
+
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = 12.0, min_faces: int = 3,
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
@@ -269,12 +305,8 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     if seam_model == "auto" and weights is None and SEAM_MODEL.exists():
         model = json.loads(SEAM_MODEL.read_text("utf-8"))
     if model and edges:
-        x = (edge_features(mesh, edges) - np.array(model["mean"])) / np.array(model["std"])
-        coef = np.array(model["coef"], float)
-        # The fold angle's share of the score, turned down so that cuts spread over flat and sharp
-        # edges the way the designers' do (a strict ranking spends nearly all of them on sharp ones).
-        coef[ANGLE_FEATURES] *= model.get("angle_scale", 1.0) if angle_scale is None else angle_scale
-        score = dict(zip((id(e) for e in edges), x @ coef, strict=True))
+        feats = edge_features(mesh, edges)
+        score = dict(zip((id(e) for e in edges), seam_scores(model, feats, angle_scale), strict=True))
 
         def cost(e: Edge):
             return score[id(e)]
@@ -399,7 +431,17 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
         u, w = a - p, b - p
         return math.atan2(abs(u[0] * w[1] - u[1] * w[0]), float(u @ w))
 
-    def build(face, k, mate, km, h, cap=45.0):
+    def wedge(face, k, mate, km):
+        """(end, angle) when this edge and its mate meet at a point on the page (a slit in one piece)."""
+        p0, p1 = pos[face, k], pos[face, (k + 1) % 3]
+        q0, q1 = pos[mate, km], pos[mate, (km + 1) % 3]  # glued: p0 on q1, p1 on q0
+        for end, s, a, b, q in ((0, p0, p1, q0, q1), (1, p1, p0, q1, q0)):
+            if np.linalg.norm(s - q) < 1e-4:
+                u, w = a - s, b - s
+                return end, math.atan2(abs(u[0] * w[1] - u[1] * w[0]), float(u @ w))
+        return None
+
+    def build(face, k, mate, km, h, cap=45.0, slit=None):
         p0, p1, opp = pos[face, k], pos[face, (k + 1) % 3], pos[face, (k + 2) % 3]
         d = p1 - p0
         length = float(np.linalg.norm(d))
@@ -412,6 +454,9 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
         # the tab hides under the mating face, so it may not be wider than that face's corners
         a0 = min(math.radians(cap), 0.9 * corner_angle(mate, (km + 1) % 3))
         a1 = min(math.radians(cap), 0.9 * corner_angle(mate, km))
+        if slit:  # stay inside the slit: no wider at its closed end than the slit itself
+            end, angle = slit
+            a0, a1 = (min(a0, angle), a1) if end == 0 else (a0, min(a1, angle))
         cot = 1 / math.tan(max(a0, 0.05)) + 1 / math.tan(max(a1, 0.05))
         h = min(h, 0.98 * length / cot)
         t0 = p0 + d * (h / math.tan(max(a0, 0.05))) + nrm * h
@@ -449,17 +494,59 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
                 break
             if placed:
                 break
-        if not placed:  # no room on either side: glue edge to edge, still numbered
+        if not placed and island[e.f] == island[e.g]:
+            # a slit inside one piece: a tab tapered to the slit's own angle, slim but better than none
+            for share in (0.9, 0.6, 0.35):
+                for face, k, mate, km in ((e.f, e.kf, e.g, e.kg), (e.g, e.kg, e.f, e.kf)):
+                    found = wedge(face, k, mate, km)
+                    if not found:
+                        continue
+                    poly = build(face, k, mate, km, width, 45.0, (found[0], share * found[1]))
+                    if poly is None:
+                        continue
+                    d = poly[1] - poly[0]
+                    t = poly[3] - poly[0]
+                    if abs(float(d[0] * t[1] - d[1] * t[0])) / float(np.linalg.norm(d)) < MIN_TAB_MM:
+                        continue
+                    tris = np.array([[poly[0], poly[1], poly[2]], [poly[0], poly[2], poly[3]]])
+                    isl = int(island[face])
+                    others = [x for x in faces_of[isl] if x != face]
+                    if tri_overlap(tris, pos[others], eps) or (
+                        extra.get(isl) and tri_overlap(tris, np.array(extra[isl]), eps)
+                    ):
+                        continue
+                    extra.setdefault(isl, []).extend(tris)
+                    flaps.append({"id": n, "face": face, "k": k, "poly": poly, "mate": (mate, km)})
+                    placed = True
+                    break
+                if placed:
+                    break
+        if not placed:  # no room on either side: a loose strip, printed apart, is glued behind both edges
             flaps.append({"id": n, "face": e.f, "k": e.kf, "poly": None, "mate": (e.g, e.kg)})
     return flaps
+
+
+def loose_strips(pos, flaps, width: float) -> dict[int, np.ndarray]:
+    """{-tab id: rectangle (4,2)} for every cut that got no tab: as long as the edge, folded along its middle."""
+    out = {}
+    for fl in flaps:
+        if fl["poly"] is None:
+            f, k = fl["face"], fl["k"]
+            length = max(float(np.linalg.norm(pos[f, (k + 1) % 3] - pos[f, k])), 6.0)
+            h = 2 * min(width, 4.0)
+            out[-fl["id"]] = np.array([[0, 0], [length, 0], [length, h], [0, h]], float)
+    return out
 
 
 # ------------------------------------------------------------------ layout and drawing
 
 
-def layout(pos, island, flaps, page, margin: float, gap: float = 3.0):
-    """Place each piece on a page. Returns ({island: (R, t, page index)}, page count)."""
-    pts: dict[int, list] = {}
+def layout(pos, island, flaps, page, margin: float, gap: float = 3.0, loose: dict | None = None):
+    """Place each piece (and each loose strip, keyed by its negative id) on a page.
+
+    Returns ({island: (R, t, page index)}, page count).
+    """
+    pts: dict[int, list] = {k: [v] for k, v in (loose or {}).items()}
     for i, isl in enumerate(island):
         pts.setdefault(int(isl), []).append(pos[i])
     for fl in flaps:
@@ -551,6 +638,7 @@ def render(
     dpi: int,
     lines=True,
     labels: dict | None = None,
+    loose: dict | None = None,
 ):
     """Page images. labels = {island id: build step}, drawn as a circled number on each piece."""
     k = dpi / 25.4
@@ -605,6 +693,14 @@ def render(
         inward = mp[(mk + 2) % 3] - mid
         inward = inward / max(np.linalg.norm(inward), 1e-9) * min(2.2 * k, np.linalg.norm(inward) * 0.4)
         draws[place[misl][2]].text(tuple(mid + inward), label, fill=(60, 60, 60), font=font, anchor="mm")
+    for key, rect in (loose or {}).items():  # backing strips for the cuts that have no tab
+        d = draws[place[key][2]]
+        q = to_px(key, rect)
+        d.polygon([tuple(x) for x in q], fill=(255, 255, 255), outline=(0, 0, 0), width=lw)
+        dashed(d, tuple((q[0] + q[3]) / 2), tuple((q[1] + q[2]) / 2), (1.2 * k, 0.8 * k), lw)
+        for a, b in ((0.25, 0.75), (0.75, 0.25)):
+            c = (q[0] + q[1]) / 2 * a + (q[2] + q[3]) / 2 * b
+            d.text(tuple(c), str(-key), fill=(60, 60, 60), font=font, anchor="mm")
     if labels:
         big = ImageFont.load_default(size=max(12, round(3.4 * k)))
         best: dict[int, tuple[float, np.ndarray]] = {}
@@ -639,7 +735,7 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
     for fl in flaps or []:
         f, k = fl["face"], fl["k"]
         key = tuple(sorted((int(mesh.faces[f, k]), int(mesh.faces[f, (k + 1) % 3]))))
-        tab[key] = (fl["id"], int(fl["poly"] is not None), f)
+        tab[key] = (fl["id"], 1 if fl["poly"] is not None else 2, f)  # 2: a loose strip
     rows = []
     for e in edges:
         gid, has_tab, tab_face = tab.get(e.key, (0, 0, -1))
@@ -663,7 +759,8 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
     pos, island, folded, edges = unfold(mesh, area, max_faces, keep_seams, tri_per_piece, **kw)
     flaps = make_flaps(mesh, pos, island, folded, edges, flap)
-    place, pages = layout(pos, island, flaps, page, margin)
+    loose = loose_strips(pos, flaps, flap)
+    place, pages = layout(pos, island, flaps, page, margin, loose=loose)
     ids = sorted(set(int(i) for i in island))
     stats = {
         "name": name,
@@ -674,7 +771,7 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         "fold_edges": len(folded),
         "cut_edges": len(edges) - len(folded),
         "tabs": sum(1 for f in flaps if f["poly"] is not None),
-        "cuts_without_room_for_a_tab": sum(1 for f in flaps if f["poly"] is None),
+        "loose_tabs": len(loose),
     }
     if mesh.designer_fold:  # how closely the cuts match the designer's
         keys = {e.key for e in edges}
@@ -694,7 +791,8 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         net["piece_page"] = piece_page
         steps = instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
-        imgs = render(mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of)
+        (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
+        imgs = render(mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose)
         buf = io.BytesIO()
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())

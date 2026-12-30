@@ -86,6 +86,17 @@ def _ids(ids: list[int], most: int = 14) -> str:
     return ", ".join(map(str, ids[:most])) + (f" and {len(ids) - most} more" if len(ids) > most else "")
 
 
+def loose_note(net: dict) -> list[str]:
+    ids = sorted(e["glue_id"] for e in net["edges"] if not e["folded"] and e.get("tab") == 2)
+    if not ids:
+        return []
+    return [
+        f"{len(ids)} cuts have no room for a tab of their own ({_ids(ids, 30)}). Each has a loose strip",
+        "with the same number, printed apart: fold it along its dashed middle and glue it behind both edges.",
+        "",
+    ]
+
+
 def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | None = None, notes=()) -> str:
     v3 = np.array(net["verts3d_mm"], float)
     pages = max(page_of.values()) + 1 if page_of else None
@@ -99,6 +110,7 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
         "valley folds (fold towards you). Every glue tab carries a small number; glue it under the edge",
         "that carries the same number. The big circled number on a piece is its step below.",
         "",
+        *loose_note(net),
         "Cut out and pre-fold one piece at a time, in order. Build from the top down:",
         f"start with piece 1 ({rows[0]['where']}) and finish with piece {rows[-1]['step']} ({rows[-1]['where']}).",
         f"{name}_guide.png shows where every piece sits on the finished model.",

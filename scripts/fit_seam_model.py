@@ -1,8 +1,10 @@
 """Fit the seam model: how likely a designer is to cut an edge, from local properties of the edge.
 
-    uv run python -I scripts/fit_seam_model.py ROOT [--folds 5] [--nets 25] [--seed 0]
+    uv run --group fit python -I scripts/fit_seam_model.py ROOT [--folds 5] [--nets 25] [--seed 0] [--no-trees]
 
-Logistic regression on every interior edge of every archive mesh (label: the designer cut it).
+Gradient-boosted trees (and a logistic regression, which --no-trees uses alone) on every interior
+edge of every archive mesh (label: the designer cut it). Fitting the trees needs scikit-learn (the
+"fit" dependency group); using them does not: they are written out as plain numbers.
 Scored by cross-validation over whole models: the models are shuffled into --folds slices, each
 slice is scored by a model fitted on the others, at the edge level (AUC) and on --nets nets per
 slice unfolded with that model (cuts shared with the designer). The model written to
@@ -48,7 +50,33 @@ def fit(x, y):
 
 
 def score(model, x):
-    return ((x - np.array(model["mean"])) / np.array(model["std"])) @ np.array(model["coef"])
+    return uf.seam_scores(model, x, 1.0)
+
+
+def fit_trees(x, y, rounds: int = 200, leaves: int = 31) -> dict:
+    """Gradient-boosted trees (scikit-learn), written out as plain arrays that unfold.tree_scores reads."""
+    from sklearn.ensemble import HistGradientBoostingClassifier  # ty: ignore[unresolved-import]
+
+    gb = HistGradientBoostingClassifier(max_iter=rounds, learning_rate=0.1, max_leaf_nodes=leaves,
+                                        early_stopping=False, random_state=0).fit(x, y)  # fmt: skip
+    out = {"baseline": float(np.ravel(gb._baseline_prediction)[0]), "feature": [], "threshold": [], "left": [],
+           "right": [], "value": []}  # fmt: skip
+    for (pred,) in gb._predictors:
+        n = pred.nodes
+        leaf = n["is_leaf"].astype(bool)
+        out["feature"].append(np.where(leaf, 0, n["feature_idx"].astype(int)).tolist())
+        out["threshold"].append([float(t) for t in np.where(leaf, 0.0, n["num_threshold"])])
+        out["left"].append(np.where(leaf, -1, n["left"].astype(int)).tolist())
+        out["right"].append(np.where(leaf, -1, n["right"].astype(int)).tolist())
+        out["value"].append([round(float(v), 5) for v in np.where(leaf, n["value"], 0.0)])
+    return out
+
+
+def fit_model(x, y, trees: bool) -> dict:
+    model = fit(x, y)
+    if trees:
+        model["trees"] = fit_trees(x, y)
+    return model
 
 
 def arg(name, default):
@@ -58,6 +86,7 @@ def arg(name, default):
 def main():
     root = Path(sys.argv[1]).resolve()
     folds, nets, seed = arg("--folds", 5), arg("--nets", 25), arg("--seed", 0)
+    trees = "--no-trees" not in sys.argv
     index = json.loads((root / "dataset" / "index.json").read_text("utf-8"))
     rows = [
         r for r in index["meshes"] if r["role"] == "model" and r["parts"] > 3 and 60 <= r["triangles"] <= 4000
@@ -89,7 +118,9 @@ def main():
     for k in range(folds):
         train = [r["mesh"] for r in rows if fold_of[r["model_id"]] != k]
         test = [r for r in rows if fold_of[r["model_id"]] == k]
-        model = fit(np.concatenate([xs[m] for m in train]), np.concatenate([ys[m] for m in train]))
+        model = fit_model(
+            np.concatenate([xs[m] for m in train]), np.concatenate([ys[m] for m in train]), trees
+        )
         xt, yt = np.concatenate([xs[r["mesh"]] for r in test]), np.concatenate([ys[r["mesh"]] for r in test])
         a, a0 = auc(score(model, xt), yt), auc(xt[:, 0], yt)
         sample = [r for r in test if 150 <= r["triangles"] <= 2000]
@@ -112,14 +143,16 @@ def main():
           f"{t[:, 3].mean():>8.2f}{t[:, 4].mean():>12.2f}{t[:, 5].mean():>10.2f}")  # fmt: skip
     print(f"spread across folds (std): AUC {t[:, 0].std():.3f}, precision {t[:, 2].std():.3f}")
 
-    final = fit(np.concatenate(list(xs.values())), np.concatenate(list(ys.values())))
+    final = fit_model(np.concatenate(list(xs.values())), np.concatenate(list(ys.values())), trees)
     final["cross_validation"] = {"folds": folds, "seed": seed, "auc": round(float(t[:, 0].mean()), 4),
                                  "cut_precision": round(float(t[:, 2].mean()), 4),
                                  "cut_recall": round(float(t[:, 3].mean()), 4)}  # fmt: skip
-    print("\nFinal model, fitted on all models. Weights per standard deviation (positive = more likely cut):")
+    print(
+        "\nFinal model, fitted on all models. Logistic weights per standard deviation (positive = more likely cut):"
+    )
     for name, c in sorted(zip(uf.FEATURES, final["coef"], strict=True), key=lambda p: -abs(p[1])):
         print(f"  {name:28}{c:+.2f}")
-    uf.SEAM_MODEL.write_text(json.dumps(final, indent=1), "utf-8")
+    uf.SEAM_MODEL.write_text(json.dumps(final, separators=(",", ":")), "utf-8")
     print(f"\nwrote {uf.SEAM_MODEL}")
 
 

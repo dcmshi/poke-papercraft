@@ -77,6 +77,7 @@ def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
         out["build: " + k] = float(sim[k])
     if tabs:
         out["cuts without a tab %"] = sim["cuts without a tab %"]
+        out["cuts with a loose strip %"] = sim["cuts with a loose strip %"]
     for lo, hi in ANGLE_BINS:
         sel = [e for e in edges if lo <= math.degrees(e.angle) < hi]
         label = f"cut rate at {lo}-{min(hi, 180)} deg %"

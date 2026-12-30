@@ -50,13 +50,14 @@ def drop_small_islands(mesh, min_share: float) -> int:
     return len(small) if len(small) < len(islands) else 0
 
 
-def paint_from_vertex_colours(high, attr, low, img, res: int = 256, reach: int = 6):
+def paint_from_vertex_colours(high, attr, low, img, res: int = 256, reach: int = 6, smooth: int = 2):
     """Fill img (the low mesh's UV atlas) from the high mesh's vertex colours.
 
     The colours are averaged into a res^3 grid over the model, leaving out unpainted (black)
     vertices. Each texel takes the first filled cell met along its face normal from outside inwards
     (the low surface sits a little off the high one, which may have inner walls), or failing that
-    the same place in a coarser copy of the grid.
+    the same place in a coarser copy of the grid. smooth = rounds of averaging with neighbouring
+    cells (the texture model paints blotchy; papercraft wants flat colour).
     """
     nv = len(high.vertices)
     co = np.empty(nv * 3, np.float32)
@@ -83,6 +84,12 @@ def paint_from_vertex_colours(high, attr, low, img, res: int = 256, reach: int =
     total = np.stack([np.bincount(flat, weights=col[:, c], minlength=res**3) for c in range(3)], 1)
     levels = []  # (cells per side, count, colour sum), finest first
     cnt, tot, r = count.reshape(res, res, res), total.reshape(res, res, res, 3).astype(np.float32), res
+    filled = cnt > 0
+    for _ in range(smooth):  # even out blotches: each filled cell averages with its filled neighbours
+        for axis in range(3):
+            cnt = cnt + np.roll(cnt, 1, axis) + np.roll(cnt, -1, axis)
+            tot = tot + np.roll(tot, 1, axis) + np.roll(tot, -1, axis)
+        cnt, tot = cnt * filled, tot * filled[..., None]
     while r >= 4:
         levels.append((r, cnt, tot))
         r //= 2
@@ -144,6 +151,9 @@ def paint_from_vertex_colours(high, attr, low, img, res: int = 256, reach: int =
         view = px[y0 : y1 + 1, x0 : x1 + 1]
         view[inside, :3] = out
         done[y0 : y1 + 1, x0 : x1 + 1] |= inside
+    # vertex colours are linear light; an 8-bit image holds sRGB values
+    rgb = np.clip(px[..., :3], 0, 1)
+    px[..., :3] = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * rgb ** (1 / 2.4) - 0.055)
     img.pixels.foreach_set(px.ravel())
 
 
