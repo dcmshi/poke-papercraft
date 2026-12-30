@@ -22,6 +22,9 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP", "SIM"]
 ignore = ["E501"]  # the formatter keeps code within the limit; long strings are left alone
 
+[tool.ruff.lint.isort]
+known-first-party = ["archive", "pdo", "unfold"]  # scripts/; also stops the archive/ data folder confusing it
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["scripts"]

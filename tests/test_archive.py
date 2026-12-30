@@ -1,10 +1,10 @@
 import struct
 import zlib
 
-import pdo
 import pytest
 
 import archive
+import pdo
 
 
 def test_gen_of():
