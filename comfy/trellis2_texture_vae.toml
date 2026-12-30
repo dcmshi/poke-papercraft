@@ -1,0 +1,10 @@
+# TRELLIS.2 texture VAE, for the textured image-to-3D graph in this folder.
+# The shape VAE, DINOv3 encoder and the all-stages model file come from the ComfyUI repo's own
+# image_to_3d manifest. Fetch with that repo's fetch_models.py:
+#   uv run --no-sync custom_py_utils/fetch_models.py <this file>
+
+[[file]]
+dest = "vae/trellis_2_texture_vae_bf16.safetensors"
+url  = "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors"
+size = 948461364
+note = "TRELLIS.2 (Microsoft, MIT) texture VAE bf16, 0.95 GB, for VaeDecodeTextureTrellis."

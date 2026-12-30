@@ -24,9 +24,16 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder from the path
+import assemble  # noqa: E402
 import pdo as pdo_format  # noqa: E402
 
 PAGES = {"a4": (210.0, 297.0), "letter": (215.9, 279.4)}
+SEAM_MODEL = Path(__file__).resolve().parent / "seam_model.json"
+HAND_WEIGHTS = (2.6, 1.0, 1.7, 1.1)
+FEATURES = ["angle", "angle squared", "valley", "valley angle", "log length", "colour boundary", "horizontal",
+            "on mirror plane", "curvature", "shortest edge of its faces", "faces down", "height", "valence",
+            "log face area ratio"]  # fmt: skip
+MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
 
 @dataclass
@@ -65,6 +72,7 @@ def mesh_from_pdo(model) -> Mesh:
             Image.frombytes("RGB", (t["width"], t["height"]), t["rgb"]) if t and t["rgb"] else None
         )
         colors.append(tuple(int(max(0.0, min(1.0, c)) * 255) for c in m["color"][:3]))
+    mats = [m if m < len(textures) else len(textures) for m in mats]  # 0xFFFFFFFF = no material
     nm = max(mats, default=0) + 1
     textures += [None] * (nm - len(textures))
     colors += [(255, 255, 255)] * (nm - len(colors))
@@ -187,13 +195,55 @@ def find_edges(mesh: Mesh):
     return inner, other
 
 
+def edge_features(mesh: Mesh, edges: list) -> np.ndarray:
+    """One row per edge, columns as FEATURES. Assumes y is up and the model faces along z."""
+    v, f = mesh.verts, mesh.faces
+    size = max(float(np.ptp(v, axis=0).max()), 1e-9)
+    lo, hi = v.min(0), v.max(0)
+    mid_x = (lo[0] + hi[0]) / 2
+    n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    area = np.maximum(np.linalg.norm(n, axis=1) / 2, 1e-12)
+    n /= 2 * area[:, None]
+    # angle deficit (curvature) and valence per vertex
+    deficit = np.full(len(v), 2 * math.pi)
+    valence = np.zeros(len(v))
+    for k in range(3):
+        p, a, b = v[f[:, k]], v[f[:, (k + 1) % 3]], v[f[:, (k + 2) % 3]]
+        u, w = a - p, b - p
+        ang = np.arctan2(np.linalg.norm(np.cross(u, w), axis=1), np.einsum("ij,ij->i", u, w))
+        np.subtract.at(deficit, f[:, k], ang)
+        np.add.at(valence, f[:, k], 1)
+    elen = np.stack([np.linalg.norm(v[f[:, (k + 1) % 3]] - v[f[:, k]], axis=1) for k in range(3)], 1)
+    mean_len = np.mean([e.length for e in edges])
+    rows = []
+    for e in edges:
+        a, b = v[e.key[0]], v[e.key[1]]
+        valley = float(not e.convex and e.angle > math.radians(5))
+        t = e.angle / math.pi
+        d = b - a
+        rows.append([
+            t, t * t, valley, valley * t,
+            math.log(min(max(e.length / mean_len, 0.05), 20.0)),
+            float(mesh.mats[e.f] != mesh.mats[e.g]),
+            1.0 - abs(d[1]) / max(e.length, 1e-12),
+            float(abs(a[0] - mid_x) < 0.01 * size and abs(b[0] - mid_x) < 0.01 * size),
+            (abs(deficit[e.key[0]]) + abs(deficit[e.key[1]])) / (2 * math.pi),
+            float(e.length <= 1.0001 * min(elen[e.f].min(), elen[e.g].min())),
+            -(n[e.f, 1] + n[e.g, 1]) / 2,
+            ((a[1] + b[1]) / 2 - lo[1]) / max(hi[1] - lo[1], 1e-9),
+            (valence[e.key[0]] + valence[e.key[1]]) / 12,
+            abs(math.log(area[e.f] / area[e.g])),
+        ])  # fmt: skip
+    return np.array(rows, float).reshape(-1, len(FEATURES))
+
+
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = 12.0, min_faces: int = 3,
-           weights=(2.6, 1.0, 1.7, 1.1), min_fill: float = 0.0):  # fmt: skip
+           weights=None, min_fill: float = 0.0, seam_model="auto"):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
-    weights = (fold angle, valley fold, colour boundary, edge length): how strongly each argues for a
-    cut. The defaults are the log-odds measured on the Paperpokes designers' own unfolds
-    (scripts/designer_stats.py). Joining stops at about one piece per tri_per_piece triangles (their
+    Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
+    exists (fitted to the Paperpokes designers' unfolds by fit_seam_model.py), otherwise by weights =
+    (fold angle, valley fold, colour boundary, edge length), default HAND_WEIGHTS. Joining stops at about one piece per tri_per_piece triangles (their
     median is 12), then pieces smaller than min_faces are joined to a neighbour where possible.
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
@@ -208,15 +258,25 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     tri_area = 0.5 * ab * y
     edges, _ = find_edges(mesh)
     mean_len = np.mean([e.length for e in edges]) if edges else 1.0
-    w_angle, w_valley, w_mat, w_len = weights
+    model = seam_model if isinstance(seam_model, dict) else None
+    if seam_model == "auto" and weights is None and SEAM_MODEL.exists():
+        model = json.loads(SEAM_MODEL.read_text("utf-8"))
+    if model and edges:
+        x = (edge_features(mesh, edges) - np.array(model["mean"])) / np.array(model["std"])
+        score = dict(zip((id(e) for e in edges), x @ np.array(model["coef"]), strict=True))
 
-    def cost(e: Edge):
-        return (
-            w_angle * min(math.degrees(e.angle) / 90.0, 1.0)
-            + (w_valley if not e.convex and e.angle > math.radians(5) else 0.0)
-            + (w_mat if mesh.mats[e.f] != mesh.mats[e.g] else 0.0)
-            - w_len * math.log(max(e.length / mean_len, 0.05))
-        )
+        def cost(e: Edge):
+            return score[id(e)]
+    else:
+        w_angle, w_valley, w_mat, w_len = weights or HAND_WEIGHTS
+
+        def cost(e: Edge):
+            return (
+                w_angle * min(math.degrees(e.angle) / 90.0, 1.0)
+                + (w_valley if not e.convex and e.angle > math.radians(5) else 0.0)
+                + (w_mat if mesh.mats[e.f] != mesh.mats[e.g] else 0.0)
+                - w_len * math.log(max(e.length / mean_len, 0.05))
+            )
 
     if keep_seams:
         order = [e for e in edges if e.key in mesh.designer_fold]
@@ -229,7 +289,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     folded: set[tuple] = set()
     eps = 1e-6 * max(1.0, float(np.ptp(v, axis=0).max()))
 
-    def join(e: Edge) -> bool:
+    def join(e: Edge, limit: int | None = None) -> bool:
         ia, ib = int(island[e.f]), int(island[e.g])
         if ia == ib or not e.consistent:
             return False
@@ -237,7 +297,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
         if len(members[ia]) < len(members[ib]):  # move the smaller piece
             ia, ib, fa, ka, fb, kb = ib, ia, fb, kb, fa, ka
         ma, mb = members[ia], members[ib]
-        if len(ma) + len(mb) > max_faces:
+        if len(ma) + len(mb) > (limit or max_faces):
             return False
         p0, p1 = pos[fa, ka], pos[fa, (ka + 1) % 3]
         q0, q1 = pos[fb, kb], pos[fb, (kb + 1) % 3]  # q0 meets p1, q1 meets p0
@@ -281,13 +341,16 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 cands = sorted(
                     {id(e): e for face in members[isl] for e in by_face.get(face, [])}.values(), key=cost
                 )
-                if any(join(e) for e in cands):
+                if any(
+                    join(e, max_faces + 2 * min_faces) for e in cands
+                ):  # a scrap may push a piece just over
                     changed = True
     return pos, island, folded, edges
 
 
 def mesh_from_dataset(m: dict, scale: float) -> Mesh:
     """Mesh from a dataset/meshes/*.json file (no textures): used to score seams against the designer's."""
+    m_all = m.get("materials", [])
     verts, faces, uvs, mats, fold = [], [], [], [], set()
     base = 0
     for o in m["objects"]:
@@ -304,6 +367,7 @@ def mesh_from_dataset(m: dict, scale: float) -> Mesh:
             if e[4] == "fold":
                 fold.add(tuple(sorted((e[0] + base, e[1] + base))))
         base += len(o["vertices"])
+    mats = [m if m < len(m_all) else len(m_all) for m in mats]  # 0xFFFFFFFF = no material
     nm = max(mats, default=0) + 1
     return Mesh(np.array(verts, float).reshape(-1, 3), np.array(faces, int).reshape(-1, 3),
                 np.array(uvs, float).reshape(-1, 3, 2), np.array(mats, int), [None] * nm,
@@ -349,7 +413,7 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
             continue
         n += 1
         placed = False
-        for h in (width, width * 0.6):
+        for h in (width, width * 0.6, width * 0.35):
             for face, k, mate, km in ((e.f, e.kf, e.g, e.kg), (e.g, e.kg, e.f, e.kf)):
                 poly = build(face, k, mate, km, h)
                 if poly is None:
@@ -512,6 +576,33 @@ def render(mesh: Mesh, pos, island, folded, edges, flaps, place, pages, page, dp
     return out
 
 
+def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
+    """The net as plain data: what assemble.py folds up and what <name>_unfold.json holds."""
+    ids = sorted(set(int(i) for i in island))
+    remap = {isl: n for n, isl in enumerate(ids)}
+    tab = {}
+    for fl in flaps or []:
+        f, k = fl["face"], fl["k"]
+        key = tuple(sorted((int(mesh.faces[f, k]), int(mesh.faces[f, (k + 1) % 3]))))
+        tab[key] = (fl["id"], int(fl["poly"] is not None), f)
+    rows = []
+    for e in edges:
+        gid, has_tab, tab_face = tab.get(e.key, (0, 0, -1))
+        rows.append({
+            "v": [int(e.key[0]), int(e.key[1])], "f": int(e.f), "g": int(e.g),
+            "length_mm": round(e.length * mesh.scale, 3), "angle_deg": round(math.degrees(e.angle), 3),
+            "convex": bool(e.convex), "consistent": bool(e.consistent), "folded": e.key in folded,
+            "glue_id": gid, "tab": has_tab, "tab_face": int(tab_face),
+        })  # fmt: skip
+    return {
+        "verts3d_mm": np.round(mesh.verts * mesh.scale, 3).tolist(),
+        "faces": mesh.faces.tolist(),
+        "piece": [remap[int(i)] for i in island],
+        "pos2d_mm": np.round(pos, 3).tolist(),
+        "edges": rows,
+    }
+
+
 def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, flap, dpi, keep_seams, lines=True,
         tri_per_piece=12.0, **kw):  # fmt: skip
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
@@ -536,6 +627,11 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         both = len(mine & theirs)
         stats["designer_cut_precision"] = round(both / max(len(mine), 1), 3)
         stats["designer_cut_recall"] = round(both / max(len(theirs), 1), 3)
+    net = net_dict(mesh, pos, island, folded, edges, flaps)
+    sim = assemble.simulate(net)
+    stats["closure_gap_mm"] = round(sim["closure gap max mm"], 4)
+    stats["build_warnings"] = assemble.warnings(sim)
+    stats["largest_plug_edges"] = sim.get("largest plug (edges)", 0)
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
         imgs = render(mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines)
@@ -543,19 +639,8 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())
         imgs[0].save(out_dir / f"{name}_page1.png")
-        remap = {isl: n for n, isl in enumerate(ids)}
         (out_dir / f"{name}_unfold.json").write_text(
-            json.dumps(
-                {
-                    "stats": stats,
-                    "page_mm": page,
-                    "faces": mesh.faces.tolist(),
-                    "piece": [remap[int(i)] for i in island],
-                    "pos2d_mm": np.round(pos, 3).tolist(),
-                    "folded_edges": sorted(folded),
-                }
-            ),
-            "utf-8",
+            json.dumps({"stats": stats, "page_mm": page, **net}), "utf-8"
         )
     return stats
 
@@ -567,7 +652,7 @@ def main():
     ap.add_argument("--page", choices=PAGES, default="a4")
     ap.add_argument("--margin", type=float, default=10.0, help="page margin in mm")
     ap.add_argument("--height-mm", type=float, help="height of the built model (default: designer's scale)")
-    ap.add_argument("--max-faces", type=int, default=40, help="most triangles in one piece")
+    ap.add_argument("--max-faces", type=int, default=MAX_FACES, help="most triangles in one piece")
     ap.add_argument("--flap", type=float, default=5.0, help="glue tab width in mm")
     ap.add_argument("--tri-per-piece", type=float, default=12.0, help="aim for this many triangles a piece")
     ap.add_argument("--dpi", type=int, default=200)
@@ -584,7 +669,14 @@ def main():
     stats = run(mesh, a.out_dir, a.model.stem, PAGES[a.page], a.margin, a.max_faces, a.flap, a.dpi,
                 a.keep_seams, not a.lineless, a.tri_per_piece)  # fmt: skip
     for k, v in stats.items():
-        print(f"{k:>30}: {v}")
+        if k != "build_warnings":
+            print(f"{k:>30}: {v}")
+    print(
+        "\nSimulated assembly: "
+        + ("closes" if stats["closure_gap_mm"] <= assemble.CLOSURE_OK_MM else "DOES NOT CLOSE")
+    )
+    for w in stats["build_warnings"]:
+        print("  - " + w)
 
 
 if __name__ == "__main__":

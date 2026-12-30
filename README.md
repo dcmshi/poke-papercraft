@@ -33,12 +33,80 @@ reads them (ported from [rodrigorc/papercraft](https://github.com/rodrigorc/pape
 
 ## New templates
 
-    blender -b -P scripts/blender_lowpoly.py -- model.glb out --faces 630 --height-mm 170
-    uv run python -I scripts/unfold.py out/model_lowpoly.obj out/unfold --texture out/model_lowpoly.png --height-mm 170
-    uv run python -I scripts/eval_unfold.py . --n 60  # score the rules against the designers' own cuts
+Three steps: get a coloured 3D mesh, reduce it, unfold it. Only the first needs a GPU.
 
-`blender_lowpoly.py` reduces a dense mesh to a triangle budget and bakes its colours; `unfold.py`
-chooses cuts, flattens, adds numbered glue tabs and writes PDF pages.
+### 1. A coloured mesh
+
+Anything that gives a GLB or OBJ **with colour** works (a texture or vertex colours): your own model,
+a hosted image-to-3D service, or a local model. The route used here is TRELLIS.2 in ComfyUI.
+
+**With ComfyUI** (core 0.46 or newer has the TRELLIS.2 nodes built in, no custom nodes):
+
+1. Put these in your ComfyUI `models` folder, all from
+   [Comfy-Org/TRELLIS.2](https://huggingface.co/Comfy-Org/TRELLIS.2/tree/main) (about 8.5 GB):
+
+   | File | Folder |
+   |---|---|
+   | `trellis_2_int8_convrot.safetensors` (or the bf16 file on a 24 GB card) | `diffusion_models/` |
+   | `trellis_2_shape_vae_bf16.safetensors` | `vae/` |
+   | `trellis_2_texture_vae_bf16.safetensors` | `vae/` |
+   | `dino_v3_vit_l.safetensors` | `clip_vision/` |
+
+   plus a BiRefNet background-removal model as `background_removal/birefnet.safetensors`.
+2. Put a front view of the subject on a plain background in ComfyUI's `input/` folder. A clean,
+   evenly lit drawing or render of the whole figure works best; `comfy/draw_test_creature.py` draws
+   the test creature used here.
+3. Run `comfy/trellis2_textured_image_to_3d_api.json` (API format). In the ComfyUI window: load it,
+   pick your image in the Load Image node, set the model names if yours differ, and queue. From a
+   script, set node `1`'s `image` and POST the file as `{"prompt": <the json>}` to
+   `http://127.0.0.1:8188/prompt` (ComfyUI Desktop listens on port 8000).
+4. The mesh is saved as `output/trellis2_textured_*.glb`, with vertex colours.
+
+The graph is the official *Pixal3D / TRELLIS.2 image to model* template cut down to shape, texture
+stage and `PaintMesh`. It was run here on an AMD RX 7900 XT (ROCm, Windows) with the INT8 model.
+NVIDIA cards need nothing special. Keep 16 GB of RAM free: the mesh is several million faces.
+
+**Without a GPU**: model it yourself, or export a GLB from any image-to-3D service, then continue
+from step 2. An uncoloured mesh still unfolds, to blank pieces you can colour by hand.
+
+### 2. Reduce it (Blender 4.2 or newer, no GPU)
+
+    blender -b -P scripts/blender_lowpoly.py -- model.glb out --faces 630 --height-mm 170
+
+Makes one clean outer shell, drops loose fragments, collapses to the triangle budget and bakes the
+colours onto the result: `out/model_lowpoly.obj` and `.png`. Budgets from the archive: about 410
+triangles for an Easy model, 630 for Medium, 1090 for Hard. It prints how many edges would be under
+5 mm at the chosen height; if that is more than a tenth, use fewer faces or build taller.
+
+### 3. Unfold it
+
+    uv run python -I scripts/unfold.py out/model_lowpoly.obj out/unfold --texture out/model_lowpoly.png --height-mm 170
+
+Chooses cuts, flattens, adds numbered glue tabs and writes `out/unfold/model_lowpoly.pdf` (A4, or
+`--page letter`). Solid lines are cuts, dashed are mountain folds, dash-dot are valley folds; a tab
+and the edge it glues to carry the same number.
+
+The unfolder then folds its own net back up (`scripts/assemble.py`) and prints whether it closes
+and what would be awkward to build. To check any net again, or to get the folded-up model as an OBJ:
+
+    uv run python -I scripts/assemble.py out/unfold/model_lowpoly_unfold.json --obj folded.obj
+
+It places every triangle by folding or gluing across one edge at a time; the edges it did not need
+must then already meet (the closure gap). It also walks a build order from the top down and counts
+the pieces that have to plug a hole with nothing left open to reach through.
+
+### How the cuts are chosen, and how good they are
+
+Each edge is ranked by how likely a designer would be to cut it, from a small model
+(`scripts/seam_model.json`) fitted to the designers' own cut and fold choices in the archive.
+
+    uv run python -I scripts/fit_seam_model.py .      # 5-fold cross-validation over all models, then the final fit
+    uv run python -I scripts/eval_unfold.py . --n 60  # designer's net vs automatic net of the same mesh
+
+Cross-validated on 629 models (868,000 edges), scoring each model only with a fit that never saw
+it: the ranking separates cut from fold edges with AUC 0.81 (0.70 using the fold angle alone), and
+64% of the automatic cuts are cuts the designer also made (36% would be chance). Piece count,
+piece size and compactness match the designers' medians; about 12% of cuts still get no tab.
 
 ## Development
 

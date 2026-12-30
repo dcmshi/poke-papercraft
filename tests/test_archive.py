@@ -80,3 +80,45 @@ def test_pdo_rejects_other_files():
         pdo.parse(b"PK\x03\x04 not a pdo file")
     with pytest.raises(pdo.PdoError):
         pdo.parse(_tiny_pdo()[:200])
+
+
+def _cube():
+    import numpy as np
+
+    import unfold as uf
+
+    v = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], float) * 40
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    faces = [t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))]
+    m = len(faces)
+    return uf.Mesh(v, np.array(faces), np.zeros((m, 3, 2)), np.zeros(m, int), [None], [(200, 200, 200)])
+
+
+def test_unfolded_cube_folds_back_up():
+    import assemble
+    import unfold as uf
+
+    mesh = _cube()
+    pos, island, folded, edges = uf.unfold(mesh, (190, 277), 40, False, weights=uf.HAND_WEIGHTS)
+    assert len(edges) == 18 and all(e.consistent and e.convex for e in edges)
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    net = uf.net_dict(mesh, pos, island, folded, edges, flaps)
+    sim = assemble.simulate(net)
+    assert sim["closure gap max mm"] < 1e-2
+    assert sim["distance from intended model mm (rms)"] < 1e-2
+    assert sim["edges checked for closure"] == 18 - (12 - 1)  # 11 edges place the 12 triangles
+
+
+def test_simulation_catches_a_net_that_cannot_close():
+    import assemble
+    import unfold as uf
+
+    mesh = _cube()
+    pos, island, folded, edges = uf.unfold(mesh, (190, 277), 40, False, weights=uf.HAND_WEIGHTS)
+    net = uf.net_dict(mesh, pos, island, folded, edges)
+    for e in net["edges"]:  # every fold drawn at the wrong angle
+        if e["folded"] and e["angle_deg"] > 45:
+            e["angle_deg"] = 60.0
+    sim = assemble.simulate(net)
+    assert sim["closure gap max mm"] > 5
+    assert any("does not close" in w for w in assemble.warnings(sim))
