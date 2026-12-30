@@ -60,11 +60,30 @@ a hosted image-to-3D service, or a local model. The route used here is TRELLIS.2
    pick your image in the Load Image node, set the model names if yours differ, and queue. From a
    script, set node `1`'s `image` and POST the file as `{"prompt": <the json>}` to
    `http://127.0.0.1:8188/prompt` (ComfyUI Desktop listens on port 8000).
-4. The mesh is saved as `output/trellis2_textured_*.glb`, with vertex colours.
+4. The mesh is saved as `output/trellis2_textured_*.glb`, with a baked colour texture.
 
 The graph is the official *Pixal3D / TRELLIS.2 image to model* template cut down to shape, texture
-stage and `PaintMesh`. It was run here on an AMD RX 7900 XT (ROCm, Windows) with the INT8 model.
-NVIDIA cards need nothing special. Keep 16 GB of RAM free: the mesh is several million faces.
+stage, unwrap and bake. Keep 16 GB of RAM free: the mesh is several million faces.
+
+**What was and was not run here.** The test box is an AMD RX 7900 XT (ROCm, Windows, ComfyUI core
+0.50, INT8 model). The shape and texture stages ran, but the mesh could not be saved with colour:
+
+- `UnwrapMesh` fails under ROCm in both modes (`hipblasDgetrfBatched` allocation error in
+  `torch.linalg.solve`), so the textured graph in this repo has **not** been run to the end here.
+  It follows the official template and should work on NVIDIA.
+- The other route, `PaintMesh` to vertex colours, fails in `SaveGLB` on any card when the texture
+  VAE is bf16 (`Got unsupported ScalarType BFloat16`; `nodes_save_3d.py` needs a `.float()` before
+  `.numpy()`).
+
+**So on AMD, or with any mesh that has no colour**, take the shape only (the same graph without
+nodes 40 to 47, saving node 37's mesh) and colour it after step 2 from the front picture:
+
+    uv run python -I scripts/project_front.py out/model_lowpoly.obj front.png out
+
+Faces towards the viewer take the picture; faces away take it mirrored with eyes and other small
+features smoothed out; sides are stretched. `front.png` is the picture on a plain background as the
+model saw it (the graph saves it as `*_input_*.png`). Then unfold `out/model_projected.obj` with
+`out/model_projected.png`. This is what the end-to-end test here used.
 
 **Without a GPU**: model it yourself, or export a GLB from any image-to-3D service, then continue
 from step 2. An uncoloured mesh still unfolds, to blank pieces you can colour by hand.

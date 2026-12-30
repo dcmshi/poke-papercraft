@@ -388,7 +388,7 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
         u, w = a - p, b - p
         return math.atan2(abs(u[0] * w[1] - u[1] * w[0]), float(u @ w))
 
-    def build(face, k, mate, km, h):
+    def build(face, k, mate, km, h, cap=45.0):
         p0, p1, opp = pos[face, k], pos[face, (k + 1) % 3], pos[face, (k + 2) % 3]
         d = p1 - p0
         length = float(np.linalg.norm(d))
@@ -399,8 +399,8 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
         if nrm @ (opp - p0) > 0:
             nrm = -nrm
         # the tab hides under the mating face, so it may not be wider than that face's corners
-        a0 = min(math.radians(45), 0.9 * corner_angle(mate, (km + 1) % 3))
-        a1 = min(math.radians(45), 0.9 * corner_angle(mate, km))
+        a0 = min(math.radians(cap), 0.9 * corner_angle(mate, (km + 1) % 3))
+        a1 = min(math.radians(cap), 0.9 * corner_angle(mate, km))
         cot = 1 / math.tan(max(a0, 0.05)) + 1 / math.tan(max(a1, 0.05))
         h = min(h, 0.98 * length / cot)
         t0 = p0 + d * (h / math.tan(max(a0, 0.05))) + nrm * h
@@ -413,9 +413,16 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
             continue
         n += 1
         placed = False
-        for h in (width, width * 0.6, width * 0.35):
+        # full tab first, then smaller and more tapered ones that keep clear of the neighbouring faces
+        for h, cap in (
+            (width, 45.0),
+            (width, 25.0),
+            (width * 0.6, 45.0),
+            (width * 0.6, 20.0),
+            (width * 0.35, 15.0),
+        ):
             for face, k, mate, km in ((e.f, e.kf, e.g, e.kg), (e.g, e.kg, e.f, e.kf)):
-                poly = build(face, k, mate, km, h)
+                poly = build(face, k, mate, km, h, cap)
                 if poly is None:
                     continue
                 tris = np.array([[poly[0], poly[1], poly[2]], [poly[0], poly[2], poly[3]]])

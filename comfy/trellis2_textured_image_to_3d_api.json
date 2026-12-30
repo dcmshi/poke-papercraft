@@ -2,7 +2,7 @@
  "1": {
   "class_type": "LoadImage",
   "inputs": {
-   "image": "3d_trial/papercraft_bramblet.png"
+   "image": "front.png"
   }
  },
  "2": {
@@ -481,16 +481,6 @@
     "46",
     0
    ]
-  }
- },
- "48": {
-  "class_type": "SaveImage",
-  "inputs": {
-   "images": [
-    "46",
-    0
-   ],
-   "filename_prefix": "trellis2_textured_basecolor"
   }
  }
 }
