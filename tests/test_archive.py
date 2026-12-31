@@ -492,3 +492,29 @@ def test_compact_disc_image_reads_like_a_plain_one(tmp_path):
     for name in ("plain.iso", "compact.ciso"):
         disc = gamecube.Disc(tmp_path / name)
         assert list(disc.files) == ["a.bin"] and disc.file("a.bin") == b"DATA"
+
+
+def test_a_sheet_shows_only_the_side_turned_to_the_camera():
+    import numpy as np
+
+    import project_view as pv
+    import unfold as uf
+
+    verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], float)
+    faces = np.array([[0, 1, 2], [0, 2, 1], [1, 3, 2]])  # a triangle, its back, and one on its own
+    mesh = uf.Mesh(
+        verts, faces, np.zeros((3, 3, 2)), np.array([0, 1, 0]), [None, None], [(255, 0, 0), (0, 255, 0)]
+    )
+    assert pv.twins(mesh).tolist() == [True, True, False]
+    front = np.asarray(pv.render(mesh, 0.0, 0.0, 64))[40, 20]  # inside the doubled triangle
+    back = np.asarray(pv.render(mesh, np.pi, 0.0, 64))[40, 44]
+    assert front[0] > front[1] and back[1] > back[0]  # red from the front, green from behind
+    assert np.asarray(pv.render(mesh, np.pi, 0.0, 64))[20, 20][0] > 200  # the lone triangle shows from both
+
+
+def test_idle_frames_are_thinned_to_fit():
+    import batch_generate as bg
+
+    assert bg.idle_frames(40) == (list(range(0, 40, 2)), 67)
+    frames, ms = bg.idle_frames(300)
+    assert len(frames) == 60 and ms == 167

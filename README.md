@@ -288,13 +288,16 @@ disc is in this repository.
     # run each out/batch/<dex>/graph_api.json in ComfyUI
     uv run python -I scripts/batch_generate.py post . --dex 1 4 7 --comfy-output <ComfyUI>/output --blender blender
     uv run python -I scripts/batch_generate.py rom . --dex 1 4 7 --rom stadium2.z64 --blender blender   # optional
+    uv run python -I scripts/batch_generate.py idle . --dex 1 4 7 --rom stadium2.z64 --disc XD.iso --name pkx_achamo   # optional
     uv run python -I scripts/batch_generate.py report .
 
 Fetches official artwork, and after generation reduces, colours and unfolds each species, then
 compares it with the designer's own model of that species from the archive:
 `out/batch/report.html` has net measurements side by side, how close each one's colours are to the
 artwork, and both models turning next to each other. The `rom` step adds the game's own model of
-each species (see above) at the top of its section. `out/` is not committed.
+each species (see above) at the top of its section, with its idle animation playing. The `idle`
+step makes just those animations (`--dex` from the Stadium ROM, `--name` from the XD disc, which get
+a section of their own at the end of the report). `out/` is not committed.
 
 ## Development
 

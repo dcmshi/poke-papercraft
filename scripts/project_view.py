@@ -640,12 +640,37 @@ def spread(out: np.ndarray, filled: np.ndarray, rounds: int = 12):
             filled |= take
 
 
-def render(mesh: uf.Mesh, yaw: float, pitch: float, size: int) -> Image.Image:
-    """The mesh with its textures (or flat colours) from a camera, lightly shaded, on light grey."""
+def twins(mesh: uf.Mesh) -> np.ndarray:
+    """Which faces lie exactly on another face: the two sides of a sheet, such as a dress and its lining."""
+    tol = max(float(np.ptp(mesh.verts, axis=0).max()), 1e-9) / 1e5
+    seen: dict[tuple, int] = {}
+    out = np.zeros(len(mesh.faces), bool)
+    for i, tri in enumerate(np.round(mesh.verts[mesh.faces] / tol).astype(np.int64)):
+        key = tuple(sorted(map(tuple, tri.tolist())))
+        if key in seen:
+            out[i] = out[seen[key]] = True
+        seen.setdefault(key, i)
+    return out
+
+
+def render(mesh: uf.Mesh, yaw: float, pitch: float, size: int, room: np.ndarray | None = None) -> Image.Image:
+    """The mesh with its textures (or flat colours) from a camera, lightly shaded, on light grey.
+
+    Where two faces lie on each other, only the one turned to the camera is drawn. room: points the
+    picture is framed around in place of the mesh, so the frames of an animation share one framing.
+    """
     rot = rotation(yaw, pitch)
     v = mesh.verts @ rot.T
-    k = (size - 10) / max(float(np.ptp(mesh.verts, axis=0).max()) * 1.05, 1e-9)
-    mid = (v[:, :2].min(0) + v[:, :2].max(0)) / 2
+    room = mesh.verts if room is None else room
+    tri = v[mesh.faces]
+    away = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])[:, 2] < 0
+    shown = np.nonzero(~(twins(mesh) & away))[0]
+    mesh = uf.Mesh(
+        mesh.verts, mesh.faces[shown], mesh.uvs[shown], mesh.mats[shown], mesh.textures, mesh.colors
+    )
+    k = (size - 10) / max(float(np.ptp(room, axis=0).max()) * 1.05, 1e-9)
+    around = room @ rot.T
+    mid = (around[:, :2].min(0) + around[:, :2].max(0)) / 2
     px = np.stack([(v[:, 0] - mid[0]) * k + size / 2, size / 2 - (v[:, 1] - mid[1]) * k], 1)
     ids, _ = raster(px, v[:, 2], mesh.faces, size)
     img = np.full((size, size, 3), 235, np.uint8)
@@ -688,6 +713,14 @@ def render(mesh: uf.Mesh, yaw: float, pitch: float, size: int) -> Image.Image:
     shade = 0.7 + 0.3 * np.abs(n[:, 2]) / np.maximum(np.linalg.norm(n, axis=1), 1e-12)
     img[ys, xs] = np.clip(col * shade[:, None], 0, 255)
     return Image.fromarray(img)
+
+
+def animation(meshes: list, path: Path, ms: int, size: int = 300, yaw: float = 330, pitch: float = 12):
+    """The frames of an animation as a picture that plays (animated WebP), all framed alike."""
+    room = np.concatenate([m.verts for m in meshes])
+    room = np.array([room.min(0), room.max(0)])
+    frames = [render(m, math.radians(yaw), math.radians(pitch), size, room) for m in meshes]
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=ms, loop=0, quality=80)
 
 
 def turnaround(meshes: list, size: int = 300, yaws=(330, 60, 150, 240), pitch: float = 12) -> Image.Image:

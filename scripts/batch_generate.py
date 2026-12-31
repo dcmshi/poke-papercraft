@@ -9,6 +9,8 @@
     uv run python -I scripts/batch_generate.py repaint ROOT --dex 1 4 7 --comfy-output DIR
     uv run python -I scripts/batch_generate.py rom ROOT --dex 1 4 7 --rom stadium2.z64 --blender EXE
     (the game's own model of each species instead: read from a ROM image you own, parts joined, unfolded)
+    uv run python -I scripts/batch_generate.py idle ROOT --dex 1 4 7 --rom stadium2.z64 --disc XD.iso --name pkx_achamo
+    (each species' idle animation as a picture that plays; --dex are read from the ROM, --name from the XD disc)
     uv run python -I scripts/batch_generate.py report ROOT
 
 prepare downloads each species' official artwork (PokeAPI sprites), puts it on a plain background
@@ -367,6 +369,7 @@ def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str, pose=None
         mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
         (folder / "rom").mkdir(parents=True, exist_ok=True)
         stadium.pose_sheet(rom, d).save(folder / "rom" / "poses.png")
+        idle(root, [d], rom_path, None, [])
         pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
         page = uf.PAGES["a4"]
         stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
@@ -383,6 +386,58 @@ def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str, pose=None
               stats["closure_gap_mm"])  # fmt: skip
 
 
+def idle_frames(count: int, most: int = 60) -> tuple[list[int], int]:
+    """Which frames of a 30-a-second animation to show, and how long each stays up (ms), `most` at most."""
+    every = max(2, -(-count // most))
+    return list(range(0, count, every)), round(every * 1000 / 30)
+
+
+def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | None, names: list[str]):
+    """Each species' idle animation as a picture that plays, for the report. Nothing is unfolded."""
+    import project_view as pv
+    import stadium
+
+    base = root / "out" / "batch"
+    if rom_path:
+        rom = stadium.to_z64(rom_path.read_bytes())
+        for d in dex:
+            first = stadium.load(rom, d, "idle", 0)
+            if first.clip is None:
+                print(d, "has no idle animation")
+                continue
+            frames, ms = idle_frames(first.clip.frames)
+            (base / f"{d:03d}" / "rom").mkdir(parents=True, exist_ok=True)
+            pv.animation([stadium.load(rom, d, "idle", f).mesh() for f in frames], base / f"{d:03d}" / "rom" / "idle.webp", ms)  # fmt: skip
+            print(d, "idle:", first.clip.frames, "frames")
+    if disc_path:
+        import gamecube
+        import xd
+
+        disc = gamecube.Disc(disc_path)
+        (base / "xd").mkdir(parents=True, exist_ok=True)
+        table = xd.species_names(disc, base / "xd")
+        for label, name in [(f"{d:03d}", table[d]) for d in dex if not rom_path] + [(n, n + ".fsys") for n in names]:  # fmt: skip
+            model = xd.load(disc, name)
+            clip = xd.pick_clip(model.clips(), "idle")
+            if clip is None:
+                print(label, "has no idle animation")
+                continue
+            frames, ms = idle_frames(clip["frames"])
+            meshes = [model.mesh(model.pose(clip, f)) for f in frames]
+            (base / "xd" / label).mkdir(exist_ok=True)
+            pv.animation(meshes, base / "xd" / label / "idle.webp", ms)
+            pv.turnaround([meshes[0]]).save(base / "xd" / label / "sheet.png")
+            (base / "xd" / label / "model.json").write_text(json.dumps(
+                {"archive": name, "species": model.species, "triangles": len(meshes[0].faces), "frames": clip["frames"]}), "utf-8")  # fmt: skip
+            print(label, "idle:", clip["frames"], "frames")
+
+
+def poses_link(base: Path, folder: str, label: str) -> str:
+    """A link to the species' page in the pose player, where one was made beside the batch."""
+    page = base.parent / folder / f"{label}_poses.html"
+    return f" <a href='../{folder}/{page.name}'>Every animation, frame by frame</a>." if page.exists() else ""
+
+
 def rom_block(base: Path, d: str) -> list[str]:
     """The report's section for the game's own model of a species, if the rom step made one."""
     if not (base / d / "rom" / "model_viewer.html").exists():
@@ -391,6 +446,8 @@ def rom_block(base: Path, d: str) -> list[str]:
     m = rom["metrics"]
     return [f"<h3>The game's own model, read from the ROM</h3><div><img src='{d}/rom/sheet.png' "
                 f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
+                + (f"<div><img src='{d}/rom/idle.webp' style='height:300px'></div><p>its idle animation, as the game "
+                   f"plays it.{poses_link(base, 'poses', d)}</p>" if (base / d / "rom" / "idle.webp").exists() else "")
                 + (f"<div><img src='{d}/rom/poses.png' style='height:auto;max-width:900px'></div><p>frames of "
                    f"its idle animation; the model above is posed: {rom.get('pose', 'as stored')}</p>"
                    if (base / d / "rom" / "poses.png").exists() else "") +
@@ -476,14 +533,27 @@ def report(root: Path):
                 f"<h2>#{int(folder.parent.name)} &mdash; from the ROM only</h2>",
                 *rom_block(base, folder.parent.name),
             ]
+    found = sorted((base / "xd").glob("*/idle.webp"))
+    if found:
+        html.append("<h2>Pokémon XD models</h2><p>Read from the disc and posed from the idle animation; "
+                    "none of these is unfolded here.</p>")  # fmt: skip
+    for p in found:
+        label = p.parent.name
+        m = json.loads((p.parent / "model.json").read_text("utf-8"))
+        html.append(f"<h3>{m['archive'][:-5]}" + (f" (species {m['species']})" if m["species"] else "") + "</h3>"
+                    f"<div><img src='xd/{label}/idle.webp' style='height:300px'> <img src='xd/{label}/sheet.png' "
+                    f"style='height:auto;max-width:900px'></div><p>{m['triangles']} triangles; the idle is "
+                    f"{m['frames']} frames.{poses_link(base, 'poses_xd', label)}</p>")  # fmt: skip
     (base / "report.html").write_text("\n".join(html), "utf-8")
     print("wrote", base / "report.html", "for", len(rows), "species")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["prepare", "post", "guide", "repaint", "rom", "report"])
+    ap.add_argument("step", choices=["prepare", "post", "guide", "repaint", "rom", "idle", "report"])
     ap.add_argument("--rom", type=Path, help="a Pokémon Stadium 2 ROM image you own (for the rom step)")
+    ap.add_argument("--disc", type=Path, help="a Pokémon XD disc image you own (for the idle step)")
+    ap.add_argument("--name", nargs="+", default=[], help="idle step, XD: archive names such as pkx_gangar")
     ap.add_argument("root", type=Path)
     ap.add_argument("--dex", type=int, nargs="+", default=[])
     ap.add_argument("--comfy-input", type=Path)
@@ -505,6 +575,8 @@ def main():
         from_rom(
             root, a.dex, a.rom, a.blender, int(a.pose) if a.pose and a.pose.isdigit() else a.pose, a.frame
         )
+    elif a.step == "idle":
+        idle(root, a.dex, a.rom, a.disc, a.name)
     elif a.step == "repaint":
         repaint(root, a.dex, a.comfy_output)
     else:

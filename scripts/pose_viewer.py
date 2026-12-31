@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import project_view  # noqa: E402
 import stadium  # noqa: E402
 import viewer  # noqa: E402
 
@@ -112,6 +113,7 @@ function draw(){
     const t = texs[g.material];
     gl.uniform1f(gl.getUniformLocation(prog, 'useTex'), t ? 1 : 0);
     if (t) gl.bindTexture(gl.TEXTURE_2D, t);
+    if (g.twin) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);  // a sheet's two sides: only the near one
     gl.drawArrays(gl.TRIANGLES, g.first, g.count);
   }
 }
@@ -152,12 +154,15 @@ window.addEventListener('resize', draw); pick(0); requestAnimationFrame(tick);
 def page(title: str, mesh, clips: list[dict], command: str, fps: int = 30) -> str:
     """The page. mesh: the model with every corner kept; clips: name, pose (as the command wants it) and
     frames (frames, triangles, 3, 3), each frame's triangles in the mesh's order."""
-    order = np.argsort(mesh.mats, kind="stable")  # one draw call per material
+    twin = project_view.twins(mesh)  # faces lying on another: drawn with the far side left out
+    order = np.lexsort((twin, mesh.mats))  # one draw call per material, twins apart
     groups, first = [], 0
     for mat in np.unique(mesh.mats):
-        count = int((mesh.mats == mat).sum())
-        groups.append({"material": int(mat), "first": first * 3, "count": count * 3})
-        first += count
+        for t in (False, True):
+            count = int(((mesh.mats == mat) & (twin == t)).sum())
+            if count:
+                groups.append({"material": int(mat), "first": first * 3, "count": count * 3, "twin": t})
+            first += count
     every = np.concatenate([c["frames"].reshape(-1, 3) for c in clips])
     centre = (every.min(0) + every.max(0)) / 2
     size = float(np.ptp(every, axis=0).max())
