@@ -1169,3 +1169,253 @@ def test_part_names_typed_by_hand_go_over_the_automatic_ones(tmp_path):
     typed.write_text(json.dumps({"Wing": "Fin"}), "utf-8")
     with pytest.raises(ValueError, match="no part is called 'Wing'"):
         jp.apply_part_names(mesh, typed)
+
+
+def _jointed(boxes):
+    """Boxes hung on joints, as a game's reader gives them: (vertices, triangles, the joint of each triangle)."""
+    import numpy as np
+
+    verts, faces, joint = [], [], []
+    for j, lo, hi in boxes:
+        v, f = _box(lo, hi)
+        faces += [tuple(i + len(verts) for i in t) for t in f]
+        verts += v.tolist()
+        joint += [j] * len(f)
+    return np.array(verts, float), np.array(faces), np.array(joint)
+
+
+# root 0 -> hips 1 -> chest 2 -> head 3 -> ears 4, 5; chest -> arms 6, 7; hips -> legs 8, 9 and tail 10 -> its tip 11
+_BIPED = [-1, 0, 1, 2, 3, 3, 2, 2, 1, 1, 1, 10]
+_BIPED_BOXES = [
+    (1, (-3, 4, -2), (3, 7, 2)),
+    (2, (-3, 7, -2), (3, 10, 2)),
+    (3, (-4, 10, -3), (4, 17, 4)),  # the head carries more surface than any other joint
+    (4, (2, 17, 0), (3.5, 20, 1)),
+    (5, (-3.5, 17, 0), (-2, 20, 1)),
+    (6, (3, 5, -0.5), (4.5, 9, 0.5)),
+    (7, (-4.5, 5, -0.5), (-3, 9, 0.5)),
+    (8, (1, 0, -1), (2.5, 4, 1)),
+    (9, (-2.5, 0, -1), (-1, 4, 1)),
+    (10, (-0.5, 5, -6), (0.5, 6, -2)),
+    (11, (-0.5, 5, -9), (0.5, 6, -6)),
+]
+
+
+def test_the_skeleton_says_what_is_body_and_what_is_a_limb():
+    import numpy as np
+
+    import join_parts as jp
+
+    verts, faces, joint = _jointed(_BIPED_BOXES)
+    tri = verts[faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    old = jp.limb_groups(_BIPED, joint, area)  # the tree alone: the joint with most surface is body
+    assert old[joint == 3][0] == old[joint == 2][0] == 0  # so the head is counted with the body
+    read = jp.skeleton_limbs(_BIPED, joint, area, tri)
+    limb, limbs = read["limb"], read["limbs"]
+    assert limb[0] == limb[1] == limb[2] == 0  # hips and chest are the body: limbs hang off both
+    assert len({limb[j] for j in (3, 4, 5, 6, 7, 8, 9, 10)}) == 8  # head, ears, arms, legs, tail
+    assert limb[11] == limb[10]  # a limb runs to its end
+    assert limbs[limb[8]]["twin"] == limb[9] and limbs[limb[6]]["twin"] == limb[7]  # left and right of a pair
+    assert limbs[limb[3]]["twin"] == -1 and limbs[limb[10]]["twin"] == -1
+    assert limbs[limb[4]]["on"] == limb[3] and limbs[limb[4]]["direct"]  # the ears are on the head itself
+    assert limbs[limb[6]]["on"] == 0
+    new = jp.limb_groups(_BIPED, joint, area, tri)
+    assert new[joint == 2][0] == 0 and len(set(new.tolist())) == 9
+
+
+def test_parts_are_named_from_the_skeleton():
+    import numpy as np
+
+    import join_parts as jp
+
+    verts, faces, joint = _jointed(_BIPED_BOXES)
+    part, names = jp.skeleton_parts(verts, faces, {"parent": _BIPED, "joint": joint})
+    said = {int(j): names[part[joint == j][0]] for j in set(joint.tolist())}
+    assert said == {1: "Body", 2: "Body", 3: "Head", 4: "Left ear", 5: "Right ear", 6: "Left arm", 7: "Right arm",
+                    8: "Left leg", 9: "Right leg", 10: "Tail", 11: "Tail"}  # fmt: skip
+    # a triangle of no joint takes a neighbour's part, and a joint list shorter than the triangles is allowed
+    loose = joint.copy()
+    loose[-1] = -1
+    part, names = jp.skeleton_parts(verts, faces, {"parent": _BIPED, "joint": loose})
+    assert names[part[-1]] == "Tail"
+    again = jp.name_parts(verts, faces, part, skeleton={"parent": _BIPED, "joint": joint[:-12]})
+    assert again == names
+    # the panels of a skirt stand on the ground in pairs and are no legs; nor are fins arms
+    skirt = [b for b in _BIPED_BOXES if b[0] not in (8, 9)]
+    skirt += [(8, (1, 0, -2), (1.1, 4, 2)), (9, (-1.1, 0, -2), (-1, 4, 2))]
+    verts, faces, joint = _jointed(skirt)
+    part, _ = jp.skeleton_parts(verts, faces, {"parent": _BIPED, "joint": joint})
+    names = jp.name_parts(verts, faces, part, namer=None, skeleton={"parent": _BIPED, "joint": joint})
+    assert names[part[joint == 8][0]].startswith("Part at the bottom")
+    assert names[part[joint == 6][0]] == "Left arm"
+    assert np.array_equal(jp.name_parts(verts, faces, part), jp.name_parts(verts, faces, part, skeleton=None))
+
+
+def test_nothing_is_an_arm_or_a_leg_without_a_body():
+    import join_parts as jp
+
+    # three balls on a root with no surface, each with a magnet either side (Magneton)
+    parent = [-1, 0, 0, 0, 1, 1, 2, 2, 3, 3]
+    boxes = []
+    for n, (x, y) in enumerate([(-8, 0), (8, 0), (0, 12)]):
+        boxes.append((1 + n, (x - 3, y, -3), (x + 3, y + 6, 3)))
+        boxes.append((4 + 2 * n, (x + 3, y + 2, -1), (x + 5, y + 4, 1)))
+        boxes.append((5 + 2 * n, (x - 5, y + 2, -1), (x - 3, y + 4, 1)))
+    verts, faces, joint = _jointed(boxes)
+    part, names = jp.skeleton_parts(verts, faces, {"parent": parent, "joint": joint})
+    used = [names[p] for p in sorted(set(part.tolist()))]
+    assert len(used) == 9 and used.count("Body") == 1  # the largest part is still called the body
+    assert all(s == "Body" or s.startswith("Part at the ") for s in used)
+
+
+def test_many_pairs_on_a_head_are_a_crest_and_not_ears():
+    import join_parts as jp
+
+    crest = _BIPED_BOXES + [(12, (2, 17, -2), (3.5, 20, -1)), (13, (-3.5, 17, -2), (-2, 20, -1))]
+    verts, faces, joint = _jointed(crest)
+    part, names = jp.skeleton_parts(verts, faces, {"parent": [*_BIPED, 3, 3], "joint": joint})
+    assert not any("ear" in s for s in names) and names[part[joint == 3][0]] == "Head"
+
+
+def _slab(lo, hi, base: int = 0):
+    """A closed box as (corners, triangles wound outwards), its corners numbered from base."""
+    (x0, y0, z0), (x1, y1, z1) = lo, hi
+    verts = [(x, y, z) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
+    quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    faces = [t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))]
+    return verts, [tuple(base + c for c in t) for t in faces]
+
+
+def _body_with_fin(thick: float = 1.0):
+    """A 40 mm cube with a 30 x 20 mm fin, `thick` mm through, standing clear of its top."""
+    body, faces = _slab((0, 0, 0), (40, 40, 40))
+    fin, more = _slab((5, 41, 20), (35, 61, 20 + thick), 8)
+    return _mesh(body + fin, faces + more)
+
+
+def test_a_thin_part_is_a_sheet_and_a_thick_one_is_not():
+    import numpy as np
+
+    import join_parts as jp
+
+    sheet = jp.thin_sheets(_body_with_fin(1.0))
+    assert sorted(np.unique(sheet).tolist()) == [-1, 0, 1]  # one sheet: a front and a back
+    assert (sheet == 0).sum() == 2 and (sheet == 1).sum() == 2 and (sheet[:12] == -1).all()
+    assert (jp.thin_sheets(_body_with_fin(4.0)) == -1).all()  # a fin with real volume is left alone
+    # a thin tube wrapped round on itself is no sheet to fold over: its sides do not face one way
+    ring = [(np.cos(a), np.sin(a)) for a in np.linspace(0, 2 * np.pi, 13)[:-1]]
+    verts = [(r * x, y, r * z) for r in (20.0, 21.0) for y in (0.0, 30.0) for x, z in ring]
+    faces = []
+    for k in range(12):
+        n = (k + 1) % 12
+        faces += [(24 + k, 36 + k, 36 + n), (24 + k, 36 + n, 24 + n)]  # outside
+        faces += [(k, n, 12 + n), (k, 12 + n, 12 + k)]  # inside
+        faces += [(k, 24 + k, 24 + n), (k, 24 + n, n), (12 + k, 12 + n, 36 + n), (12 + k, 36 + n, 36 + k)]
+    assert (jp.thin_sheets(_mesh(verts, faces)) == -1).all()
+
+
+def test_a_sheet_is_one_piece_folded_over_with_tabs_only_at_its_root(tmp_path):
+    import json
+
+    import numpy as np
+
+    import assemble
+    import join_parts as jp
+    import unfold as uf
+
+    mesh = jp.sheet_roots(jp.seal_sheets(_body_with_fin(1.0)))
+    assert mesh.sheet is not None and jp.open_edges(mesh.faces) == (
+        0,
+        0,
+    )  # the rim wall is gone, the fin closed
+    fin = mesh.sheet >= 0
+    assert len(mesh.sheet_root) == 1 and len(mesh.sheet_seat) == 1  # held by the rim edge nearest the body
+    assert all(not fin[f] for ends in mesh.sheet_seat.values() for f, _ in ends)
+    pos, island, folded, edges = uf.unfold(mesh, (180, 267), 40, False, weights=uf.HAND_WEIGHTS)
+    assert len(set(island[fin].tolist())) == 1 and not set(island[fin].tolist()) & set(island[~fin].tolist())
+    over = uf.fold_lines(mesh, folded, edges)
+    assert len(over) == 1 and abs(over[0].length - 30) < 1e-6  # folded along its longest straight edge
+    rim = uf.rim_edges(mesh, island, folded, edges)
+    assert len(rim) == 3
+    # the back is the front's mirror image across the fold: the two cover the same area, side by side
+    front, back = pos[mesh.sheet == 0].reshape(-1, 2), pos[mesh.sheet == 1].reshape(-1, 2)
+    a, b = pos[over[0].f, over[0].kf], pos[over[0].f, (over[0].kf + 1) % 3]
+    n = np.array([-(b - a)[1], (b - a)[0]]) / np.linalg.norm(b - a)
+    across, along = (front - a) @ n, (back - a) @ n
+    assert (
+        abs(abs(across).max() - 20) < 1e-4
+        and abs(abs(along).max() - 20) < 1e-4
+        and across.sum() * along.sum() < 0
+    )
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    on_fin = [fl for fl in flaps if fin[fl["face"]]]
+    assert len(on_fin) == 2 and all(fl.get("root") for fl in on_fin) and on_fin[0]["id"] == on_fin[1]["id"]
+    net = uf.net_dict(mesh, pos, island, folded, edges, flaps)
+    assert len(net["fold_over"]) == 1 and sum(1 for e in net["edges"] if e.get("rim")) == 3
+    order = assemble.build_order(net)
+    assert order["order"][-1] == net["fold_over"][0]  # glued on last
+    assert net["fold_over"][0] not in [p for p, _ in order["plug pieces"]]  # and it closes no hole
+    sim = assemble.simulate(net)
+    assert sim["closure gap max mm"] < 0.01 and sim["cuts without a tab %"] == 0.0
+    assert sim["distance from intended model mm (rms)"] < 0.01 and sim["fold-over pieces"] == 1
+    import eval_unfold as ev
+
+    assert ev.net_metrics(mesh, pos, island, folded, edges, tabs=True)["fold-over pieces"] == 1
+    stats = uf.run(mesh, tmp_path, "fin", uf.PAGES["a4"], 15.0, 40, 5.0, 50, False, weights=uf.HAND_WEIGHTS)
+    assert stats["fold_over_pieces"] == 1 and not stats["build_warnings"]
+    text = (tmp_path / "fin_instructions.txt").read_text("utf-8")
+    assert (
+        "fold it over along the blue dashed line" in text
+        and "along the blue line with the same number" in text
+    )
+    assert json.loads((tmp_path / "fin_unfold.json").read_text("utf-8"))["fold_over"] == net["fold_over"]
+    read = pdo.parse(
+        (tmp_path / "fin.pdo").read_bytes()
+    )  # in the Pepakura file: an ordinary piece with a fold
+    assert any("fold over" in " ".join(t["lines"]) for t in read["unfold"]["texts"])
+    # a mesh with no sheets is unfolded as it always was
+    plain = _body_with_fin(4.0)
+    assert jp.seal_sheets(plain).sheet is None
+
+
+def test_a_card_is_lifted_trimmed_at_the_body_and_put_back_with_a_back():
+    import numpy as np
+
+    import join_parts as jp
+
+    body, faces = _slab((0, 0, 0), (40, 40, 40))
+    card = [
+        (10, 30, 20),
+        (30, 30, 20),
+        (30, 70, 20),
+        (10, 70, 20),
+    ]  # a quad drawn once, its foot inside the cube
+    mesh = _mesh(body + card, faces + [(8, 9, 10), (8, 10, 11)])
+    rest, cards, turned = jp.lift_cards(mesh, 100.0)
+    assert len(rest.faces) == 12 and len(cards) == 1 and turned == 0 and len(cards[0]["faces"]) == 2
+    out, count = jp.add_cards(rest, cards, 100.0)
+    assert count == 1 and out.sheet is not None and (out.sheet[:12] == -1).all()
+    front = out.verts[out.faces[out.sheet == 0]]
+    area = np.linalg.norm(np.cross(front[:, 1] - front[:, 0], front[:, 2] - front[:, 0]), axis=1).sum() / 2
+    assert abs(area - 20 * 30) < 1e-6 and front[:, :, 1].min() > 40 - 1e-6  # only what stands out of the cube
+    back = out.verts[out.faces[out.sheet == 1]]
+    assert (
+        abs(
+            np.linalg.norm(np.cross(back[:, 1] - back[:, 0], back[:, 2] - back[:, 0]), axis=1).sum() / 2
+            - area
+        )
+        < 1e-6
+    )
+    assert (
+        max(len(u) for u in jp.edge_users(out.faces).values()) == 2
+    )  # front and back share only their outline
+    root = np.array(
+        [out.verts[list(key)] for key in out.sheet_root]
+    )  # where it was trimmed: along the cube's top
+    assert (
+        np.allclose(root[:, :, 1], 40)
+        and abs(np.linalg.norm(root[:, 1] - root[:, 0], axis=1).sum() - 20) < 1e-6
+    )
+    # a card too small to fold over stays where it is
+    assert jp.lift_cards(mesh, 5000.0)[1] == []

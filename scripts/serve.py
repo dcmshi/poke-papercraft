@@ -1,32 +1,47 @@
 """A small local web page over what is in ROOT: which species have a net, and the nets themselves.
 
-    uv run python -I scripts/serve.py ROOT [--port 8765]
+    uv run python -I scripts/serve.py ROOT [--port 8765] [--rom FILE] [--disc FILE] [--blender FILE]
 
 then open http://127.0.0.1:8765/ . It shows
 
-  * coverage: every species with whether the archive has a designer's pack of it and whether a net
+  * coverage: every species with whether the archive has a designer's pack of it, whether a net
     of ours has been made from Pokemon Stadium 2 or Pokemon XD (ROOT/out/batch, written by
-    batch_generate.py), with the net's headline numbers;
-  * a page per species: the model in 3D, the PDFs, the Pepakura file, the instructions, the idle
-    animation, and the designer's net beside ours where there is one;
+    batch_generate.py) with the net's headline numbers, and whether each game holds a model of it;
+  * a page per species: the model in 3D, the PDFs (A4 and Letter), the Pepakura file, the
+    instructions, the idle animation, the designer's net beside ours where there is one, and the
+    names of the model's parts, which can be corrected there (parts.json in the net's folder);
   * jobs: the newest logs under ROOT/out/research (and ROOT/out/*.log), followed as they grow.
 
 The pages follow the files: a species that finishes while the page is open appears by itself.
 
-It listens on 127.0.0.1 only, answers GET and HEAD only, and reads files only from ROOT/out,
-ROOT/archive/images and ROOT/site/sprites. Standard library only; the pages are scripts/web/.
+A net can be built from the page: batch_generate.py runs as a child of this server, one build at
+a time, the others waiting in a queue, its output in ROOT/out/research/build_<dex>_<game>.log.
+That needs --blender, and a ROM (--rom, or out/roms/stadium2.z64) or disc image (--disc, or one
+under out/roms/xd/) of your own. A build can be cancelled; only builds started here can.
+
+It listens on 127.0.0.1 only and reads files only from ROOT/out, ROOT/archive/images and
+ROOT/site/sprites. It writes two things: a build's log and output (through batch_generate.py) and
+out/batch/<dex>/<rom|xd>/parts.json. A POST must come from this server's own pages (the Origin
+header) with a JSON body, and nothing typed in a page reaches a command line: a build is given a
+species number and a choice of game. Standard library only; the pages are scripts/web/.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import mimetypes
+import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
+from collections import Counter
+from collections.abc import Callable
 from email.utils import formatdate
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +56,12 @@ LOG_GLOBS = ("out/research/*.log", "out/*.log")
 LOG_TAIL = 32 * 1024  # how much of a log's end is sent first
 LOG_CHUNK = 256 * 1024
 RUNNING_S = 90  # a log written to this recently counts as a job still running
+GAMES = {"stadium": "rom", "xd": "xd"}  # a game, and the folder inside out/batch/<dex> its net goes to
+GAME_NAMES = {"stadium": "Pokémon Stadium 2", "xd": "Pokémon XD"}
+STADIUM_LAST = 251  # Stadium 2 holds the first two generations
+POST_MOST = 16 * 1024  # bytes of a request's body
+QUEUE_MOST = 24  # builds waiting
+NAME_MOST = 40  # letters in a part's name
 
 # the measures batch_generate.py's report puts in its table, in its order
 KEYS = [
@@ -216,10 +237,17 @@ class Site:
         m = data["metrics"]
         game = str(data.get("game") or "the ROM")
         at = stamp(folder / "compare.json")
+        letter = self.files(folder / "letter")
+        typed = folder / "parts.json"
         return {
-            "source": "xd" if "XD" in game else "stadium",
+            "source": "xd" if folder.name == "xd" or "XD" in game else "stadium",
             "game": game,
             "folder": folder.relative_to(self.root).as_posix(),
+            "sub": folder.name,
+            "archive": data.get("archive") if isinstance(data.get("archive"), str) else None,
+            "letter": bool(letter.get("pdf")),
+            # names typed after this net was made are not on its sheets yet
+            "names_waiting": bool(at and (stamp(typed) or (0, 0))[0] > at[0]),
             "triangles": number(data.get("triangles")),
             "pieces": number(m.get("pieces")),
             "pages": number(data.get("pages")),
@@ -268,6 +296,58 @@ class Site:
     def sprite(self, dex: int) -> str | None:
         return self.url(self.root / "site" / "sprites" / f"{dex}.png")
 
+    # ---- what the games hold
+
+    def xd_table(self) -> dict[int, str] | None:
+        """National Pokédex number -> the XD archive of that species (out/batch/xd/dex.json, which
+        batch_generate.py writes the first time it reads the disc), or None while that is unread."""
+        data = self.read_json(self.batch / "xd" / "dex.json")
+        if not isinstance(data, dict):
+            return None
+        return {
+            int(k): v.removesuffix(".fsys") for k, v in data.items() if k.isdigit() and isinstance(v, str)
+        }
+
+    def available(self, dex: int, table: dict[int, str] | None) -> dict:
+        """Whether each game holds a model of the species. For XD: None while nobody has read the disc."""
+        return {
+            "stadium": 1 <= dex <= STADIUM_LAST,
+            "xd": None if table is None else dex in table,
+            "xd_archive": table.get(dex) if table else None,
+        }
+
+    def xd_models(self) -> tuple[dict[int, dict], list[dict]]:
+        """Models read from the XD disc for their idle animation only (batch_generate.py idle): by
+        species, and those whose species is not known."""
+        table = self.xd_table() or {}
+        by_archive = {name: dex for dex, name in table.items()}
+        known: dict[int, dict] = {}
+        loose = []
+        for path in sorted(self.batch.glob("xd/*/model.json")):
+            m = self.read_json(path)
+            if not isinstance(m, dict):
+                continue
+            label = path.parent.name
+            archive = str(m.get("archive") or label).removesuffix(".fsys")
+            dex = m.get("dex") if isinstance(m.get("dex"), int) else by_archive.get(archive)
+            if dex is None and label.isdigit():
+                dex = int(label)
+            row = {
+                "label": label,
+                "archive": archive,
+                "dex": dex,
+                "triangles": number(m.get("triangles")),
+                "frames": number(m.get("frames")),
+                "sheet": self.url(path.parent / "sheet.png"),
+                "idle": self.url(path.parent / "idle.webp"),
+                "poses_page": self.url(self.root / "out" / "poses_xd" / f"{archive}_poses.html"),
+            }
+            if dex is None or dex in known:
+                loose.append(row)
+            else:
+                known[dex] = row
+        return known, loose
+
     def coverage(self) -> dict:
         species, models = self.catalog()
         rows = []
@@ -276,11 +356,14 @@ class Site:
             made = {int(p.name) for p in self.batch.iterdir() if p.name.isdigit() and p.is_dir()}
         totals = dict.fromkeys(
             ("species", "designer", "designer_standard", "stadium", "xd", "artwork", "ours", "ours_and_designer",
-             "ours_without_designer", "neither"), 0)  # fmt: skip
+             "ours_without_designer", "neither", "stadium_available", "xd_available", "buildable"), 0)  # fmt: skip
+        table = self.xd_table()
+        idle, loose = self.xd_models()
         for s in species:
             d = s["dex"]
             theirs = models.get(d, [])
             nets = self.nets(d) if d in made else {}
+            can = self.available(d, table)
             designer = None
             if theirs:
                 standard = any(m["kind"] == "standard" for m in theirs)
@@ -297,37 +380,56 @@ class Site:
             totals["ours_and_designer"] += ours and bool(theirs)
             totals["ours_without_designer"] += ours and not theirs
             totals["neither"] += not ours and not theirs
-            rows.append({**s, "sprite": self.sprite(d), "designer": designer, "nets": nets})
+            totals["stadium_available"] += can["stadium"]
+            totals["xd_available"] += bool(can["xd"])
+            totals["buildable"] += not ours and bool(can["stadium"] or can["xd"])
+            rows.append({**s, "sprite": self.sprite(d), "designer": designer, "nets": nets, "available": can,
+                         "xd_idle": bool(d in idle and idle[d]["idle"])})  # fmt: skip
         return {
             "root": self.root.name,
             "totals": totals,
             "species": rows,
-            "xd_models": self.xd_models(),
+            "xd_known": table is not None,
+            "xd_models": loose,
             "report": self.url(self.batch / "report.html"),
         }
-
-    def xd_models(self) -> list[dict]:
-        """Models read from the XD disc for their idle animation only (batch_generate.py idle)."""
-        out = []
-        for path in sorted(self.batch.glob("xd/*/model.json")):
-            m = self.read_json(path)
-            if not isinstance(m, dict):
-                continue
-            label = path.parent.name
-            out.append({
-                "label": label,
-                "archive": str(m.get("archive") or label).removesuffix(".fsys"),
-                "triangles": number(m.get("triangles")),
-                "frames": number(m.get("frames")),
-                "sheet": self.url(path.parent / "sheet.png"),
-                "idle": self.url(path.parent / "idle.webp"),
-                "poses_page": self.url(self.root / "out" / "poses_xd" / f"{label}_poses.html"),
-            })  # fmt: skip
-        return out
 
     def files(self, folder: Path) -> dict[str, str]:
         found = {role: self.url(folder / name) for role, name in NET_FILES.items()}
         return {role: url for role, url in found.items() if url}
+
+    # ---- the names of a model's parts
+
+    def parts(self, folder: Path, joined: dict | None) -> dict | None:
+        """The parts of the model a net was made from, with the names typed for them by hand
+        (folder/parts.json, which join_parts.apply_part_names reads at the next build)."""
+        unfold = self.read_json(folder / "model_unfold.json")
+        unfold = unfold if isinstance(unfold, dict) else {}
+        on_pieces = [str(n) for n in unfold.get("piece_part") or [] if isinstance(n, str)]
+        automatic = (joined or {}).get("body parts")
+        automatic = [n for n in automatic if isinstance(n, str)] if isinstance(automatic, list) else []
+        saved = self.read_json(folder / "parts.json")
+        typed = {str(k): str(v) for k, v in saved.items()} if isinstance(saved, dict) else {}
+        if not on_pieces and not automatic and not typed:
+            return None
+        count = Counter(n.lower() for n in on_pieces)
+        marks = [m for m in unfold.get("goes_here") or [] if isinstance(m, dict)]
+        marked = Counter(str(m.get("part", "")).lower() for m in marks)
+        by_key = {k.lower(): v for k, v in typed.items()}
+        if automatic:
+            names = list(automatic)
+        else:  # an older net does not say what its parts were called before the typed names went on
+            new_names = {v.lower() for v in typed.values()}
+            names = [n for n in dict.fromkeys(on_pieces) if n.lower() not in new_names]
+        known = {n.lower() for n in automatic + on_pieces}
+        names += [k for k in typed if k.lower() not in {n.lower() for n in names}]
+        rows = []
+        for name in names:
+            new = by_key.get(name.lower(), "")
+            shown = new.lower() if new and not count[name.lower()] else name.lower()
+            rows.append({"key": name, "typed": new, "pieces": count[shown], "marks": marked[shown],
+                         "known": name.isdigit() or name.lower() in known})  # fmt: skip
+        return {"rows": rows, "saved": saved is not None, "marks": len(marks)}
 
     def species(self, dex: int) -> dict | None:
         """Everything the species page shows."""
@@ -352,9 +454,14 @@ class Site:
             archive = re.search(r"\((pkx_\w+)\)", str(net["game"]))
             poses = (self.root / "out" / "poses_xd" / f"{archive.group(1)}_poses.html" if archive
                      else self.root / "out" / "poses" / f"{dex:03d}_poses.html")  # fmt: skip
+            letter = data.get("letter")
+            letter = letter if isinstance(letter, dict) else {}
             nets.append({
                 **net,
                 "files": self.files(where),
+                "letter_files": self.files(where / "letter") if source != "artwork" else {},
+                "letter_pages": number(letter.get("pages")),
+                "parts": self.parts(where, joined) if source != "artwork" else None,
                 "poses_page": self.url(poses) if source != "artwork" else None,
                 "metrics": measures(data.get("metrics")),
                 "designer_metrics": measures(data.get("designer")) or None,
@@ -375,6 +482,8 @@ class Site:
             "designer_models": models.get(dex, []),
             "designer_net": self.files(folder / "designer") or None,
             "nets": nets,
+            "available": self.available(dex, self.xd_table()),
+            "xd_model": self.xd_models()[0].get(dex),
             "keys": KEYS,
         }
 
@@ -426,6 +535,339 @@ class Site:
                 "text": data.decode("utf-8", "replace")}  # fmt: skip
 
 
+class Refused(Exception):
+    """A request that will not be done, with the status and the sentence to answer with."""
+
+    def __init__(self, status: HTTPStatus, why: str):
+        super().__init__(why)
+        self.status = status
+        self.why = why
+
+
+def whole(value, least: int, most: int) -> int | None:
+    """value if it is a whole number in range (true and false are not numbers here)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not least <= value <= most:
+        return None
+    return value
+
+
+def plain_name(text) -> str | None:
+    """A part's name as it may be saved: short, letters, digits, spaces and - ' ( ) only, starting
+    with a letter or digit. Runs of spaces become one."""
+    if not isinstance(text, str) or not text.isprintable():  # no line ends or other control characters
+        return None
+    name = " ".join(text.split())
+    if not 0 < len(name) <= NAME_MOST or not name[0].isalnum():
+        return None
+    return name if all(c.isalnum() or c in " -'()" for c in name) else None
+
+
+def save_parts(site: Site, dex, game, names) -> dict:
+    """Writes out/batch/<dex>/<rom|xd>/parts.json in the form join_parts.apply_part_names reads:
+    one object, a part's automatic name (or its number) -> the name it should have. An entry with
+    an empty name is left out. The folder must be there already: names are for a net that exists."""
+    number_ = whole(dex, 1, 9999)
+    if number_ is None or not isinstance(game, str) or game not in GAMES:
+        raise Refused(HTTPStatus.BAD_REQUEST, "give dex (a whole number) and game (stadium or xd)")
+    if not isinstance(names, dict) or len(names) > 80:
+        raise Refused(HTTPStatus.BAD_REQUEST, "names must be one object of at most 80 entries")
+    out: dict[str, str] = {}
+    for key, value in names.items():
+        k = plain_name(key)
+        if k is None:
+            raise Refused(HTTPStatus.BAD_REQUEST, f"{str(key)[:60]!r} is not a part's name or number")
+        if isinstance(value, str) and not value.strip():
+            continue
+        v = plain_name(value)
+        if v is None:
+            raise Refused(
+                HTTPStatus.BAD_REQUEST,
+                f"the name for {k!r} must be 1 to {NAME_MOST} letters, digits, spaces or - ' ( )",
+            )
+        if k.lower() in {x.lower() for x in out}:
+            raise Refused(HTTPStatus.BAD_REQUEST, f"{k!r} is given twice")
+        if k != v:
+            out[k] = v
+    folder = site.batch / f"{number_:03d}" / GAMES[game]
+    if not folder.is_dir() or folder.resolve() != site.batch.resolve() / f"{number_:03d}" / GAMES[game]:
+        raise Refused(HTTPStatus.NOT_FOUND, f"there is no {GAME_NAMES[game]} net of number {number_} to name")
+    target = folder / "parts.json"
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise Refused(HTTPStatus.CONFLICT, "parts.json there is not a plain file")
+    temporary = folder / f"parts.json.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        temporary.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", "utf-8")
+        os.replace(temporary, target)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise Refused(HTTPStatus.INTERNAL_SERVER_ERROR, f"could not write parts.json ({e})") from e
+    return {"saved": out, "file": target.relative_to(site.root).as_posix()}
+
+
+def find_images(root: Path) -> tuple[Path | None, Path | None]:
+    """(a Stadium 2 ROM image, an XD disc image) where this repository's README says to keep them."""
+    roms = root / "out" / "roms"
+    rom = next((p for p in (roms / "stadium2.z64", roms / "stadium2.n64", roms / "stadium2.v64") if p.is_file()), None)  # fmt: skip
+    discs = [p for pattern in ("xd/*.ciso", "xd/*.iso", "xd/*.gcm", "xd*.ciso", "xd*.iso", "xd*.gcm")
+             for p in sorted(roms.glob(pattern)) if p.is_file()]  # fmt: skip
+    return rom, discs[0] if discs else None
+
+
+def stop_tree(process: subprocess.Popen):
+    """Stops a child of ours and what it started (uv starts Python, which starts Blender)."""
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+    else:
+        import signal
+
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(10)
+    if process.poll() is None:
+        process.kill()
+
+
+class Builder:
+    """Builds nets one at a time by running batch_generate.py as a child process.
+
+    A job is a species number, a game and whether to add Letter pages: nothing else, so nothing a
+    page sends is ever part of a command. commands(job, tools) can be replaced (the tests do).
+    """
+
+    def __init__(self, site: Site, rom: Path | None = None, disc: Path | None = None, blender: str | None = None,
+                 commands: Callable[[dict, dict], list[list[str]]] | None = None, guess: bool = True):  # fmt: skip
+        self.site = site
+        found = find_images(site.root) if guess else (None, None)
+        self.rom = rom or found[0]
+        self.disc = disc or found[1]
+        self.blender = blender
+        self.commands = commands or self.default_commands
+        self.lock = threading.Condition()
+        self.jobs: list[dict] = []  # waiting and running, oldest first
+        self.done: list[dict] = []  # finished, newest first
+        self.process: subprocess.Popen | None = None
+        self.ids = itertools.count(1)
+        self.closed = False
+        self.on_change: Callable[[], None] = lambda: None
+        self.thread = threading.Thread(target=self.work, daemon=True, name="builder")
+        self.thread.start()
+
+    # ---- what is needed
+
+    def tools(self) -> dict:
+        blender = None
+        if self.blender:
+            blender = self.blender if Path(self.blender).is_file() else shutil.which(self.blender)
+        return {
+            "rom": self.rom if self.rom and self.rom.is_file() else None,
+            "disc": self.disc if self.disc and self.disc.is_file() else None,
+            "blender": blender,
+        }
+
+    def ready(self) -> dict[str, dict]:
+        """For each game, whether a build can start, and if not, what to do about it."""
+        tools = self.tools()
+        out = {}
+        for game, option, image, what in (("stadium", "--rom", "rom", "a Pokémon Stadium 2 ROM image"),
+                                          ("xd", "--disc", "disc", "a Pokémon XD disc image")):  # fmt: skip
+            missing = []
+            if tools[image] is None:
+                given = self.rom if game == "stadium" else self.disc
+                missing.append(f"{option} FILE ({given} is not a file)" if given
+                               else f"{option} FILE ({what} of your own; none was found under out/roms)")  # fmt: skip
+            if tools["blender"] is None:
+                missing.append(f"--blender FILE ({self.blender} was not found)" if self.blender
+                               else "--blender FILE (the Blender program; it is not guessed)")  # fmt: skip
+            out[game] = {"ok": not missing,
+                         "why": "" if not missing else "Start serve.py again with " + " and ".join(missing) + "."}  # fmt: skip
+        return out
+
+    def default_commands(self, job: dict, tools: dict) -> list[list[str]]:
+        """The net, then the written report. The same interpreter this server runs in (uv's)."""
+        script = str(Path(__file__).resolve().parent / "batch_generate.py")
+        base = [sys.executable, "-I", script]
+        image = ["--rom", str(tools["rom"])] if job["game"] == "stadium" else ["--disc", str(tools["disc"])]
+        rom = [*base, "rom", str(self.site.root), "--dex", str(job["dex"]), *image, "--blender", str(tools["blender"])]  # fmt: skip
+        return [rom + (["--letter"] if job["letter"] else []), [*base, "report", str(self.site.root)]]
+
+    # ---- asking
+
+    def start(self, dex, game, letter=False) -> dict:
+        """Puts a build in the queue. Raises Refused when it cannot be one."""
+        species, _ = self.site.catalog()
+        row = next((s for s in species if s["dex"] == dex), None) if whole(dex, 1, 9999) else None
+        if row is None:
+            raise Refused(HTTPStatus.BAD_REQUEST, "dex must be the number of a species here")
+        if not isinstance(game, str) or game not in GAMES:
+            raise Refused(HTTPStatus.BAD_REQUEST, "game must be stadium or xd")
+        if not isinstance(letter, bool):
+            raise Refused(HTTPStatus.BAD_REQUEST, "letter must be true or false")
+        can = self.site.available(dex, self.site.xd_table())
+        if can[game] is False:
+            raise Refused(HTTPStatus.CONFLICT, f"{GAME_NAMES[game]} has no model of {row['name']}")
+        ready = self.ready()[game]
+        if not ready["ok"]:
+            raise Refused(HTTPStatus.CONFLICT, ready["why"])
+        with self.lock:
+            if self.closed:
+                raise Refused(HTTPStatus.SERVICE_UNAVAILABLE, "the server is stopping")
+            if any(j["dex"] == dex and j["game"] == game for j in self.jobs):
+                raise Refused(
+                    HTTPStatus.CONFLICT, f"{row['name']} from {GAME_NAMES[game]} is in the queue already"
+                )
+            if len(self.jobs) >= QUEUE_MOST:
+                raise Refused(HTTPStatus.CONFLICT, f"{QUEUE_MOST} builds are waiting already")
+            job = {"id": next(self.ids), "dex": dex, "name": row["name"], "game": game, "letter": letter,
+                   "state": "waiting", "step": "", "queued": time.time(), "started": None, "ended": None,
+                   "log": f"research/build_{dex:03d}_{game}.log", "note": "", "cancel": False}  # fmt: skip
+            self.jobs.append(job)
+            self.lock.notify_all()
+        self.on_change()
+        return self.public(job)
+
+    def cancel(self, job_id) -> dict:
+        """Takes a waiting build out of the queue, or stops the running one."""
+        with self.lock:
+            job = next((j for j in self.jobs if j["id"] == job_id), None)
+            if job is None:
+                raise Refused(HTTPStatus.NOT_FOUND, "no build with that number is waiting or running")
+            job["cancel"] = True
+            if job["state"] == "waiting":
+                self.jobs.remove(job)
+                self.finish(job, "cancelled", "taken out of the queue")
+            process = self.process if job["state"] == "running" else None
+        if process is not None:
+            stop_tree(process)
+        self.on_change()
+        return self.public(job)
+
+    def public(self, job: dict) -> dict:
+        return {k: v for k, v in job.items() if k != "cancel"}
+
+    def state(self) -> dict:
+        with self.lock:
+            jobs = [self.public(j) for j in self.jobs]
+            done = [self.public(j) for j in self.done]
+        for j in jobs:
+            if j["state"] == "running":
+                j["last"] = self.last_line(j["log"])
+        return {"ready": self.ready(), "jobs": jobs, "done": done}
+
+    def last_line(self, log: str) -> str:
+        """What the build last printed, for the progress line."""
+        try:
+            with (self.site.root / "out" / log).open("rb") as f:
+                f.seek(max(0, f.seek(0, os.SEEK_END) - 2048))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        lines = [line.rsplit("\r", 1)[-1].strip() for line in tail.replace("\r\n", "\n").split("\n")]
+        return next((line[:200] for line in reversed(lines) if line), "")
+
+    # ---- doing
+
+    def finish(self, job: dict, state: str, note: str = ""):
+        job.update(state=state, note=note, ended=time.time(), step="")
+        self.done.insert(0, job)
+        del self.done[12:]
+
+    def work(self):
+        while True:
+            with self.lock:
+                while not self.closed and not any(j["state"] == "waiting" for j in self.jobs):
+                    self.lock.wait()
+                if self.closed:
+                    return
+                job = next(j for j in self.jobs if j["state"] == "waiting")
+                job.update(state="running", started=time.time())
+            self.on_change()
+            try:
+                state, note = self.run(job)
+            except Exception as e:  # noqa: BLE001 (whatever went wrong, the queue must go on)
+                state, note = "failed", f"{type(e).__name__}: {e}"
+            with self.lock:
+                self.process = None
+                self.jobs.remove(job)
+                self.finish(job, state, note)
+            self.on_change()
+
+    def run(self, job: dict) -> tuple[str, str]:
+        """Runs a job's commands, their output into its log. (how it ended, a sentence about it)"""
+        path = self.site.root / "out" / job["log"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tools = self.tools()
+        commands = self.commands(job, tools)
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+        with path.open("wb") as log:
+
+            def say(text: str):
+                log.write(f"[{time.strftime('%H:%M:%S')}] {text}\n".encode())
+                log.flush()
+
+            say(f"build {job['id']}: {job['name']} (number {job['dex']}) from {GAME_NAMES[job['game']]}"
+                + (", with Letter pages" if job["letter"] else ""))  # fmt: skip
+            for at, command in enumerate(commands):
+                step = "the net" if at == 0 else "the written report"
+                with self.lock:
+                    if job["cancel"] or self.closed:
+                        say("cancelled")
+                        return "cancelled", "stopped before " + step
+                    job["step"] = step
+                    say(f"{step}, step {at + 1} of {len(commands)}")
+                    try:
+                        process = subprocess.Popen(  # a list, built here from fixed words and checked numbers
+                            command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            cwd=Path(__file__).resolve().parent.parent, env=env,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                            start_new_session=sys.platform != "win32",
+                        )  # fmt: skip
+                    except OSError as e:
+                        say(f"could not start: {e}")
+                        return "failed", f"could not start {step}: {e}"
+                    self.process = process
+                self.on_change()
+                code = process.wait()
+                if job["cancel"] or self.closed:
+                    say("cancelled")
+                    return "cancelled", "stopped while making " + step
+                if code != 0:
+                    say(f"failed: {step} ended with code {code}")
+                    return "failed", f"{step} ended with code {code}; the log says why"
+            took = time.time() - (job["started"] or time.time())
+            say(f"done in {took:.0f} s")
+            return "done", f"took {took:.0f} s"
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            for job in self.jobs:
+                job["cancel"] = True
+            process = self.process
+            self.lock.notify_all()
+        if process is not None:
+            stop_tree(process)
+
+
+def byte_range(header: str, size: int) -> tuple[int, int] | str | None:
+    """The first and last byte a Range header asks for: None when it is not one range of bytes
+    (the whole file is sent then, as the standard allows), "none" when it lies outside the file."""
+    m = re.fullmatch(r"\s*bytes\s*=\s*(\d{0,18})\s*-\s*(\d{0,18})\s*", header)
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    if not m.group(1):  # the last so many bytes
+        count = int(m.group(2))
+        return (max(0, size - count), size - 1) if count and size else "none"
+    first = int(m.group(1))
+    last = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+    if first >= size:
+        return "none"
+    return (first, last) if last >= first else None
+
+
 class Watcher(threading.Thread):
     """Looks at out/batch and the logs once a second and counts up when something changed, so open
     pages can be told. No file is read, only names, sizes and times."""
@@ -437,6 +879,7 @@ class Watcher(threading.Thread):
         self.changed = threading.Condition()
         self.version = 1
         self.logs_version = 1
+        self.builds_version = 1
         self.last: dict[str, int] = {}  # folder under out/batch -> the version it last changed at
         self.closed = False
         self._batch = self.scan_batch()
@@ -490,35 +933,46 @@ class Watcher(threading.Thread):
             with contextlib.suppress(OSError):
                 self.step()
 
+    def builds_changed(self):
+        with self.changed:
+            self.builds_version += 1
+            self.changed.notify_all()
+
     def since(self, version: int) -> list[str]:
         return sorted(k for k, v in self.last.items() if v > version)
 
-    def wait(self, version: int, logs_version: int, timeout: float) -> tuple[int, int, list[str]]:
-        """Blocks until something is newer than the versions given, or the time is up."""
+    def versions(self) -> tuple[int, int, int]:
+        return self.version, self.logs_version, self.builds_version
+
+    def wait(self, seen: tuple[int, int, int], timeout: float) -> tuple[tuple[int, int, int], list[str]]:
+        """Blocks until something is newer than the versions given (files, logs, builds), or the
+        time is up. (the versions now, the folders under out/batch changed since)"""
         end = time.monotonic() + timeout
         with self.changed:
-            while self.version == version and self.logs_version == logs_version and not self.closed:
+            while self.versions() == seen and not self.closed:
                 left = end - time.monotonic()
                 if left <= 0:
                     break
                 self.changed.wait(left)
-            return self.version, self.logs_version, self.since(version)
+            return self.versions(), self.since(seen[0])
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(
-        self, address: tuple[str, int], site: Site, watch_every_s: float = 1.0, verbose: bool = False
-    ):
+    def __init__(self, address: tuple[str, int], site: Site, watch_every_s: float = 1.0, verbose: bool = False,
+                 builder: Builder | None = None):  # fmt: skip
         super().__init__(address, Handler)
         self.site = site
         self.verbose = verbose
         self.watcher = Watcher(site, watch_every_s)
+        self.builder = builder or Builder(site)
+        self.builder.on_change = self.watcher.builds_changed
         self.watcher.start()
 
     def server_close(self):
+        self.builder.close()  # a build started here does not outlive the server
         self.watcher.closed = True
         with self.watcher.changed:
             self.watcher.changed.notify_all()
@@ -542,12 +996,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.answer(body=False)
 
+    def do_POST(self):
+        with contextlib.suppress(BrokenPipeError, ConnectionError):
+            self.post()
+
     # ---- answers
 
     def plain(self, status: HTTPStatus, text: str = ""):
         self.data(status, (text or status.phrase).encode(), "text/plain; charset=utf-8")
 
     def data(self, status: HTTPStatus, data: bytes, kind: str, body: bool = True):
+        if status >= 400 and self.command == "POST":
+            self.close_connection = True  # whatever was sent with it is not read
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
@@ -573,21 +1033,43 @@ class Handler(BaseHTTPRequestHandler):
         kind = (
             TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         )
+        size = at[1]
+        asked = self.headers.get("Range")
+        if asked and self.headers.get("If-Range") not in (None, tag):
+            asked = None  # the file changed since the first part was fetched: send it whole
+        span = byte_range(asked, size) if asked else None
+        if span == "none":
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        first, last = span if isinstance(span, tuple) else (0, size - 1)
         try:
             f = path.open("rb")
         except OSError:
             return self.plain(HTTPStatus.NOT_FOUND)
         with f:
-            self.send_response(HTTPStatus.OK)
+            self.send_response(HTTPStatus.PARTIAL_CONTENT if isinstance(span, tuple) else HTTPStatus.OK)
             self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(at[1]))
+            self.send_header("Content-Length", str(last - first + 1))
+            if isinstance(span, tuple):
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", formatdate(at[0] / 1e9, usegmt=True))
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             if body:
-                shutil.copyfileobj(f, self.wfile)
+                f.seek(first)
+                left = last - first + 1
+                while left > 0:
+                    chunk = f.read(min(left, 256 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
         return None
 
     def events(self):
@@ -599,17 +1081,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        version, logs_version = watcher.version, watcher.logs_version
-        self.wfile.write(f"event: hello\ndata: {json.dumps({'version': version})}\n\n".encode())
+        seen = watcher.versions()
+        self.wfile.write(f"event: hello\ndata: {json.dumps({'version': seen[0]})}\n\n".encode())
         self.wfile.flush()
         while not watcher.closed:
-            new, new_logs, names = watcher.wait(version, logs_version, 15)
+            new, names = watcher.wait(seen, 15)
             out = ""
-            if new != version:
-                out += f"event: change\ndata: {json.dumps({'version': new, 'changed': names})}\n\n"
-            if new_logs != logs_version:
+            if new[0] != seen[0]:
+                out += f"event: change\ndata: {json.dumps({'version': new[0], 'changed': names})}\n\n"
+            if new[1] != seen[1]:
                 out += "event: logs\ndata: {}\n\n"
-            version, logs_version = new, new_logs
+            if new[2] != seen[2]:
+                out += "event: builds\ndata: {}\n\n"
+            seen = new
             self.wfile.write((out or ": still here\n\n").encode())
             self.wfile.flush()
 
@@ -619,9 +1103,58 @@ class Handler(BaseHTTPRequestHandler):
         with contextlib.suppress(BrokenPipeError, ConnectionError):
             self.route(body)
 
+    def local(self) -> bool:
+        """Whether the request names this machine as its host (not a name pointed here from elsewhere)."""
+        host = self.headers.get("Host") or ""
+        return re.sub(r":\d{1,5}$", "", host) in HOSTS
+
+    def post(self):
+        """The three things a page may ask to be done. The request must come from one of this
+        server's own pages: a browser says where a POST comes from (Origin), and lets another
+        site send JSON only after asking, which is never granted here."""
+        length = self.headers.get("Content-Length") or ""
+        size = int(length) if re.fullmatch(r"\d{1,9}", length) else None
+        # what was sent is read before any refusal, or the browser sees a broken connection, not the reason
+        raw = self.rfile.read(size) if size is not None and size <= 64 * POST_MOST else b""
+        if not self.local():
+            return self.plain(HTTPStatus.FORBIDDEN, "this server answers to 127.0.0.1 only")
+        if self.headers.get("Origin") != f"http://{self.headers.get('Host')}" or self.headers.get(
+            "Sec-Fetch-Site", "same-origin"
+        ) not in ("same-origin", "none"):
+            return self.plain(HTTPStatus.FORBIDDEN, "only this server's own pages may ask for that")
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            return self.plain(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send application/json")
+        if not size:
+            return self.plain(HTTPStatus.BAD_REQUEST, "send a JSON object and its Content-Length")
+        if size > POST_MOST:
+            return self.plain(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        try:
+            asked = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            asked = None
+        if not isinstance(asked, dict):
+            return self.json({"error": "the body must be one JSON object"}, HTTPStatus.BAD_REQUEST)
+        builder = self.app.builder
+        try:
+            path = urlsplit(self.path).path
+            if path == "/api/build":
+                if set(asked) - {"dex", "game", "letter"}:
+                    raise Refused(HTTPStatus.BAD_REQUEST, "a build takes dex, game and letter only")
+                return self.json(
+                    {"job": builder.start(asked.get("dex"), asked.get("game"), asked.get("letter", False))}
+                )
+            if path == "/api/build/cancel":
+                return self.json({"job": builder.cancel(asked.get("id"))})
+            if path == "/api/parts":
+                return self.json(
+                    save_parts(self.app.site, asked.get("dex"), asked.get("game"), asked.get("names"))
+                )
+        except Refused as e:
+            return self.json({"error": e.why}, e.status)
+        return self.plain(HTTPStatus.NOT_FOUND)
+
     def route(self, body: bool):
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if self.headers.get("Host") else ""
-        if host not in HOSTS:  # a page elsewhere pointing a name at this machine
+        if not self.local():  # a page elsewhere pointing a name at this machine
             return self.plain(HTTPStatus.FORBIDDEN, "this server answers to 127.0.0.1 only")
         url = urlsplit(self.path)
         path = unquote(url.path)
@@ -643,6 +1176,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"version": self.app.watcher.version, **found})
         if path == "/api/logs":
             return self.json({"logs": site.logs()})
+        if path == "/api/builds":
+            return self.json(self.app.builder.state())
         if path == "/api/log":
             start = query.get("from", [""])[0]
             found = site.log_read(
@@ -654,9 +1189,16 @@ class Handler(BaseHTTPRequestHandler):
         return self.plain(HTTPStatus.NOT_FOUND)
 
 
-def make_server(root: Path, port: int = 8765, watch_every_s: float = 1.0, verbose: bool = False) -> Server:
-    """The server, bound to this machine only; port 0 takes any free one (server.server_address)."""
-    return Server(("127.0.0.1", port), Site(root), watch_every_s, verbose)
+def make_server(root: Path, port: int = 8765, watch_every_s: float = 1.0, verbose: bool = False,
+                rom: Path | None = None, disc: Path | None = None, blender: str | None = None,
+                commands: Callable[[dict, dict], list[list[str]]] | None = None, guess: bool = True) -> Server:  # fmt: skip
+    """The server, bound to this machine only; port 0 takes any free one (server.server_address).
+    rom, disc and blender are what a build started from a page uses (guess: look for the two
+    images under root/out/roms when they are not given); commands replaces what a build runs."""
+    site = Site(root)
+    return Server(
+        ("127.0.0.1", port), site, watch_every_s, verbose, Builder(site, rom, disc, blender, commands, guess)
+    )
 
 
 def main():
@@ -664,15 +1206,23 @@ def main():
     ap.add_argument("root", type=Path, help="this repository's folder")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--verbose", action="store_true", help="print every request")
+    ap.add_argument("--rom", type=Path, help="a Pokémon Stadium 2 ROM image you own, for builds started "
+                    "from the page (default: out/roms/stadium2.z64 if it is there)")  # fmt: skip
+    ap.add_argument("--disc", type=Path, help="a Pokémon XD disc image you own (default: the first "
+                    "image under out/roms/xd/ if there is one)")  # fmt: skip
+    ap.add_argument("--blender", help="the Blender program, needed to build; not guessed")
     args = ap.parse_args()
     try:
-        server = make_server(args.root, args.port, verbose=args.verbose)
+        server = make_server(args.root, args.port, verbose=args.verbose, rom=args.rom, disc=args.disc,
+                             blender=args.blender)  # fmt: skip
     except OSError as e:
         raise SystemExit(f"cannot listen on 127.0.0.1:{args.port} ({e}); try another --port") from e
     totals = server.site.coverage()["totals"]
     print(
         f"{totals['species']} species, {totals['designer']} with a designer's model, {totals['ours']} with a net of ours"
     )
+    for game, ready in server.builder.ready().items():
+        print(f"builds from {GAME_NAMES[game]}: {'ready' if ready['ok'] else 'off. ' + ready['why']}")
     print(f"http://127.0.0.1:{server.server_address[1]}/   (Ctrl+C to stop)", flush=True)
     try:
         server.serve_forever()

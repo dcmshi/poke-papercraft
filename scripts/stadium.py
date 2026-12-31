@@ -378,6 +378,7 @@ class Model:
         self.clip = clip
         self.frame = (clip.start if frame is None else frame) if clip else 0
         self.callbacks: list[tuple] = []  # (handler, argument, joint)
+        self.skeleton: dict | None = None  # set by mesh(): what join_parts.name_parts wants of the joints
         self.d, root = fragment_image(module)
         self.base = root & 0xFFF00000
         self.tex_recs: list[tuple] = []
@@ -649,6 +650,7 @@ class Model:
             img, card, tri, uv = flame_card(decode_texture(self.d, 3, 1, 32, 64, self.ptr(a + 8), None, 0))
             card = (card @ draw[bone][:, :3].T + draw[bone][:, 3]) * self.root_scale
             faces += (tri + len(pos)).tolist()
+            joints += [bone] * len(tri)  # the flame is part of what it burns on
             pos += list(card)
             uvs = np.concatenate([uvs, uv])
             mats = np.concatenate([mats, np.full(len(tri), len(textures))])
@@ -658,14 +660,10 @@ class Model:
         if self.bones and len(joints) <= len(out.faces):  # which limb each triangle is part of
             import join_parts
 
-            tri = out.verts[out.faces]
-            area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
-            joint = np.array(joints + [-1] * (len(out.faces) - len(joints)))  # a flame card has no joint here
-            limbs = join_parts.limb_groups(
-                [b["parent"] if b["parent"] is not None else -1 for b in self.bones], joint, area
-            )
-            limbs[joint < 0] = -1
-            out.part = join_parts.spread_parts(out.faces, limbs, len(out.verts))
+            joint = np.array(joints + [-1] * (len(out.faces) - len(joints)))
+            parent = [b["parent"] if b["parent"] is not None else -1 for b in self.bones]
+            self.skeleton = {"parent": parent, "joint": joint}
+            out.part, out.part_names = join_parts.skeleton_parts(out.verts, out.faces, self.skeleton)
         return out
 
 

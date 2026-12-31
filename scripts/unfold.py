@@ -105,6 +105,12 @@ class Mesh:
     colour: np.ndarray | None = None  # (m,) which colour each face mostly is, where that is not its material
     part: np.ndarray | None = None  # (m,) which body part each face belongs to, where that is known
     part_names: list | None = None  # the name of each body part ("Head", "Left arm")
+    # (m,) the thin sheet each face is a side of (a leaf, a fin, a feather): 2 * sheet for its front,
+    # 2 * sheet + 1 for its back, -1 for none. A sheet is made as one piece, folded over.
+    sheet: np.ndarray | None = None
+    sheet_root: set = field(default_factory=set)  # edges (v1, v2) of a loose sheet where it meets the body
+    # for each of those edges, where its two ends lie on the body: [(face, (three weights of its corners))] * 2
+    sheet_seat: dict = field(default_factory=dict)
 
 
 def mesh_from_pdo(model) -> Mesh:
@@ -533,9 +539,13 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     folded: set[tuple] = set()
     eps = 1e-6 * max(1.0, float(np.ptp(v, axis=0).max()))
 
+    lock: np.ndarray | None = None  # faces of fold-over pieces, which are finished before the rest starts
+
     def join(e: Edge, limit: int | None = None, capped: bool = False) -> bool:
         ia, ib = int(island[e.f]), int(island[e.g])
         if ia == ib or not e.consistent:
+            return False
+        if lock is not None and (lock[e.f] or lock[e.g]):
             return False
         fa, ka, fb, kb = e.f, e.kf, e.g, e.kg
         if len(members[ia]) < len(members[ib]):  # move the smaller piece
@@ -577,6 +587,11 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 touching[other][ia] = touching[ia][other]
         return True
 
+    sheet_pieces = 0
+    if mesh.sheet is not None and not keep_seams and (mesh.sheet >= 0).any():
+        fold_over(mesh, edges, pos, island, folded, folds_of, join)
+        lock = mesh.sheet >= 0
+        sheet_pieces = len(np.unique(island[lock]))
     if mesh.source is not None and not keep_seams:  # triangles cut from one triangle stay together
         for e in edges:
             if mesh.source[e.f] == mesh.source[e.g]:
@@ -587,11 +602,20 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
             round(max_faces * whole * CUT_UP_PIECES[1]),
         )
     target = 1 if keep_seams else max(1, round(len(f) / tri_per_piece))
+    if lock is not None:  # the fold-over pieces are made already: the aim is for the rest
+        target = max(1, round(int((~lock).sum()) / tri_per_piece)) + sheet_pieces
     if keep_seams or not slit_penalty:
         for e in order:
             if len(members) <= target:
                 break
             join(e)
+        if keep_seams and mesh.sheet is not None:  # the folds of a fold-over piece that lie on themselves
+            for e in order:
+                if e.key not in folded and island[e.f] == island[e.g] and e.consistent:
+                    gap = max(np.linalg.norm(pos[e.f, e.kf] - pos[e.g, (e.kg + 1) % 3]),
+                              np.linalg.norm(pos[e.f, (e.kf + 1) % 3] - pos[e.g, e.kg]))  # fmt: skip
+                    if gap < FOLD_FLAT_MM:
+                        folded.add(e.key)
     else:
         heap = [(cost(e), n, e) for n, e in enumerate(order)]  # sorted already, so a valid heap
         while heap and len(members) > target:
@@ -645,6 +669,98 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     return pos, island, folded, edges
 
 
+FOLD_OVER_COLOUR = (20, 110, 220)  # the line a sheet is folded over along, and the words on it
+FOLD_OVER_TEXT = ("fold over, glue back to back", "fold over + glue", "fold over")  # the longest that fits
+FOLD_STRAIGHT_DEG = 3.0  # rim edges that carry on within this many degrees are one straight fold line
+FOLD_FLAT_MM = 0.05  # two copies of an edge this close on the sheet are one line: nothing to cut
+
+
+def sheet_edges(mesh: Mesh, edges: list) -> dict[int, tuple[list, list]]:
+    """Per thin sheet (Mesh.sheet): (the edges inside its front or its back, the rim edges between the two)."""
+    out: dict[int, tuple[list, list]] = {}
+    if mesh.sheet is None:
+        return out
+    for e in edges:
+        a, b = int(mesh.sheet[e.f]), int(mesh.sheet[e.g])
+        if a >= 0 and b >= 0 and a // 2 == b // 2:
+            out.setdefault(a // 2, ([], []))[0 if a == b else 1].append(e)
+    return out
+
+
+def rim_edges(mesh: Mesh, island, folded, edges: list) -> set[tuple]:
+    """The edges round a fold-over piece that are not the fold: the outline of its front lying on the
+    outline of its back. They are cut, but glued face to face and not edge to edge: no tab, no number."""
+    return {
+        e.key
+        for _, rim in sheet_edges(mesh, edges).values()
+        for e in rim
+        if e.key not in folded and island[e.f] == island[e.g]
+    }
+
+
+def fold_lines(mesh: Mesh, folded, edges: list) -> list:
+    """The folds a sheet is folded over along: folded edges between its front and its back."""
+    return [e for _, rim in sheet_edges(mesh, edges).values() for e in rim if e.key in folded]
+
+
+def fold_over(mesh: Mesh, edges: list, pos, island, folded: set, folds_of, join) -> None:
+    """Make each thin sheet one piece: its front and its back side by side, mirrored across a fold.
+
+    The front is laid flat (flattest folds first), then the back; the two are then joined across the
+    rim edge that is part of the longest straight stretch of rim, the next longest if that would lay
+    the back over the front, and never (while another will do) where a loose sheet meets the body.
+    Folded right over along that line, the back lies on the back of the front. A side too creased
+    to lie flat in one stays in several parts, each folded over with what lies behind it where the
+    two share an edge. Edges that come to lie on themselves on the page are folds as well.
+    """
+    v = mesh.verts
+    for inner, rim in sheet_edges(mesh, edges).values():
+        for e in sorted(inner, key=lambda e: e.angle):
+            join(e, 10**9)
+        at: dict[int, list] = {}
+        for e in rim:
+            for k in e.key:
+                at.setdefault(k, []).append(e)
+
+        def stretch(e, at=at):
+            total = e.length
+            for end, start in ((e.key[1], e.key[0]), (e.key[0], e.key[1])):
+                last, seen = (start, end), {e.key}
+                while True:
+                    d = v[last[1]] - v[last[0]]
+                    nxt = None
+                    for o in at[last[1]]:
+                        far = o.key[0] if o.key[1] == last[1] else o.key[1]
+                        u = v[far] - v[last[1]]
+                        cos = float(d @ u) / max(float(np.linalg.norm(d) * np.linalg.norm(u)), 1e-18)
+                        if o.key not in seen and cos > math.cos(math.radians(FOLD_STRAIGHT_DEG)):
+                            nxt = o
+                            last = (last[1], far)
+                            break
+                    if nxt is None:
+                        break
+                    seen.add(nxt.key)
+                    total += nxt.length
+            return total
+
+        done: set[int] = set()  # faces of a front part and a back part already folded together
+        order = sorted(rim, key=lambda e: (e.key in mesh.sheet_root, -stretch(e), -e.length))
+        for e in order:
+            if e.f in done or e.g in done:
+                continue
+            if join(e, 10**9):
+                done.update(np.nonzero(island == island[e.f])[0].tolist())
+        for e in inner + rim:
+            if e.key in folded or island[e.f] != island[e.g] or not e.consistent:
+                continue
+            p0, p1 = pos[e.f, e.kf], pos[e.f, (e.kf + 1) % 3]
+            q0, q1 = pos[e.g, e.kg], pos[e.g, (e.kg + 1) % 3]
+            if max(np.linalg.norm(p0 - q1), np.linalg.norm(p1 - q0)) < FOLD_FLAT_MM:
+                folded.add(e.key)
+                folds_of[e.f] += 1
+                folds_of[e.g] += 1
+
+
 def split_closing_pieces(mesh: Mesh, island: np.ndarray, folded: set, edges: list, most: int, tries: int = 8):
     """Cut the largest piece that has to close a hole in two, while it has more than `most` edges to glue.
 
@@ -666,6 +782,8 @@ def split_closing_pieces(mesh: Mesh, island: np.ndarray, folded: set, edges: lis
                 for e in edges
             ],
         }
+        if mesh.sheet is not None:
+            net["sheet"] = mesh.sheet
         back = {i: p for p, i in ids.items()}
         return [(k, back[p]) for p, k in assemble.build_order(net)["plug pieces"]]
 
@@ -791,8 +909,9 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
         return np.array([p0, p1, t1, t0])
 
     n = 0
+    rim = rim_edges(mesh, island, folded, edges)
     for e in edges:
-        if e.key in folded:
+        if e.key in folded or e.key in rim:  # the rim of a fold-over piece is glued face to face
             continue
         n += 1
         placed = False
@@ -850,6 +969,26 @@ def make_flaps(mesh: Mesh, pos, island, folded, edges, width: float):
                     break
         if not placed:  # no room on either side: a loose strip, printed apart, is glued behind both edges
             flaps.append({"id": n, "face": e.f, "k": e.kf, "poly": None, "mate": (e.g, e.kg)})
+    for e in edges:  # where a loose sheet meets the body: a tab on its front and one on its back, folded out
+        if e.key not in rim or e.key not in mesh.sheet_root:
+            continue
+        n += 1
+        for face, k, mate, km in ((e.f, e.kf, e.g, e.kg), (e.g, e.kg, e.f, e.kf)):
+            for h, cap in ((width, 45.0), (width, 25.0), (width * 0.6, 45.0), (width * 0.6, 20.0)):
+                poly = build(face, k, mate, km, h, cap)
+                if poly is None:
+                    continue
+                tris = np.array([[poly[0], poly[1], poly[2]], [poly[0], poly[2], poly[3]]])
+                isl = int(island[face])
+                if tri_overlap(tris, pos[[x for x in faces_of[isl] if x != face]], eps) or (
+                    extra.get(isl) and tri_overlap(tris, np.array(extra[isl]), eps)
+                ):
+                    continue
+                extra.setdefault(isl, []).extend(tris)
+                flaps.append(
+                    {"id": n, "face": face, "k": k, "poly": poly, "mate": None, "root": True, "other": mate}
+                )
+                break
     return flaps
 
 
@@ -968,7 +1107,7 @@ def fill_triangle(img: np.ndarray, p: np.ndarray, tex: np.ndarray | None, t: np.
     view[inside] = tex[ty, tx]
 
 
-def dashed(draw: ImageDraw.ImageDraw, a, b, pattern, width):
+def dashed(draw: ImageDraw.ImageDraw, a, b, pattern, width, fill=(0, 0, 0)):
     length = math.dist(a, b)
     if length < 1e-6:
         return
@@ -978,7 +1117,7 @@ def dashed(draw: ImageDraw.ImageDraw, a, b, pattern, width):
         e = min(s + pattern[i % len(pattern)], length)
         if i % 2 == 0:
             draw.line(
-                [(a[0] + ux * s, a[1] + uy * s), (a[0] + ux * e, a[1] + uy * e)], fill=(0, 0, 0), width=width
+                [(a[0] + ux * s, a[1] + uy * s), (a[0] + ux * e, a[1] + uy * e)], fill=fill, width=width
             )
         s, i = e, i + 1
 
@@ -1041,6 +1180,7 @@ def render(
     font = ImageFont.load_default(size=max(8, round(1.9 * k)))
     lw = max(1, round(0.18 * k))
     edge_of = {e.key: e for e in edges}
+    over = {e.key for e in fold_lines(mesh, folded, edges)}
     for i, tri in enumerate(mesh.faces):
         isl = int(island[i])
         d = draws[place[isl][2]]
@@ -1050,10 +1190,38 @@ def render(
             a, b = tuple(p[j]), tuple(p[(j + 1) % 3])
             if key not in folded:
                 d.line([a, b], fill=(0, 0, 0), width=lw)
+            elif key in over:  # where a sheet is folded over: drawn on every kind of page, in its own colour
+                if edge_of[key].f == i:
+                    dashed(d, a, b, (3.5 * k, 1.0 * k), max(2, round(0.45 * k)), FOLD_OVER_COLOUR)
             elif lines and edge_of[key].f == i and edge_of[key].angle >= hide:
                 pat = (2.0 * k, 1.0 * k) if edge_of[key].convex else (2.5 * k, 0.8 * k, 0.5 * k, 0.8 * k)
                 dashed(d, a, b, pat, lw)
     taken: dict[int, list] = {}  # per piece: boxes (x0, y0, x1, y1) of what is already written on it
+    longest: dict[int, Edge] = {}
+    for e in fold_lines(mesh, folded, edges):  # and says so, along the longest stretch of the fold
+        isl = int(island[e.f])
+        if isl not in longest or e.length > longest[isl].length:
+            longest[isl] = e
+    for isl, e in longest.items():
+        a, b = to_px(isl, pos[e.f, e.kf]), to_px(isl, pos[e.f, (e.kf + 1) % 3])
+        inward = to_px(isl, pos[e.f, (e.kf + 2) % 3]) - (a + b) / 2
+        inward /= max(float(np.linalg.norm(inward)), 1e-9)
+        room = float(np.linalg.norm(b - a))
+        for text in FOLD_OVER_TEXT:
+            left, top, right, bottom = font.getbbox(text, anchor="mm", stroke_width=1)
+            if right - left > room:
+                continue
+            tile = Image.new("RGBA", (round(right - left) + 6, round(bottom - top) + 6), (255, 255, 255, 0))
+            ImageDraw.Draw(tile).text((tile.width / 2, tile.height / 2), text, fill=(*FOLD_OVER_COLOUR, 255), font=font,
+                                      anchor="mm", stroke_width=1, stroke_fill=(255, 255, 255, 255))  # fmt: skip
+            turn = math.degrees(math.atan2(-(b[1] - a[1]), b[0] - a[0]))
+            turn = turn - 180 if turn > 90 else turn + 180 if turn <= -90 else turn  # never upside down
+            tile = tile.rotate(turn, expand=True, resample=Image.Resampling.BICUBIC)
+            c = (a + b) / 2 + inward * ((bottom - top) / 2 + 0.9 * k)
+            out[place[isl][2]].paste(
+                tile, (round(c[0] - tile.width / 2), round(c[1] - tile.height / 2)), tile
+            )
+            break
     for fl in flaps:
         isl = int(island[fl["face"]])
         d = draws[place[isl][2]]
@@ -1066,6 +1234,8 @@ def render(
             c = to_px(isl, pos[fl["face"]]).mean(0)
             taken.setdefault(isl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
         d.text(tuple(c), label, fill=(60, 60, 60), font=font, anchor="mm")
+        if fl["mate"] is None:  # a loose sheet's root tab is glued onto the body, not under an edge
+            continue
         mf, mk = fl["mate"]
         misl = int(island[mf])
         mp = to_px(misl, pos[mf])
@@ -1083,6 +1253,25 @@ def render(
         for a, b in ((0.25, 0.75), (0.75, 0.25)):
             c = (q[0] + q[1]) / 2 * a + (q[2] + q[3]) / 2 * b
             d.text(tuple(c), str(-key), fill=(60, 60, 60), font=font, anchor="mm")
+    for fl in flaps:  # where a loose sheet's root tabs are glued onto the body: a line with the tabs' number
+        if not fl.get("root") or fl["face"] > fl.get("other", fl["face"]):
+            continue
+        tri = mesh.faces[fl["face"]]
+        ends = mesh.sheet_seat.get(tuple(sorted((int(tri[fl["k"]]), int(tri[(fl["k"] + 1) % 3])))))
+        if not ends:
+            continue
+        at = [(int(island[f]), to_px(int(island[f]), np.asarray(w) @ pos[f])) for f, w in ends]
+        if at[0][0] == at[1][0] and np.linalg.norm(at[0][1] - at[1][1]) > 1.5 * k:
+            marks_at = [(at[0][0], at[0][1], at[1][1])]
+        else:  # its ends lie on two pieces (or on one spot): a short stroke at each
+            marks_at = [(isl, p - (1.5 * k, 0), p + (1.5 * k, 0)) for isl, p in at]
+        for isl, a, b in marks_at:
+            d = draws[place[isl][2]]
+            d.line([tuple(a), tuple(b)], fill=FOLD_OVER_COLOUR, width=max(2, round(0.45 * k)))
+            c = (a + b) / 2 + (0, 1.6 * k)
+            d.text(tuple(c), str(fl["id"]), fill=FOLD_OVER_COLOUR, font=font, anchor="mm", stroke_width=1,
+                   stroke_fill=(255, 255, 255))  # fmt: skip
+            taken.setdefault(isl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
     if labels:
         big = ImageFont.load_default(size=max(12, round(3.4 * k)))
         best: dict[int, tuple[float, np.ndarray]] = {}
@@ -1246,6 +1435,8 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
         key = tuple(sorted((int(mesh.faces[f, k]), int(mesh.faces[f, (k + 1) % 3]))))
         tab[key] = (fl["id"], 1 if fl["poly"] is not None else 2, f)  # 2: a loose strip
     rows = []
+    rim = rim_edges(mesh, island, folded, edges)
+    over = {e.key for e in fold_lines(mesh, folded, edges)}
     for e in edges:
         gid, has_tab, tab_face = tab.get(e.key, (0, 0, -1))
         rows.append({
@@ -1254,13 +1445,23 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
             "convex": bool(e.convex), "consistent": bool(e.consistent), "folded": e.key in folded,
             "glue_id": gid, "tab": has_tab, "tab_face": int(tab_face),
         })  # fmt: skip
-    return {
+        if e.key in rim:  # round a fold-over piece: glued face to face, no tab and no number
+            rows[-1]["rim"] = True
+            if e.key in mesh.sheet_root:  # but for where a loose sheet meets the body: a tab on each side
+                rows[-1]["root"] = True
+        elif e.key in over:
+            rows[-1]["fold_over"] = True  # the line a sheet is folded over along
+    out = {
         "verts3d_mm": np.round(mesh.verts * mesh.scale, 5).tolist(),
         "faces": mesh.faces.tolist(),
         "piece": [remap[int(i)] for i in island],
         "pos2d_mm": np.round(pos, 5).tolist(),
         "edges": rows,
     }
+    if mesh.sheet is not None and (mesh.sheet >= 0).any():
+        out["sheet"] = [int(x) for x in mesh.sheet]  # per face: 2 * sheet (+ 1 for its back), -1 for none
+        out["fold_over"] = sorted({remap[int(island[e.f])] for e in fold_lines(mesh, folded, edges)})
+    return out
 
 
 def piece_parts(mesh: Mesh, pos, island) -> dict[int, str]:
@@ -1332,6 +1533,8 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         "tabs": sum(1 for f in flaps if f["poly"] is not None),
         "loose_tabs": len(loose),
     }
+    if mesh.sheet is not None:
+        stats["fold_over_pieces"] = len({int(island[e.f]) for e in fold_lines(mesh, folded, edges)})
     if mesh.designer_fold:  # how closely the cuts match the designer's
         keys = {e.key for e in edges}
         mine, theirs = keys - folded, keys - mesh.designer_fold
@@ -1378,8 +1581,11 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         imgs[len(front)].save(out_dir / f"{name}_page1.png")
         import pdo  # the net as a Pepakura file too, which the designers' packs use as 3D instructions
 
+        typed = dict(named)  # a fold-over piece says so in the Pepakura file as well, beside its name
+        for isl in {int(island[e.f]) for e in fold_lines(mesh, folded, edges)}:
+            typed[isl] = (typed.get(isl, "") + " " + FOLD_OVER_TEXT[0]).strip()
         (out_dir / f"{name}.pdo").write_bytes(
-            pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap, labels=step_of, names=named,
+            pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap, labels=step_of, names=typed,
                       hide_fold_deg=HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
         )  # fmt: skip
         if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
@@ -1391,9 +1597,8 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
             bare[0].save(buf, "PDF", save_all=True, append_images=bare[1:], resolution=dpi)
             (out_dir / f"{name}_lineless.pdf").write_bytes(buf.getvalue())
         for label, textures in (variants or {}).items():  # the same net in other colours (a shiny)
-            other = Mesh(
-                mesh.verts, mesh.faces, mesh.uvs, mesh.mats, list(textures), mesh.colors, scale=mesh.scale
-            )
+            other = Mesh(mesh.verts, mesh.faces, mesh.uvs, mesh.mats, list(textures), mesh.colors,
+                         scale=mesh.scale, sheet=mesh.sheet, sheet_seat=mesh.sheet_seat)  # fmt: skip
             for kind, with_lines in (("", True), ("_lineless", False)):
                 if with_lines and not lines:
                     continue

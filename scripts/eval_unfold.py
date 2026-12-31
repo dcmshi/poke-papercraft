@@ -37,10 +37,15 @@ def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
             w, h, _ = uf.min_box(pos[idx].reshape(-1, 2))
             fills.append(area[idx].sum() / max(w * h, 1e-9))
             elong.append(max(w, h) / max(min(w, h), 1e-9))
-    cuts = [e for e in edges if e.key not in folded]
+    # a thin sheet folded over: its rim is glued face to face and its fold is given, so neither is a
+    # cut the unfolder chose or a fold it kept
+    rim = uf.rim_edges(mesh, island, folded, edges)
+    given = rim | {e.key for e in uf.fold_lines(mesh, folded, edges)}
+    cuts = [e for e in edges if e.key not in folded and e.key not in rim]
     total_len = sum(e.length for e in edges) or 1.0
     out = {
         "pieces": len(sizes),
+        "fold-over pieces": len({int(island[e.f]) for e in uf.fold_lines(mesh, folded, edges)}),
         "tri per piece (median)": float(np.median(sizes)),
         "largest piece (tri)": float(max(sizes)),
         "pieces of 1-2 triangles %": 100 * float(np.mean(np.array(sizes) <= 2)),
@@ -80,7 +85,7 @@ def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
         out["cuts without a tab %"] = sim["cuts without a tab %"]
         out["cuts with a loose strip %"] = sim["cuts with a loose strip %"]
     for lo, hi in ANGLE_BINS:
-        sel = [e for e in edges if lo <= math.degrees(e.angle) < hi]
+        sel = [e for e in edges if lo <= math.degrees(e.angle) < hi and e.key not in given]
         label = f"cut rate at {lo}-{min(hi, 180)} deg %"
         out[label] = 100 * float(np.mean([e.key not in folded for e in sel])) if sel else math.nan
     return out
@@ -97,7 +102,9 @@ def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
     n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
     area3 = np.maximum(np.linalg.norm(n, axis=1) / 2, 1e-12)
     n /= 2 * area3[:, None]
-    cut = {e.key: e.key not in folded for e in edges}
+    rim = uf.rim_edges(mesh, island, folded, edges)  # round a fold-over piece: glued flat, not a cut to make
+    given = rim | {e.key for e in uf.fold_lines(mesh, folded, edges)}
+    cut = {e.key: e.key not in folded and e.key not in rim for e in edges}
     cuts = [e for e in edges if cut[e.key]]
     out = {}
 
@@ -122,7 +129,7 @@ def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
     out["seams underneath, against chance (x)"] = ours / every if every > 1e-9 else math.nan
 
     # sharp edges are cut and flat ones folded; among sharp ones, valleys before ridges
-    sharp = [e for e in edges if e.angle > math.radians(30)]
+    sharp = [e for e in edges if e.angle > math.radians(30) and e.key not in given]
     valley = [cut[e.key] for e in sharp if not e.convex]
     ridge = [cut[e.key] for e in sharp if e.convex]
     out["valleys cut / ridges cut (over 30 deg)"] = (
@@ -157,15 +164,17 @@ def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
     for e in cuts:
         cut_sides[e.f] += 1
         cut_sides[e.g] += 1
-    out["triangles with two or more cut edges %"] = 100 * float(np.mean(cut_sides >= 2))
+    # (both of these over the triangles the unfolder cut up: a sheet folded over is given whole)
+    free = np.ones(len(f), bool) if mesh.sheet is None or (mesh.sheet >= 0).all() else mesh.sheet < 0
+    out["triangles with two or more cut edges %"] = 100 * float(np.mean(cut_sides[free] >= 2))
 
     # pieces are strips, not branching blobs: triangles folded to three others (lower)
     fold_sides = np.zeros(len(f), int)
     for e in edges:
-        if not cut[e.key]:
+        if not cut[e.key] and e.key not in given:
             fold_sides[e.f] += 1
             fold_sides[e.g] += 1
-    out["triangles where a piece branches %"] = 100 * float(np.mean(fold_sides == 3))
+    out["triangles where a piece branches %"] = 100 * float(np.mean(fold_sides[free] == 3))
 
     # no piece too small or too narrow to handle (lower)
     a2, b2, c2 = pos[:, 0], pos[:, 1], pos[:, 2]

@@ -57,10 +57,16 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
     order = order if order is not None else assemble.build_order(net)["order"]
     step_of = {p: i + 1 for i, p in enumerate(order)}
     glue = defaultdict(lambda: defaultdict(list))  # piece -> piece -> glue ids
+    flat = set(net.get("fold_over", []))  # pieces folded over and glued back to back
+    root = defaultdict(set)  # such a piece -> the tabs that hold it on the body
     for e in net["edges"]:
         if e["folded"]:
             continue
         a, b = int(piece[e["f"]]), int(piece[e["g"]])
+        if e.get("rim"):  # glued face to face: no tab, unless it is where a loose sheet meets the body
+            if e.get("root") and e["glue_id"]:
+                root[a].add(e["glue_id"])
+            continue
         glue[a][b].append(e["glue_id"])
         if a != b:
             glue[b][a].append(e["glue_id"])
@@ -79,7 +85,8 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
             + where(v3[faces[idx]].reshape(-1, 3).mean(0), lo, hi),
             "glue_to": dict(sorted(to_built.items())),
             "self_glue": sorted(glue[p].get(p, [])),
-            "plug": bool(built and others and all(q in built for q in others) and n_edges >= 3),
+            "plug": bool(built and others and all(q in built for q in others) and n_edges >= 3) and p not in flat,
+            "fold_over": p in flat, "root": sorted(root[p]),
             "edges": n_edges,
             "goes_here": marked.get(p, {}),
         })  # fmt: skip
@@ -102,6 +109,18 @@ def loose_note(net: dict) -> list[str]:
     ]
 
 
+def fold_over_note(rows: list[dict]) -> list[str]:
+    flat = [r["step"] for r in rows if r.get("fold_over")]
+    if not flat:
+        return []
+    return [
+        f"{len(flat)} pieces are thin sheets (a feather, a fin, a leaf), printed with both sides side by side:",
+        f"{_ids(flat, 12)}. Cut one out whole, fold it over along its blue dashed line and glue the two",
+        "halves back to back. These go on last, once the body is closed.",
+        "",
+    ]
+
+
 def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | None = None, notes=()) -> str:
     v3 = np.array(net["verts3d_mm"], float)
     pages = max(page_of.values()) + 1 if page_of else None
@@ -116,6 +135,7 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
         "that carries the same number. The big circled number on a piece is its step below.",
         "",
         *loose_note(net),
+        *fold_over_note(rows),
         "Cut out and pre-fold one piece at a time, in order. Build from the top down:",
         f"start with piece 1 ({rows[0]['where']}) and finish with piece {rows[-1]['step']} ({rows[-1]['where']}).",
         f"{name}_guide.png shows where every piece sits on the finished model.",
@@ -129,7 +149,20 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
         if r["self_glue"]:
             n = "s" if len(r["self_glue"]) > 1 else ""
             out.append(f"     Close it on itself first: tab{n} {_ids(r['self_glue'])}.")
-        if not r["glue_to"]:
+        if r.get("fold_over"):
+            out.append(
+                "     A flat piece printed on both sides: fold it over along the blue dashed line and glue"
+            )
+            out.append("     the two halves back to back. Its outline has no tabs.")
+            if r["root"]:
+                out.append(f"     Then fold tab{'s' if len(r['root']) > 1 else ''} {_ids(r['root'])} out, one half to each"
+                           f" side, and glue them onto the model along the blue line with the same number"
+                           f" ({name}_guide.png shows the piece in place).")  # fmt: skip
+            elif not r["glue_to"]:
+                out.append(
+                    f"     It has no tab: glue its end onto the model where it sits ({name}_guide.png)."
+                )
+        elif not r["glue_to"]:
             out.append("     Start here." if r["step"] == 1 else "     A separate part: build it on its own.")
         for q, ids in r["glue_to"].items():
             out.append(f"     Glue to piece {q}: tab{'s' if len(ids) > 1 else ''} {_ids(ids)}.")

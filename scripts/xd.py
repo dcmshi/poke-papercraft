@@ -481,6 +481,7 @@ class Model:
         self.joints: list[dict] = []
         self.rgba: dict[int, np.ndarray] = {}  # texture slot -> its picture with see-through texels kept
         self.at: dict[int, int] = {}  # joint offset -> its number
+        self.skeleton: dict | None = None  # set by mesh(): what join_parts.name_parts wants of the joints
         self._walk(dat.ptr(self.set), -1)
 
     def _walk(self, o, parent):
@@ -770,11 +771,8 @@ class Model:
         out = uf.Mesh(np.array(pos), faces, uvs, mats, textures, colors)
         import join_parts
 
-        tri = out.verts[out.faces]
-        area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
-        out.part = join_parts.limb_groups(
-            [j["parent"] for j in self.joints], joint, area
-        )  # which limb each is part of
+        self.skeleton = {"parent": [j["parent"] for j in self.joints], "joint": joint}
+        out.part, out.part_names = join_parts.skeleton_parts(out.verts, out.faces, self.skeleton)  # its limbs
         return out
 
     def _material(self, mobj, slots, textures, colors, held):

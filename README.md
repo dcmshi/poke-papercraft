@@ -344,6 +344,10 @@ Two things these models do that paper cannot, and what the reader does about the
   inside). Both faces are kept; the pictures and the pose player show whichever is turned to the
   camera, and joining with `--blender` gives the sheet a thin back of its own.
 
+A thin part (a feather, a fin, a flame) is printed as one piece with both sides side by side: cut
+it out whole, fold it over along the blue dashed line, glue the halves back to back, and glue its
+tabs onto the blue line with the same number.
+
 ### Many species at once
 
     uv run python -I scripts/batch_generate.py prepare . --dex 1 4 7 --comfy-input <ComfyUI>/input/3d_trial
@@ -369,16 +373,33 @@ a section of their own at the end of the report). `out/` is not committed.
 
 ### Watching it in the browser
 
-    uv run python -I scripts/serve.py .        # then open http://127.0.0.1:8765/
+    uv run python -I scripts/serve.py . --blender <path to blender>      # then open http://127.0.0.1:8765/
 
-A small local page over what is in `out/batch`: every species with whether the archive has a
-designer's pack of it and whether a net of ours has been made from Stadium 2 or XD, with each
-net's pieces, pages and build measures; a page per species with the model in 3D, the PDFs, the
-Pepakura file, the instructions, the idle animation and the designer's net beside ours; and a
-jobs panel that follows the newest logs under `out/research`. The pages follow the files, so a
-species that finishes while the page is open appears by itself. Search with `/`, step between
-species with the arrow keys. It listens on 127.0.0.1 only, reads only from `out/`,
-`archive/images` and `site/sprites`, and needs nothing beyond the standard library.
+A small local page over what is in `out/batch`. Coverage: every species with whether the archive
+has a designer's pack of it, whether a net of ours has been made from Stadium 2 or XD (with its
+pieces, pages and build measures), and whether each game holds a model of it that is not built yet
+(XD from `out/batch/xd/dex.json`, written the first time the disc is read). A page per species: a
+switch between the Stadium 2 and XD nets, the model in 3D, the PDFs on A4 and Letter, the Pepakura
+file, the instructions, the idle animation and the designer's net beside ours. A jobs panel follows
+the newest logs under `out/research`. The pages follow the files, so a species that finishes while
+the page is open appears by itself. `?` lists the keys (`/` search, arrows between species, `J` jobs).
+
+**Building from the page.** A species page has a "Build the net" (or "Rebuild") button per game. It
+runs `batch_generate.py rom` and then `report` as a child of the server, one build at a time, the
+rest waiting in a queue shown in the jobs panel, with the output in
+`out/research/build_<dex>_<game>.log`. A build can be cancelled; stopping the server stops its build.
+It needs `--blender`, and a ROM or disc image of your own: `--rom FILE` / `--disc FILE`, or by
+default `out/roms/stadium2.z64` and the first image under `out/roms/xd/`. Without them the button
+is disabled and says what is missing.
+
+**Part names.** The species page lists the model's parts; type a better name where the automatic
+one is wrong and save. That writes `out/batch/<dex>/<rom|xd>/parts.json`; the names go on the
+sheets at the next build, which the page offers.
+
+It listens on 127.0.0.1 only, reads only from `out/`, `archive/images` and `site/sprites`, and
+writes only a build's output and `parts.json`. A request that changes anything must come from the
+page itself (same origin, JSON), and only a species number and a choice of game reach the command
+line. Standard library only.
 
 ## Development
 

@@ -51,7 +51,7 @@ is what is left.
 | `scripts/eval_unfold.py` | Net measures, the designers' rules as measures, automatic against designer |
 | `scripts/pdo.py` | Reads and writes Pepakura files |
 | `scripts/stadium.py`, `xd.py`, `gamecube.py` | Models and animations from Pokemon Stadium 2 and Pokemon XD |
-| `scripts/join_parts.py`, `blender_cut.py` | One surface from a game model's intersecting parts; limbs and their names |
+| `scripts/join_parts.py`, `blender_cut.py` | One surface from a game model's intersecting parts; limbs and names from the skeleton; thin sheets and cards (`lift_cards`, `add_cards`, `seal_sheets`) |
 | `scripts/pose_viewer.py` | A page that plays a model's animations, to pick a pose |
 | `scripts/batch_generate.py` | Many species at once and `out/batch/report.html` |
 | `scripts/project_view.py`, `blender_lowpoly.py`, `comfy/` | The generated-from-artwork route (on hold) |

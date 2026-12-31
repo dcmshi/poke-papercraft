@@ -12,20 +12,23 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
 - Seam model refitted (no change); a piece-level measure (`scripts/eval_pieces.py`); trees and
   graph network aimed at pieces.
 - A local web page (`scripts/serve.py`): coverage, species pages, live logs.
-- **Rebuild `out/batch`**: every net there predates these changes (10 mm margin, old names, no
-  marks). The `--letter` route was run from XD only, not from the Stadium 2 ROM.
+- Since then: names from the skeleton, fold-over pieces, builds and a part-names editor on the
+  web page.
+- **Rebuild `out/batch`**: only Charmander, Ho-Oh and Mudkip (XD) were rebuilt on the current
+  code; the rest predate these changes (10 mm margin, old names, no marks, no fold-over). The `--letter` route was run from XD only, not from the Stadium 2 ROM.
 
 ## Known problems
 
-- **Thin-sheet models are not buildable.** Ho-Oh comes out as 106 pieces: each wing and tail
-  feather is a pocket of its own. A feather wants to be one flat piece printed on both sides and
-  folded over; the unfolder cannot make that yet.
-- **Part names are still partly wrong.** Pikachu and Bulbasaur are fixed. Charmander's legs are
-  counted with its body (finding limbs, not naming); Mudkip's gills are "arm" and its head fin
-  "Head"; Bulbasaur's bulb tip is "Tail". Across 84 species the namer changed 151 names that were
-  not checked by eye, some plainly wrong (Magneton "Right leg", Kangaskhan "Left wing"). Wing is
-  named right 30% of the time; neck, hair, spike, fin and horn are not named at all. The namer's
-  two thresholds were set on the six models used to judge it.
+- **Fold-over pieces** (research.md section 11): cards that cross get no slots (Ho-Oh's tail
+  fan, about 25 feathers through each other); 20 of Ho-Oh's wing feathers have a guessed root;
+  curved two-sided sheets (Gardevoir's dress) are unchanged; Chikorita's leaf is only partly
+  caught and Butterfree, Zapdos and Chikorita gained pieces; the blue marks on the body are
+  approximate and crowd; the Pepakura file was not opened in Pepakura with a fold-over piece;
+  thresholds were set on the models measured.
+- **Part names** now come from the skeleton (none wrong on 15 development models, 9-11% wrong on
+  23 held out). Still wrong on fish, stars, boulder chains and fur tufts (Magikarp, Starmie,
+  Onix, Absol), Tyranitar's chest is counted with its head, Gengar's mouth panel is unnamed and
+  Rayquaza nearly all unnamed.
 - **"Goes here" marks inherit wrong names**, can sit close to a small glue number, do not avoid
   fold lines, and are not typed into the Pepakura file. The instructions mention a mark even
   when the sheet had no room for it.
@@ -33,7 +36,6 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
   against 30%) and their two halves are cut less alike (97-98% against 99-100%).
 - **Chikorita and Totodile keep a few open edges** after joining (floating eye decals; a hole at
   each hip).
-- **Charmander's flame** is a flat card, drawn edge-on in some views.
 - **Stadium 2 shiny colours are not read.** The game recolours as it runs; where was not found.
 - **Our PDFs are one picture a page** (150 to 200 dpi). The designers' are sharp at any zoom.
 - **Pepakura file**: a loose strip has no counterpart (a plain tab is written); the designers'
@@ -45,13 +47,10 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
 
 ## Features to add
 
-- **Fold-over pieces for thin sheets** (the Ho-Oh problem; also leaves, fins, flames).
+- **Slots where cards cross**, and fold-over for curved sheets.
 - **Vector PDFs**: outlines, fold lines and text as vectors over the texture picture.
-- **Web page**: range requests for large PDFs; check below laptop width; tie the idle-only XD
-  models (`out/batch/xd/*`) to their species now that `xd.dex_of` exists; start a build from the
-  page (a species with no net shows only the command today); edit `parts.json` from the species
-  page and see the names on the 3D model.
-- **Limb finding** where the skeleton lumps limbs with the body (Charmander's legs).
+- **Web page**: show typed part names on the 3D model; cancel was only tested with fake builds;
+  a typed key matching no part is saved and fails at build time.
 - **Pokemon Stadium 1** models (needs a ROM) and XD effects (flames, particles).
 - **The generated-from-artwork route** (TRELLIS in ComfyUI) is on hold: the full run over the
   first 151 was not queued.
@@ -69,8 +68,9 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
   practical.
 - **A human ceiling.** The piece scale has random at 0.4 and the designer at 1 by definition;
   unfolding a few archive meshes by hand in Pepakura would say where a second person lands.
-- **Part-namer**: more classes (wing, fin, horn, neck), an independent set of game models named
-  by hand (`parts.json` files double as that truth), thresholds set on those.
+- **Part names**: neck, fin, horn, hair and spike cannot be learnt from the designers' labels as
+  they stand; fins against wings and a chest with a large surface of its own are the open cases;
+  which joints animate together is unused. The truth set is `out/research/names/truth.json`.
 - **Check the simulation against a real build.** Build one net (Mudkip is 37 pieces on 3 pages)
   and note where it was awkward; adjust what the simulation counts.
 - **Tune on more game models.** The piece-size factors were set on eight species; eighteen joined

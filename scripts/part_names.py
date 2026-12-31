@@ -1,6 +1,7 @@
 """The designers' typed part names: tie each to the piece under it, measure, and fit a part-namer.
 
     uv run --group fit python -I scripts/part_names.py ROOT [--folds 5] [--seed 0] [--no-fit] [--save]
+                                                           [--classes head,body,arm,...]
 
 Most of the designers' Pepakura files carry words typed on the sheets: "Head", "Left arm", "Tail
 goes here". This reads them again from the packs (the dataset keeps the meshes, not the words;
@@ -13,7 +14,9 @@ they are cached in out/research/part_texts.json), and
    into, and how often and where the "goes here" marks are placed.
 3. fits gradient-boosted trees that name a group of faces from where it sits on the model, scored
    on held-out models against join_parts.name_parts' hand rules given the same groups. --save
-   writes the trees to scripts/part_namer.json, which join_parts.name_parts then uses.
+   writes the trees to scripts/part_namer.json, which join_parts.name_parts then uses. --classes
+   fits another vocabulary than NAMER_CLASSES (neck, hair, spike, fin and horn were tried and are
+   named right 9 to 23% of the time, at a cost to the others: see docs/research.md).
 
 Progress goes to the screen and to out/research/part_names.log as it runs.
 """
@@ -551,7 +554,8 @@ def fit_and_score(root: Path, models: list[dict], log, folds: int, seed: int, sa
             log(f"[{n}/{len(use)}] files measured, {sum(len(d[1]) for d in data)} named groups, "
                 f"{time.time() - start:.0f} s")  # fmt: skip
     count = Counter(c for d in data for c in d[2])
-    classes = [c for c, _ in count.most_common() if c in NAMER_CLASSES]
+    wanted = arg("--classes", ",".join(NAMER_CLASSES)).split(",")
+    classes = [c for c, _ in count.most_common() if c in wanted]
     known = len(classes)  # the namer is fitted on these; what is none of them is left to the hand rules
     classes.append("other")
     data = [(d[0], d[1], np.array([classes.index(c) if c in classes else known for c in d[2]]), d[3])

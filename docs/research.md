@@ -481,6 +481,74 @@ target (CPU, 60 passes, 17 minutes, about 10 GB) reaches 0.64 on one held-out fi
 pieces 0.62, cut model 0.60) with 2.8 more pieces a model and no build gain beyond that; it stays
 an experiment.
 
+## 11. Names from the skeleton, and thin sheets folded over
+
+**Part names from the skeleton, scored against names typed by eye.** The true name of every
+joint's surface was typed for 38 game models from six-view pictures
+(`out/research/names/truth.json`): 15 to develop on, 15 held out, and 8 more held out after the
+first 15 had prompted four fixes.
+
+| Set | | Right | Wrong | Unnamed | Limbs found whole |
+|---|---|---|---|---|---|
+| Development (15) | before | 68% | 24% | 8% | 68% |
+| | after | 99% | 0% | 1% | 100% |
+| Held out (15) | before | 64% | 21% | 14% | 55% |
+| | after, code frozen before looking | 76% | 9% | 16% | 96% |
+| Second held out (8) | before | 59% | 29% | 12% | 79% |
+| | after | 72% | 11% | 18% | 92% |
+
+Limbs went wrong because the body was taken to be the joint carrying most surface, which on
+Charmander and Pikachu is the head. `join_parts.skeleton_limbs` reads the tree instead: sibling
+branches with like surface on as many joints, one each side, are a left and a right limb; a joint
+is body when a fifth of the model hangs off it or a pair of limbs hangs below it; a pair on a
+limb with no twin (ears on a head) is split off; a neck that ends in a head goes to the body.
+Names follow: a pair on the body is legs where both reach the ground, wings where large and flat,
+otherwise arms; the head is the lump with ears or above and before the body; the tail a single
+chain behind; nothing is an arm or a leg on a model with no body joint; everything else stays
+"Part at ...". The wrong names left are on body plans without an ordinary body (Magikarp's fins as
+wings and whiskers as arms, Starmie's points as ears and legs, Onix's boulders) and on fur tufts
+(Absol), plus Tyranitar's chest counted with its head; Rayquaza is nearly all unnamed. Neither
+game's files carry joint names. Widening the fitted namer did not work: with neck, fin and horn
+added those are named right 23%, 13% and 19% of the time held out by model and head falls from
+60% to 51%. The designers' labels name single pieces, too few and too alike in position, so the
+namer stays at eight classes and is asked only whether a flat pair standing on the ground is a
+pair of legs (0.8 sure, set on the development models).
+
+**Thin sheets, folded over.** A feather, a fin, a leaf or a flame is now one flat piece with its
+two sides printed side by side, mirrored across a fold, glued back to back. The games store such
+parts four ways: a card drawn once and seen from both sides (Ho-Oh's 47 feathers, Butterfree's
+wings), a card drawn twice on the same corners (Charmander's flame), a thin closed volume
+(Pikachu's tail, up to 1.7 mm thick at 170 mm) and a flat shell turned inside out (nine of
+Ho-Oh's wing feathers). Cards are lifted out before joining (`join_parts.lift_cards`), the body
+is joined without them, and each is put back whole, trimmed where it enters the body
+(`add_cards`); cards do not trim each other, which is where Ho-Oh's pockets of scraps came from.
+Thin parts of the joined surface are found by thickness (`thin_sheets`: the surface comes back
+within 1.8 mm; Eevee's ears, 2 to 3 mm, stay volumes) and their rim wall is closed
+(`seal_sheets`). The unfolder lays front and back flat and joins them across the longest straight
+stretch of rim (`unfold.fold_over`); the rim gets no tabs, and a loose card gets a tab on each
+side of its root with a numbered blue line on the body where they go. Fold-over pieces are glued
+on last and are never plugs.
+
+| Model | Pieces | Fold-over | Pages | Plugs | Largest plug | Pieces too small to handle |
+|---|---|---|---|---|---|---|
+| Ho-Oh | 109 > 102 | 75 | 5 > 6 | 6 > 3 | 7 > 9 | 39% > 14% |
+| Pikachu | 45 > 38 | 1 | 4 > 4 | 8 > 6 | 8 > 6 | 24% > 26% |
+| Moltres | 45 > 37 | 5 | 3 > 5 | 8 > 4 | 8 > 8 | 36% > 41% |
+| Charmander | 49 > 45 | 1 | 4 > 4 | 5 > 7 | 9 > 10 | 16% > 16% |
+| Charizard | 45 > 42 | 3 | 4 > 4 | 8 > 7 | 7 > 7 | 29% > 29% |
+| Zapdos | 43 > 53 | 13 | 4 > 4 | 2 > 2 | 9 > 6 | 44% > 30% |
+| Lugia | 55 > 57 | 12 | 4 > 4 | 7 > 6 | 8 > 8 | 33% > 33% |
+| Butterfree | 35 > 42 | 2 | 3 > 4 | 4 > 5 | 7 > 9 | 46% > 36% |
+| Chikorita | 51 > 56 | 3 | 4 > 4 | 6 > 4 | 10 > 10 | 20% > 25% |
+
+Ho-Oh's simulated build now closes (27 body pieces and 75 feathers), though about 25 tail
+feathers pass through each other near the root and are printed whole with no slots, and 20 wing
+feathers have a guessed root. Models with no sheets come out the same from the unfolder, and the
+archive figures are unchanged on both seeds. Not done: cards that cross; a two-sided sheet that
+is not flat (Gardevoir's dress) is left as it was; the marks on the body are approximate and
+crowd where many feathers meet; the Pepakura file carries the fold and the words but was not
+opened in Pepakura. The thresholds were set on the models measured.
+
 ## What this adds up to
 
 - 90% of cuts shared is out of reach for any method that ranks edges: the ranking is the limit,

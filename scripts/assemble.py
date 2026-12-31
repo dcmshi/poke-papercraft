@@ -116,6 +116,15 @@ def _kabsch_rms(p, q):
     return float(np.sqrt(((pc @ (u @ s @ vt) - qc) ** 2).sum(1).mean()))
 
 
+def fold_over_pieces(net: dict) -> set[int]:
+    """The pieces made wholly of thin-sheet faces (net["sheet"], as unfold.Mesh.sheet), by number."""
+    if net.get("sheet") is None:
+        return set()
+    piece = np.array(net["piece"], int)
+    on = np.asarray(net["sheet"]) >= 0
+    return {int(p) for p in np.unique(piece[on]) if on[piece == p].all()}
+
+
 def build_order(net: dict) -> dict:
     """A build order from the top down, and the steps in it that plug a hole.
 
@@ -124,6 +133,10 @@ def build_order(net: dict) -> dict:
     neighbour if another will do; a piece with one neighbour left to come goes before others
     (it is about to be walled in); then the one sharing most glue length with what is built,
     the higher one first.
+
+    Fold-over pieces (net["sheet"]: a feather, a fin, a leaf made as one flat piece folded over and
+    glued back to back) take no part in that. Each is glued on by its root once the rest is
+    built, highest first, and neither is a plug nor makes one of a neighbour.
     """
     faces = np.array(net["faces"], int)
     piece = np.array(net["piece"], int)
@@ -131,12 +144,13 @@ def build_order(net: dict) -> dict:
     n = int(piece.max()) + 1
     cent_y = np.array([v3[faces[piece == p]].reshape(-1, 3)[:, 1].mean() for p in range(n)])
     lo, hi = v3[:, 1].min(), v3[:, 1].max()
+    flat = fold_over_pieces(net)
     glue = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))  # piece -> piece -> [edges, length]
     for e in net["edges"]:
         if e["folded"]:
             continue
         a, b = int(piece[e["f"]]), int(piece[e["g"]])
-        if a != b:
+        if a != b and a not in flat and b not in flat:
             for x, y in ((a, b), (b, a)):
                 glue[x][y][0] += 1
                 glue[x][y][1] += e["length_mm"]
@@ -159,10 +173,10 @@ def build_order(net: dict) -> dict:
             cent_y[p],
         )
 
-    while len(built) < n:
+    while len(built) < n - len(flat):
         cands = [p for p in range(n) if p not in built and any(q in built for q in glue[p])]
         if not cands:  # a separate part (or the very first piece): start again from the top
-            p = max((p for p in range(n) if p not in built), key=lambda p: cent_y[p])
+            p = max((p for p in range(n) if p not in built and p not in flat), key=lambda p: cent_y[p])
         else:
             p = max(cands, key=rank)
         k = sum(glue[p][q][0] for q in glue[p] if q in built)
@@ -170,6 +184,7 @@ def build_order(net: dict) -> dict:
             plugs.append({"piece": p, "edges": k, "height": float((cent_y[p] - lo) / max(hi - lo, 1e-9))})
         built.add(p)
         order.append(p)
+    order += sorted(flat, key=lambda p: -cent_y[p])
     last = plugs[-1] if plugs else {"edges": 0, "height": math.nan}
     return {
         "order": order,
@@ -182,6 +197,11 @@ def build_order(net: dict) -> dict:
             (sum(glue[p][q][0] for q in glue[p]) for p in range(n) if glue[p]), default=0
         ),
     }
+
+
+def edges_of(net: dict) -> list:
+    """The edges a net can be folded or glued across (its two faces wind the same way round)."""
+    return [e for e in net["edges"] if e["consistent"]]
 
 
 def simulate(net: dict) -> dict:
@@ -203,23 +223,41 @@ def simulate(net: dict) -> dict:
         "edges checked for closure": len(gaps) // 2,
     }
     if net.get("verts3d_mm"):
-        target = np.array(net["verts3d_mm"], float)[faces].reshape(-1, 3)
-        out["distance from intended model mm (rms)"] = _kabsch_rms(corners.reshape(-1, 3), target)
+        target = np.array(net["verts3d_mm"], float)[faces]
+        if net.get("sheet") is None:
+            rms = _kabsch_rms(corners.reshape(-1, 3), target.reshape(-1, 3))
+        else:  # loose sheets are folded up each on its own: every separate part against its own place
+            group = np.arange(len(faces))
+            for e in edges_of(net):
+                a, b = group[e["f"]], group[e["g"]]
+                if a != b:
+                    group[group == max(a, b)] = min(a, b)
+            total = 0.0
+            for g in np.unique(group):
+                sel = group == g
+                total += _kabsch_rms(corners[sel].reshape(-1, 3), target[sel].reshape(-1, 3)) ** 2 * int(
+                    sel.sum()
+                )
+            rms = math.sqrt(total / max(len(faces), 1))
+        out["distance from intended model mm (rms)"] = rms
         out.update({k: v for k, v in build_order(net).items() if k not in ("order", "plug pieces")})
     a, b, c = pos[:, 0], pos[:, 1], pos[:, 2]
     area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
     piece_area = np.bincount(piece, weights=area)
     edges = net["edges"]
-    cuts = [e for e in edges if not e["folded"]]
+    cuts = [e for e in edges if not e["folded"] and not e.get("rim")]  # a rim is glued face to face
     out.update({
         "pieces": int(piece.max()) + 1,
         "edges under 5 mm %": 100 * float(np.mean([e["length_mm"] < MIN_EDGE_MM for e in edges])) if edges else 0.0,
         "cuts without a tab %": 100 * float(np.mean([e["tab"] == 0 for e in cuts])) if cuts else 0.0,
         "cuts with a loose strip %": 100 * float(np.mean([e["tab"] == 2 for e in cuts])) if cuts else 0.0,
-        "folds sharper than 120 deg": sum(1 for e in edges if e["folded"] and e["angle_deg"] > SHARP_FOLD_DEG),
+        "folds sharper than 120 deg": sum(1 for e in edges if e["folded"] and e["angle_deg"] > SHARP_FOLD_DEG
+                                          and not e.get("fold_over")),
         "tiny pieces": int((piece_area < TINY_PIECE_MM2).sum()),
         "edges that cannot be folded or glued flat": sum(1 for e in edges if not e["consistent"]),
     })  # fmt: skip
+    if net.get("fold_over"):
+        out["fold-over pieces"] = len(net["fold_over"])
     out["_corners"] = corners
     return out
 
