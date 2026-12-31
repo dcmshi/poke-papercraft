@@ -660,6 +660,17 @@ def clip_number(rom: bytes, dex: int, name: str) -> int:
     return rows[CLIPS[name] * 0x14]
 
 
+def clip_uses(rom: bytes, dex: int) -> dict[int, list[str]]:
+    """Animation number -> what the game plays it for: situations by name, moves by their number."""
+    rows = record(rom, dex - 1, MOVE_ARCHIVE)
+    names = {row: name for name, row in CLIPS.items()}
+    uses: dict[int, list[str]] = {}
+    for row in range(len(rows) // 0x14):
+        label = f"move {row + 1}" if row < 251 else names.get(row, f"situation {row}")
+        uses.setdefault(rows[row * 0x14], []).append(label)
+    return uses
+
+
 def load(rom: bytes, dex: int, pose: str | int | None = None, frame: int | None = None) -> Model:
     """The species' model: as stored (pose None), or at a frame of a clip ("idle", ... or an animation number)."""
     rom = to_z64(rom)

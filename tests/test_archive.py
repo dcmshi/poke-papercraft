@@ -415,3 +415,80 @@ def test_unwelded_mesh_keeps_every_corner():
     assert (
         len(loose.faces) == 2 and len(loose.verts) == 6 and np.array_equal(loose.faces.ravel(), np.arange(6))
     )
+
+
+def test_animation_menu_names_situations_before_moves():
+    import pose_viewer
+
+    assert pose_viewer.describe(["move 5", "idle", "move 9", "situation 255"]) == "idle; moves 5, 9"
+    assert pose_viewer.describe(["move 1", "move 2", "move 3"], most=2) == "moves 1, 2 and 1 more"
+    assert pose_viewer.describe([]) == "not used by a move"
+
+
+def test_lzss_literals_and_window_copies():
+    import xd
+
+    # flags 0b00000111: three literals, then a copy of 3 from window position 0xFEE (where "abc" went)
+    body = bytes([0b00000111]) + b"abc" + bytes([0xEE, 0xF0])
+    data = b"LZSS" + struct.pack(">III", 6, 16 + len(body), 0) + body
+    assert xd.lzss(data) == b"abcabc"
+    assert xd.lzss(data, 2) == b"ab" and xd.lzss(b"plain") == b"plain"
+
+
+def test_gx_textures_decode_tile_by_tile():
+    import numpy as np
+
+    import xd
+
+    # RGB565, one 4x4 tile: pure red then pure blue, the rest black
+    data = struct.pack(">16H", 0xF800, 0x001F, *[0] * 14)
+    img = xd.decode_gx(data, 0, 4, 4, 4)
+    assert (
+        img.shape == (4, 4, 4)
+        and tuple(img[0, 0]) == (255, 0, 0, 255)
+        and tuple(img[0, 1]) == (0, 0, 255, 255)
+    )
+    # I8 is stored in 8x4 tiles: an 8x8 picture is two tiles, one above the other
+    img = xd.decode_gx(bytes(range(64)), 0, 8, 8, 1)
+    assert img[0, 7, 0] == 7 and img[4, 0, 0] == 32
+    # CMPR: one 8x8 tile of four blocks; first block white and black, top-left pixel white, next black
+    block = struct.pack(">HH", 0xFFFF, 0x0000) + bytes([0b00010000, 0, 0, 0])
+    img = xd.decode_gx(block + bytes(24), 0, 8, 8, 14)
+    assert tuple(img[0, 0]) == (255, 255, 255, 255) and tuple(img[0, 1]) == (0, 0, 0, 255)
+    assert np.array_equal(img[0, 4], img[4, 4])  # the other blocks are all one colour
+
+
+def test_keyframe_stream_is_read_and_followed():
+    import xd
+
+    # two straight-line keys, values as bytes (0x80): 10, wait 4 frames, then 30
+    stream = bytes([0x12, 10, 4, 30, 0])  # opcode 2, count 2
+    keys = xd.track_keys(stream, 0, len(stream), 0.0, 0x80, 0)
+    assert [(k[0], k[1]) for k in keys] == [(0, 10), (4, 30)]
+    assert xd.track_value(keys, 2) == 20 and xd.track_value(keys, -1) == 10 and xd.track_value(keys, 9) == 30
+    # a curve key carries a slope; with both slopes zero the middle is still halfway
+    stream = bytes([0x14, 0, 0, 8, 100, 0, 0])  # opcode 4, count 2: (value, slope, wait) twice
+    keys = xd.track_keys(stream, 0, len(stream), 0.0, 0x80, 0x80)
+    assert xd.track_value(keys, 4) == 50
+
+
+def test_compact_disc_image_reads_like_a_plain_one(tmp_path):
+    import gamecube
+
+    # a file table with one file, "a.bin", at 0x2000 in a plain image
+    names = b"a.bin\0"
+    table = struct.pack(">III", 0x01000000, 0, 2) + struct.pack(">III", 0, 0x2000, 4) + names
+    plain = bytearray(0x3000)
+    struct.pack_into(">II", plain, 0x424, 0x1000, len(table))
+    plain[0x1000 : 0x1000 + len(table)] = table
+    plain[0x2000:0x2004] = b"DATA"
+    (tmp_path / "plain.iso").write_bytes(plain)
+    # the same image in 0x1000-byte blocks with the empty second-half blocks left out
+    block = 0x1000
+    used = [any(plain[i : i + block]) for i in range(0, len(plain), block)]
+    head = b"CISO" + struct.pack("<I", block) + bytes(used) + bytes(0x8000 - 8 - len(used))
+    body = b"".join(bytes(plain[i * block : (i + 1) * block]) for i, u in enumerate(used) if u)
+    (tmp_path / "compact.ciso").write_bytes(head + body)
+    for name in ("plain.iso", "compact.ciso"):
+        disc = gamecube.Disc(tmp_path / name)
+        assert list(disc.files) == ["a.bin"] and disc.file("a.bin") == b"DATA"

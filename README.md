@@ -250,16 +250,37 @@ can be posed at any frame of one:
 
 To choose a frame, play the animation first:
 
-    uv run python -I scripts/pose_viewer.py stadium2.z64 out/poses --dex 4 152 155     # add --clips all for every animation
+    uv run python -I scripts/pose_viewer.py stadium2.z64 out/poses --dex 4 94 152     # add --clips idle for the idle only
 
-`out/poses/NNN_poses.html` plays the idle while the model turns: pause, step with the arrow keys
-or drag the slider, and the command for unfolding the frame on show is under the model. It reads
-only the model, so it takes a second or two a species.
+`out/poses/NNN_poses.html` plays the species' animations while the model turns: pause, step with
+the arrow keys or drag the slider, and the command for unfolding the frame on show is under the
+model. The menu lists every animation with what the game plays it for (idle, hit, faint, and the
+numbers of the moves that use it): Gengar's tongue is out in the middle of animation 2, which Lick
+(move 122) plays. It reads only the model, so it takes a few seconds a species.
 
 `--pose` takes `idle`, `entrance`, `faint`, `hit`, `asleep`, or an animation's number. A flame
 the game only draws while it runs (Charmander's tail) is added as a flat two-sided shape cut to
 the outline of the game's flame picture. Each run also writes `NNN_sides.png`, the model from four
 sides; with `--unfold`, `NNN_viewer.html` is the model turning in the browser.
+
+### Gen 3, from Pokémon XD
+
+Pokémon XD: Gale of Darkness (GameCube) has battle models for Gen 1 to 3. Its Gen 1 and 2 models
+are the Stadium ones; the Gen 3 ones are new and about as light (700 to 1,100 triangles).
+`scripts/xd.py` reads them from a disc image **that you own** (`.iso`, `.gcm` or `.ciso`):
+
+    uv run python -I scripts/xd.py xd.iso out/xd --list                       # species number -> archive; the rest by name
+    uv run python -I scripts/xd.py xd.iso out/xd --dex 25 --name pkx_achamo   # OBJ + textures + a picture from four sides
+    uv run python -I scripts/pose_viewer.py xd.iso out/poses_xd --name pkx_achamo pkx_absol
+    uv run python -I scripts/xd.py xd.iso out/xd --name pkx_achamo --pose idle --frame 12 --unfold --blender blender
+
+Archives are named in Japanese (`pkx_achamo` is Torchic), and some carry no species number, so
+`--name` takes the archive name. Many Gen 3 models are stored lying down or folded up and only
+stand in their animations, so a model is posed from frame 0 of its idle unless `--pose none` is
+given. `scripts/gamecube.py` lists and copies files from a disc image. The reader follows
+StarsMmd's Blender add-on for these files, PekanMmd's Pokemon-XD-Code, Ploaj's HSDLib and the
+doldecomp/melee decompilation of the model library the game shares with Melee. Nothing from the
+disc is in this repository.
 
 ### Many species at once
 

@@ -1,12 +1,14 @@
-"""Play a Stadium 2 model's animations in the browser, to pick the pose to build.
+"""Play a model's animations in the browser, to pick the pose to build.
 
-    uv run python -I scripts/pose_viewer.py ROM.z64 OUT_DIR --dex 4 152 155        # the idle of each
-    uv run python -I scripts/pose_viewer.py ROM.z64 OUT_DIR --dex 4 --clips all    # every animation it has
+    uv run python -I scripts/pose_viewer.py STADIUM2.z64 OUT_DIR --dex 4 94 152     # Stadium 2: by Pokédex number
+    uv run python -I scripts/pose_viewer.py XD.iso OUT_DIR --dex 25 --name pkx_achamo pkx_gangar   # XD: number or archive name
 
-Writes OUT_DIR/NNN_poses.html per species (one file that opens offline) and an index.html listing them. The model plays its
-animation and turns; pause, step frame by frame or drag the slider, drag the model to turn it.
-Under the model is the command that unfolds the frame on show. Only the model is read, nothing is
-joined or unfolded, so it takes a second or two per species.
+Writes OUT_DIR/<species>_poses.html (one file that opens offline) and an index.html listing them.
+The model plays an animation and turns; pause, step frame by frame or drag the slider, drag the
+model to turn it. The menu lists every animation with what the game plays it for (Stadium: idle,
+hit, faint and the numbers of the moves that use it, so Gengar's Lick, move 122, is where its
+tongue comes out; XD: idle, physical, special, damage, faint). Under the model is the command that
+unfolds the frame on show. Only the model is read, nothing is joined or unfolded.
 """
 
 import argparse
@@ -75,7 +77,7 @@ const texs = D.textures.map(src => {
 // each clip: frames x corners x 3 numbers, as 16-bit steps of D.step from D.low
 const clips = D.clips.map(c => { const raw = atob(c.data), a = new Int16Array(raw.length / 2);
   for (let i = 0; i < a.length; i++){ const v = raw.charCodeAt(2 * i) | (raw.charCodeAt(2 * i + 1) << 8); a[i] = v > 32767 ? v - 65536 : v; }
-  return {name: c.name, pose: c.pose, frames: c.frames, data: a}; });
+  return {name: c.name, pose: c.pose, frames: c.frames, every: c.every || 1, data: a}; });
 const N = D.corners * 3, pos = new Float32Array(N), nrm = new Float32Array(N);
 let clip = 0, frame = 0, playing = true, spin = true, yaw = 0.6, pitch = 0.15, zoom = 1, drag = null;
 function show(){
@@ -90,8 +92,8 @@ function show(){
   gl.bindBuffer(gl.ARRAY_BUFFER, pBuf); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.DYNAMIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER, nBuf); gl.bufferData(gl.ARRAY_BUFFER, nrm, gl.DYNAMIC_DRAW);
   document.getElementById('frame').value = frame;
-  document.getElementById('at').textContent = 'frame ' + frame + ' of ' + (c.frames - 1);
-  document.getElementById('cmd').textContent = D.command.replace('POSE', c.pose).replace('FRAME', frame);
+  document.getElementById('at').textContent = 'frame ' + frame * c.every + ' of ' + (c.frames - 1) * c.every;
+  document.getElementById('cmd').textContent = D.command.replace('POSE', c.pose).replace('FRAME', frame * c.every);
   draw();
 }
 function draw(){
@@ -147,36 +149,16 @@ window.addEventListener('resize', draw); pick(0); requestAnimationFrame(tick);
 """
 
 
-def clip_frames(rom: bytes, dex: int, pose) -> np.ndarray:
-    """(frames, triangles, 3, 3): every corner of the model at every frame of a clip."""
-    first = stadium.load(rom, dex, pose, 0)
-    count = first.clip.frames if first.clip else 1
-    out = []
-    for frame in range(count):
-        mesh = (first if frame == 0 else stadium.load(rom, dex, pose, frame)).mesh(weld=False)
-        out.append(mesh.verts[mesh.faces])
-    return np.array(out)
-
-
-def pose_page(rom: bytes, dex: int, clips: list, command: str, fps: int = 30) -> str:
-    """The page for one species. clips: names from stadium.CLIPS or animation numbers."""
-    rom = stadium.to_z64(rom)
-    mesh = stadium.load(rom, dex).mesh(weld=False)
+def page(title: str, mesh, clips: list[dict], command: str, fps: int = 30) -> str:
+    """The page. mesh: the model with every corner kept; clips: name, pose (as the command wants it) and
+    frames (frames, triangles, 3, 3), each frame's triangles in the mesh's order."""
     order = np.argsort(mesh.mats, kind="stable")  # one draw call per material
     groups, first = [], 0
     for mat in np.unique(mesh.mats):
         count = int((mesh.mats == mat).sum())
         groups.append({"material": int(mat), "first": first * 3, "count": count * 3})
         first += count
-    frames = {}
-    for pose in clips:
-        try:
-            frames[pose] = clip_frames(rom, dex, pose)[:, order]
-        except (IndexError, ValueError, struct.error) as e:
-            print(f"  {dex}: no clip {pose} ({e})")
-    if not frames:
-        raise ValueError(f"species {dex} has none of those animations")
-    every = np.concatenate([f.reshape(-1, 3) for f in frames.values()])
+    every = np.concatenate([c["frames"].reshape(-1, 3) for c in clips])
     centre = (every.min(0) + every.max(0)) / 2
     size = float(np.ptp(every, axis=0).max())
     step = size / 60000  # 16-bit steps across the largest extent
@@ -194,43 +176,121 @@ def pose_page(rom: bytes, dex: int, clips: list, command: str, fps: int = 30) ->
         "command": command,
         "clips": [
             {
-                "name": f"{pose} ({len(f)} frames)"
-                if isinstance(pose, str)
-                else f"animation {pose} ({len(f)} frames)",
-                "pose": str(pose),
-                "frames": len(f),
-                "data": base64.b64encode(np.round((f - centre) / step).astype("<i2").tobytes()).decode(
-                    "ascii"
-                ),
+                "name": c["name"],
+                "pose": str(c["pose"]),
+                "frames": len(c["frames"]),
+                "every": c.get("every", 1),
+                "data": base64.b64encode(
+                    np.round((c["frames"][:, order] - centre) / step).astype("<i2").tobytes()
+                ).decode("ascii"),
             }
-            for pose, f in frames.items()
+            for c in clips
         ],
     }
-    title = f"#{dex:03d} poses"
     return PAGE.replace("__TITLE__", title).replace("__DATA__", json.dumps(data, separators=(",", ":")))
+
+
+def describe(uses: list[str], most: int = 6) -> str:
+    """What an animation is played for, short enough for a menu: situations first, then move numbers."""
+    named = [u for u in uses if not u.startswith(("move ", "situation "))]
+    moves = [u[5:] for u in uses if u.startswith("move ")]
+    if moves:
+        named.append(
+            "moves "
+            + ", ".join(moves[:most])
+            + (f" and {len(moves) - most} more" if len(moves) > most else "")
+        )
+    return "; ".join(named) or "not used by a move"
+
+
+def stadium_page(rom: bytes, dex: int, clips: list, command: str) -> str:
+    """The page for a Stadium 2 species. clips: names from stadium.CLIPS or animation numbers."""
+    uses = stadium.clip_uses(rom, dex)
+    got = []
+    for pose in clips:
+        try:
+            first = stadium.load(rom, dex, pose, 0)
+            count = first.clip.frames if first.clip else 1
+            frames = []
+            for frame in range(count):
+                m = (first if frame == 0 else stadium.load(rom, dex, pose, frame)).mesh(weld=False)
+                frames.append(m.verts[m.faces])
+        except (IndexError, ValueError, struct.error) as e:
+            print(f"  {dex}: no clip {pose} ({e})")
+            continue
+        name = (
+            f"{pose} ({count} frames)"
+            if isinstance(pose, str)
+            else f"{pose}: {describe(uses.get(pose, []))} ({count} frames)"
+        )
+        got.append({"name": name, "pose": pose, "frames": np.array(frames)})
+    if not got:
+        raise ValueError(f"species {dex} has none of those animations")
+    return page(f"#{dex:03d} poses", stadium.load(rom, dex).mesh(weld=False), got, command)
+
+
+def xd_page(model, title: str, command: str, most: int = 150) -> str:
+    """The page for an XD model: every animation it has, long ones sampled down to `most` frames."""
+    got = []
+    for clip in model.clips():
+        if clip["frames"] < 2 and not clip["uses"]:
+            continue
+        every = max(1, -(-clip["frames"] // most))
+        frames = []
+        for f in range(0, clip["frames"], every):
+            m = model.mesh(model.pose(clip, f), weld=False)
+            frames.append(m.verts[m.faces])
+        uses = ", ".join(clip["uses"]) or "not in a slot"
+        name = (
+            f"{clip['number']}: {uses} ({clip['frames']} frames"
+            + (f", every {every}" if every > 1 else "")
+            + ")"
+        )
+        got.append({"name": name, "pose": clip["number"], "frames": np.array(frames), "every": every})
+    if not got:
+        raise ValueError("the model has no animations")
+    got.sort(key=lambda c: "idle" not in str(c["name"]))  # the idle first
+    return page(title, model.mesh(weld=False), got, command)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("rom", type=Path)
+    ap.add_argument("source", type=Path, help="a Stadium 2 ROM image, or an XD disc image")
     ap.add_argument("out_dir", type=Path)
-    ap.add_argument("--dex", type=int, nargs="+", required=True, help="Pokédex numbers (1-251)")
-    ap.add_argument("--clips", nargs="+", default=["idle"],
-                    help="which animations: " + ", ".join(stadium.CLIPS) + ", numbers, or all")  # fmt: skip
+    ap.add_argument("--dex", type=int, nargs="+", default=[], help="Pokédex numbers")
+    ap.add_argument("--name", nargs="+", default=[], help="XD: archive names, such as pkx_gangar")
+    ap.add_argument("--clips", nargs="+", default=["all"],
+                    help="Stadium: which animations: " + ", ".join(stadium.CLIPS) + ", numbers, or all")  # fmt: skip
     a = ap.parse_args()
-    rom = stadium.to_z64(a.rom.read_bytes())
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    for d in a.dex:
-        clips = [int(c) if c.isdigit() else c for c in a.clips]
-        if clips == ["all"]:
-            clips = ["idle", *range(len(stadium.load(rom, d).clip_files))]
-        command = (f"uv run python -I scripts/stadium.py {a.rom} out/stadium --dex {d} --pose POSE --frame FRAME "
-                   "--unfold --blender blender")  # fmt: skip
-        out = a.out_dir / f"{d:03d}_poses.html"
-        out.write_text(pose_page(rom, d, clips, command), "utf-8")
-        print(f"{d}: wrote {out} ({out.stat().st_size // 1024} KB)")
+    with a.source.open("rb") as f:
+        n64 = f.read(4) in (b"\x80\x37\x12\x40", b"\x37\x80\x40\x12", b"\x40\x12\x37\x80")
+    if n64:
+        rom = stadium.to_z64(a.source.read_bytes())
+        for d in a.dex:
+            clips = [int(c) if c.isdigit() else c for c in a.clips]
+            if clips == ["all"]:  # each animation once (several numbers can name the same clip)
+                files = stadium.load(rom, d).clip_files
+                clips = [n for n in range(len(files)) if files[n] not in files[:n]]
+            command = (f"uv run python -I scripts/stadium.py {a.source} out/stadium --dex {d} --pose POSE --frame FRAME "
+                       "--unfold --blender blender")  # fmt: skip
+            out = a.out_dir / f"{d:03d}_poses.html"
+            out.write_text(stadium_page(rom, d, clips, command), "utf-8")
+            print(f"{d}: wrote {out} ({out.stat().st_size // 1024} KB)")
+    else:
+        import gamecube
+        import xd
+
+        disc = gamecube.Disc(a.source)
+        table = xd.species_names(disc, a.out_dir)
+        for label, name in [(f"{d:03d}", table[d]) for d in a.dex] + [(n, n + ".fsys") for n in a.name]:
+            command = (f"uv run python -I scripts/xd.py {a.source} out/xd --name {name[:-5]} --pose POSE --frame FRAME "
+                       "--unfold --blender blender")  # fmt: skip
+            out = a.out_dir / f"{label}_poses.html"
+            out.write_text(xd_page(xd.load(disc, name), f"{label} poses", command), "utf-8")
+            print(f"{label}: wrote {out} ({out.stat().st_size // 1024} KB)")
     pages = sorted(a.out_dir.glob("*_poses.html"))  # every species done so far, not only this run's
-    links = "".join(f"<li><a href='{p.name}'>#{p.name[:3]}</a></li>" for p in pages)
+    links = "".join(f"<li><a href='{p.name}'>{p.name[:-11]}</a></li>" for p in pages)
     (a.out_dir / "index.html").write_text(
         f"<!doctype html><meta charset='utf-8'><title>Poses</title><body style='font:16px system-ui;margin:24px'>"
         f"<h1>Poses</h1><ul>{links}</ul>", "utf-8")  # fmt: skip
