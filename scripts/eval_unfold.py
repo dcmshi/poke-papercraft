@@ -86,6 +86,133 @@ def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
     return out
 
 
+def mirror_edges(mesh: uf.Mesh, edges) -> dict[tuple, tuple]:
+    """Edge -> its twin across the model's middle (x), for the edges that have one."""
+    v = mesh.verts
+    size = max(float(np.ptp(v, axis=0).max()), 1e-9)
+    mid = (v[:, 0].min() + v[:, 0].max()) / 2
+
+    def cell(p):
+        return tuple(np.round(p / (size * 4e-3)).astype(int).tolist())
+
+    where: dict[tuple, int] = {}
+    for i, p in enumerate(v):
+        where.setdefault(cell(p - [mid, 0, 0]), i)
+    keys = {e.key for e in edges}
+    twin = {}
+    for e in edges:
+        m = [where.get(cell((v[k] - [mid, 0, 0]) * [-1, 1, 1]), -1) for k in e.key]
+        other = (min(m), max(m))
+        if min(m) >= 0 and other != e.key and other in keys:
+            twin[e.key] = other
+    return twin
+
+
+def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
+    """What papercraft designers and builders say a good template does, measured on one net.
+
+    Each is a rule found in designers' own guidance or in the unfolding literature (see
+    docs/research.md for who says what); the comment gives the direction that is better.
+    """
+    v = mesh.verts * mesh.scale
+    f = mesh.faces
+    n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    area3 = np.maximum(np.linalg.norm(n, axis=1) / 2, 1e-12)
+    n /= 2 * area3[:, None]
+    cut = {e.key: e.key not in folded for e in edges}
+    cuts = [e for e in edges if cut[e.key]]
+    out = {}
+
+    # the two halves of a model are cut alike (higher)
+    twin = mirror_edges(mesh, edges)
+    paired = [e for e in edges if e.key in twin]
+    if len(paired) > 0.5 * len(edges):
+        length = sum(e.length for e in paired)
+        out["mirror edges cut alike %"] = (
+            100 * sum(e.length for e in paired if cut[e.key] == cut[twin[e.key]]) / length
+        )
+    else:
+        out["mirror edges cut alike %"] = math.nan
+
+    # seams are kept off what is looked at: cut length on faces turned down, as a share of all cut length,
+    # against the same share of all edge length (above 1 = seams pushed underneath)
+    def down(e):
+        return max(0.0, -(n[e.f, 1] + n[e.g, 1]) / 2)
+
+    every = sum(e.length * down(e) for e in edges) / max(sum(e.length for e in edges), 1e-12)
+    ours = sum(e.length * down(e) for e in cuts) / max(sum(e.length for e in cuts), 1e-12)
+    out["seams underneath, against chance (x)"] = ours / every if every > 1e-9 else math.nan
+
+    # sharp edges are cut and flat ones folded; among sharp ones, valleys before ridges
+    sharp = [e for e in edges if e.angle > math.radians(30)]
+    valley = [cut[e.key] for e in sharp if not e.convex]
+    ridge = [cut[e.key] for e in sharp if e.convex]
+    out["valleys cut / ridges cut (over 30 deg)"] = (
+        float(np.mean(valley)) / max(float(np.mean(ridge)), 1e-9) if valley and ridge else math.nan
+    )
+    flat = [cut[e.key] for e in edges if e.angle < math.radians(10)]
+    out["flat edges cut % (under 10 deg)"] = 100 * float(np.mean(flat)) if flat else math.nan
+
+    # a tab needs an edge to sit on: cuts along edges shorter than two tab heights (lower)
+    out["cuts on edges under 10 mm %"] = (
+        100 * float(np.mean([e.length * mesh.scale < 10 for e in cuts])) if cuts else math.nan
+    )
+
+    # two pieces meet along one run of edges, not here and there (nearer 1)
+    between: dict[tuple, list] = {}
+    for e in cuts:
+        a, b = int(island[e.f]), int(island[e.g])
+        if a != b:
+            between.setdefault((min(a, b), max(a, b)), []).append(e)
+    runs = []
+    for es in between.values():
+        ends: dict[int, int] = {}
+        for e in es:
+            for k in e.key:
+                ends[k] = ends.get(k, 0) + 1
+        loose = sum(1 for c in ends.values() if c == 1)
+        runs.append(max(1, loose // 2))
+    out["runs of edges where two pieces meet"] = float(np.mean(runs)) if runs else math.nan
+
+    # cut lines run smoothly: triangles sticking out of a piece with two of their edges cut (lower)
+    cut_sides = np.zeros(len(f), int)
+    for e in cuts:
+        cut_sides[e.f] += 1
+        cut_sides[e.g] += 1
+    out["triangles with two or more cut edges %"] = 100 * float(np.mean(cut_sides >= 2))
+
+    # pieces are strips, not branching blobs: triangles folded to three others (lower)
+    fold_sides = np.zeros(len(f), int)
+    for e in edges:
+        if not cut[e.key]:
+            fold_sides[e.f] += 1
+            fold_sides[e.g] += 1
+    out["triangles where a piece branches %"] = 100 * float(np.mean(fold_sides == 3))
+
+    # no piece too small or too narrow to handle (lower)
+    a2, b2, c2 = pos[:, 0], pos[:, 1], pos[:, 2]
+    area2 = 0.5 * np.abs(
+        (b2[:, 0] - a2[:, 0]) * (c2[:, 1] - a2[:, 1]) - (b2[:, 1] - a2[:, 1]) * (c2[:, 0] - a2[:, 0])
+    )
+    small = []
+    for isl in np.unique(island):
+        idx = np.nonzero(island == isl)[0]
+        w, h, _ = uf.min_box(pos[idx].reshape(-1, 2))
+        small.append(area2[idx].sum() < 400 or min(w, h) < 8)
+    out["pieces under 4 cm2 or 8 mm wide %"] = 100 * float(np.mean(small))
+
+    # the last piece goes somewhere flat and out of sight: underneath (higher), with little folding in it (lower)
+    order = assemble.build_order(uf.net_dict(mesh, pos, island, folded, edges))["order"]
+    ids = np.unique(island)
+    last = np.nonzero(island == ids[order[-1]])[0]
+    out["last piece: share facing down %"] = 100 * float(
+        (area3[last] * np.maximum(0, -n[last, 1])).sum() / area3[last].sum()
+    )
+    inside = [e.angle for e in edges if not cut[e.key] and island[e.f] == ids[order[-1]]]
+    out["last piece: sharpest fold in it (deg)"] = math.degrees(max(inside)) if inside else 0.0
+    return out
+
+
 def compare(mesh: uf.Mesh, page, **kw) -> tuple[dict, dict, float, float]:
     """(designer net metrics, automatic net metrics, cut precision, cut recall) for one archive mesh."""
     area = (page[0] - 30, page[1] - 30)
@@ -95,8 +222,8 @@ def compare(mesh: uf.Mesh, page, **kw) -> tuple[dict, dict, float, float]:
     mine, theirs = keys - a[2], keys - mesh.designer_fold
     both = len(mine & theirs)
     return (
-        net_metrics(mesh, *d),
-        net_metrics(mesh, *a, tabs=True),
+        {**net_metrics(mesh, *d), **designer_rules(mesh, *d)},
+        {**net_metrics(mesh, *a, tabs=True), **designer_rules(mesh, *a)},
         both / max(len(mine), 1),
         both / max(len(theirs), 1),
     )
@@ -130,6 +257,8 @@ def main():
     print(f"{len(mine)} models (seed {seed}), rules = {which}\n")
     print(f"{'median over models':44}{'designer':>10}{'rules':>10}")
     for k in mine[0]:
+        if k == "mirror edges cut alike %":
+            print("\nwhat designers say a good template does (docs/research.md)")
         t = np.nanmedian([x[k] for x in theirs]) if k in theirs[0] else math.nan
         u = np.nanmedian([x[k] for x in mine])
         print(f"{k:44}{t:>10.2f}{u:>10.2f}")

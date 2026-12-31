@@ -220,14 +220,15 @@ the designer also made (36% would be chance). How that was reached, same folds t
 On 60 archive models the automatic nets match the designers' medians for piece size, compactness
 and slits (34% of cuts each), with slightly fewer pieces (40.5 against 44). They still cut sharp
 folds more often (71% of edges folded over 60 degrees against 63%) and flat ones less (15% against
-19%); their hardest closing piece has 11 edges to close where the designers' has 10. The most edges
-glued in one step is 26, the same as the designers', because a piece's outline is capped at 26
-edges (`MAX_OUTLINE`): how hard a net is to build turned out to depend only on which faces share a
-piece.
+19%). In the simulated build they now match the designers': 7 pieces that have to close a hole,
+the largest with 9 edges to close (designers 9.5), and at most 26 edges glued in one step. That
+comes from three things: a piece's outline is capped at 26 edges (`MAX_OUTLINE`), the largest
+closing piece is cut in two while it has more than 9 edges (`MAX_PLUG`), and the build order in the
+instructions never walls a piece in when another piece will do.
 
 On the games' own models (below), eight species measured against the designers' models of the same
-species: 47 pieces against 53, largest piece 33 triangles against 34, hardest closing piece 12 edges
-against 10, most edges glued in one step 27 against 24.
+species: 48 pieces against 53, largest piece 33 triangles against 34, 6.5 closing pieces against 8,
+the largest with 9 edges against 8, most edges glued in one step 27 against 24.
 
 [docs/research.md](docs/research.md) records what was tried to get closer to the designers' cuts
 (oracle tests, stacked models, a graph network, Pepakura's own automatic unfold) and what each

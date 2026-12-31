@@ -538,3 +538,39 @@ def test_a_decal_is_folded_into_the_face_under_it():
     got = np.asarray(textures[1])
     assert got.shape == (8, 8, 3) and tuple(got[0, 0]) == (255, 255, 0)  # the marking stays
     assert tuple(got[2, 4]) == (0, 200, 0)  # and what was under shows through the rest
+
+
+def test_the_build_order_does_not_wall_a_piece_in_when_it_can_help_it():
+    import assemble
+
+    # a ring of four pieces round a centre piece: 0 on top, 1 and 2 at the sides, 3 below, 4 inside them all
+    verts = [[0, 4, 0], [1, 4, 0], [0, 3, 0], [-2, 2, 0], [-1, 2, 0], [-2, 1, 0], [2, 2, 0], [3, 2, 0], [2, 1, 0],
+             [0, 0, 0], [1, 0, 0], [0, -1, 0], [0, 2, 0], [1, 2, 0], [0, 1.5, 0]]  # fmt: skip
+    faces = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11], [12, 13, 14]]
+    pairs = [(0, 1), (0, 2), (1, 3), (2, 3)] + [(p, 4) for p in range(4)]
+    edges = [{"folded": False, "f": a, "g": b, "length_mm": 10.0 if b != 4 else 30.0} for a, b in pairs]
+    net = {"faces": faces, "piece": [0, 1, 2, 3, 4], "verts3d_mm": verts, "edges": edges}
+    got = assemble.build_order(net)
+    # glue length alone would leave the centre for last, with four edges to close at once
+    assert got["order"].index(4) < 4 and got["plugs"] <= 1
+    assert got["order"][0] == 0  # still from the top
+
+
+def test_a_long_closing_piece_is_cut_in_two():
+    import numpy as np
+
+    import assemble
+    import unfold as uf
+
+    mesh = _cube()
+    area = (180.0, 267.0)
+
+    def worst(net):
+        return max((k for _, k in assemble.build_order(uf.net_dict(mesh, *net))["plug pieces"]), default=0)
+
+    plain = uf.unfold(mesh, area, 6, False, tri_per_piece=6.0, weights=uf.HAND_WEIGHTS, max_plug=0)
+    eased = uf.unfold(mesh, area, 6, False, tri_per_piece=6.0, weights=uf.HAND_WEIGHTS, max_plug=3)
+    assert worst(eased) <= worst(plain)
+    for _pos, island, folded, edges in (plain, eased):  # each piece is still a tree of folds
+        inside = sum(1 for e in edges if e.key in folded and island[e.f] == island[e.g])
+        assert inside == len(folded) == len(mesh.faces) - len(np.unique(island))

@@ -117,7 +117,14 @@ def _kabsch_rms(p, q):
 
 
 def build_order(net: dict) -> dict:
-    """Greedy build from the top; counts the steps that plug a hole."""
+    """A build order from the top down, and the steps in it that plug a hole.
+
+    A piece glued on when every piece around it is already in place has to close a hole with
+    nothing left open to reach through. So the next piece is never one that would wall in a
+    neighbour if another will do; a piece with one neighbour left to come goes before others
+    (it is about to be walled in); then the one sharing most glue length with what is built,
+    the higher one first.
+    """
     faces = np.array(net["faces"], int)
     piece = np.array(net["piece"], int)
     v3 = np.array(net["verts3d_mm"], float)
@@ -134,12 +141,30 @@ def build_order(net: dict) -> dict:
                 glue[x][y][0] += 1
                 glue[x][y][1] += e["length_mm"]
     built, order, plugs = set(), [], []
+
+    def walls_in(p):  # neighbours still to come that would have every piece around them in place
+        return sum(
+            1
+            for q in glue[p]
+            if q not in built
+            and all(r in built or r == p for r in glue[q])
+            and sum(glue[q][r][0] for r in glue[q]) >= 3
+        )
+
+    def rank(p):
+        return (
+            -walls_in(p),
+            sum(1 for q in glue[p] if q not in built) == 1,
+            sum(glue[p][q][1] for q in glue[p] if q in built),
+            cent_y[p],
+        )
+
     while len(built) < n:
         cands = [p for p in range(n) if p not in built and any(q in built for q in glue[p])]
         if not cands:  # a separate part (or the very first piece): start again from the top
             p = max((p for p in range(n) if p not in built), key=lambda p: cent_y[p])
         else:
-            p = max(cands, key=lambda p: (sum(glue[p][q][1] for q in glue[p] if q in built), cent_y[p]))
+            p = max(cands, key=rank)
         k = sum(glue[p][q][0] for q in glue[p] if q in built)
         if built and glue[p] and all(q in built for q in glue[p]) and k >= 3:
             plugs.append({"piece": p, "edges": k, "height": float((cent_y[p] - lo) / max(hi - lo, 1e-9))})
@@ -148,6 +173,7 @@ def build_order(net: dict) -> dict:
     last = plugs[-1] if plugs else {"edges": 0, "height": math.nan}
     return {
         "order": order,
+        "plug pieces": [(p["piece"], p["edges"]) for p in plugs],
         "plugs": len(plugs),
         "largest plug (edges)": max((p["edges"] for p in plugs), default=0),
         "last piece edges": last["edges"],
@@ -179,7 +205,7 @@ def simulate(net: dict) -> dict:
     if net.get("verts3d_mm"):
         target = np.array(net["verts3d_mm"], float)[faces].reshape(-1, 3)
         out["distance from intended model mm (rms)"] = _kabsch_rms(corners.reshape(-1, 3), target)
-        out.update({k: v for k, v in build_order(net).items() if k != "order"})
+        out.update({k: v for k, v in build_order(net).items() if k not in ("order", "plug pieces")})
     a, b, c = pos[:, 0], pos[:, 1], pos[:, 2]
     area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
     piece_area = np.bincount(piece, weights=area)

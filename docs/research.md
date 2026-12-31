@@ -164,6 +164,24 @@ It costs nothing in agreement or piece count. With the cap at 26, on the 60-mesh
 most edges glued in one step is 26 (designers 26; before 32) and plugs 11 (designers 9; before
 11.5). On eight game models it is 26.5 against the designers' 24 (before 31).
 
+**Plugs.** Two changes, both measured on 40 meshes with the designers' nets put through the same
+build simulation:
+
+| | Designers' nets | Our nets |
+|---|---|---|
+| Plugs, building whichever piece shares most glue with what is built | 9.3 | 11.0 |
+| Plugs, never gluing on a piece that walls a neighbour in when another will do | 7.2 | 7.3 |
+| Largest plug (edges), with that order | 9.1 | 10.5 |
+| Largest plug, after cutting the largest closing piece in two while it is over 9 edges | | 9.4 |
+
+Most of the plug gap was the order pieces were built in, not the nets: a better order takes a
+fifth to a third of the plugs off both. That order is now what `assemble.build_order` gives, so
+the printed instructions follow it. What was left, the size of the largest closing piece, is
+handled by cutting one fold of that piece (`MAX_PLUG` in `scripts/unfold.py`), at a cost of half
+a piece a model. On the 60-mesh evaluation: plugs 7 (designers 7), largest plug 9 (designers
+9.5), cuts shared unchanged at 73%. On eight game models: plugs 6.5 against the designers' 8,
+largest plug 9.3 against 7.9.
+
 An earlier step in the same direction: the slit penalty was cut from 0.2 to 0.05, which brought
 slits to the designers' rate (34% of cuts) and the largest plug from 12 edges to 11.
 
@@ -171,16 +189,67 @@ A harder push on colour boundaries was also tried and dropped. On archive meshes
 colours our nets already had as many single-colour pieces as the designers' (85% against 86%), and
 on game models, where a texture covers a body part and not a colour, the push changed nothing.
 
+## 6. What designers say a good template does
+
+Agreement with one designer's cuts turned out to be a poor target (it did not move while the nets
+got easier to build). So the question was turned round: what do designers and builders say a good
+template does, and can each rule be measured? A search of designers' own guidance and of the
+unfolding literature gave the rules below. "Read" means the source was read in full; "relayed"
+means it was read through a summarising fetch, so the wording is second-hand.
+
+| Rule | Who says it | Measured as |
+|---|---|---|
+| Unfold symmetrically: the two halves get mirrored pieces | Black Owl Studio's Pepakura tutorial, A. Poddar's guide, Make: (all relayed); Pepakura has a tool for it | Mirror edges cut alike |
+| Close the model somewhere flat and out of sight (feet, underside, back) | Paperpokés FAQ: "If the model has nice flat feet, we try to make the closing point there" (read); Gedelgo's notes (relayed) | Last piece: share facing down; sharpest fold in it |
+| Start at the head and work towards what shows least | Paperpokés ("start with head, make arms, tail, body then feet", read); Takahashi et al. 2011, where hints to glue sharp edges first cut build time (read) | Build order runs from the top |
+| No tiny or narrow pieces | Mitani and Suzuki 2004: "we do not want narrow or tiny, difficult-to-handle pieces" (read); Black Owl (relayed) | Pieces under 4 cm2 or 8 mm wide |
+| Strips, not branching blobs | Mitani and Suzuki: "smooth and wide" strips (read); Gedelgo, Make: (relayed) | Triangles where a piece branches |
+| Cut lines run smoothly | Mitani and Suzuki smooth cut lines "to make it easy to cut out parts ... and to paste them" (read) | Triangles with two or more cut edges |
+| Fold flat edges, cut sharp ones; valleys before ridges | Blender's paper-model exporter weighs a valley twice a ridge (source read); Mitani and Suzuki (read) | Valleys cut / ridges cut; flat edges cut |
+| A tab needs room | Straub and Prautzsch: tabs need "a minimum size to guarantee the stability of the glue joints" (read); 5 mm tabs in Black Owl and Paper-replika (relayed) | Cuts on edges under 10 mm |
+| Matching edges are easy to find | Takahashi et al.'s distance term between the two copies of a cut edge (read) | Runs of edges where two pieces meet |
+| Seams away from the viewer | Gedelgo: tabs "opposite to the main viewing direction" (relayed) | Seams underneath, against chance |
+| Pieces are logical parts (head, limb, ear) | Mitani and Suzuki, Korpitsch et al. 2020 (read); Poddar, Black Owl (relayed) | Not measured: the meshes carry no part labels |
+
+The thresholds (4 cm2, 8 mm, 10 mm) are choices made here, not figures from the sources. Not
+found: any designer statement that seams should follow colour boundaries, and any Paperpokés guide
+to unfolding as such (their evidence is the FAQ and comments on building). The only controlled
+evidence on build time is Takahashi et al.'s two small studies on one 128-face model.
+
+`scripts/eval_unfold.py` now prints these beside the net measurements. On 60 archive meshes
+(medians), the designers' own nets and ours:
+
+| | Designers | Ours | |
+|---|---|---|---|
+| Mirror edges cut alike | 99.0% | 97.2% | behind |
+| Pieces under 4 cm2 or 8 mm wide | 22.6% | 33.3% | behind |
+| Triangles where a piece branches | 6.0% | 9.4% | behind |
+| Triangles with two or more cut edges | 17.2% | 20.7% | behind |
+| Cuts on edges under 10 mm | 36.5% | 40.5% | behind |
+| Runs of edges where two pieces meet | 1.05 | 1.08 | level |
+| Valleys cut / ridges cut (over 30 degrees) | 1.82 | 1.79 | level |
+| Last piece: share facing down | 27.8% | 26.5% | level |
+| Last piece: sharpest fold in it | 75 degrees | 56 degrees | ahead |
+| Flat edges cut (under 10 degrees) | 19.3% | 15.0% | they cut more flat edges than the rule says |
+| Seams underneath, against chance | 0.97 | 0.97 | neither hides seams underneath |
+
+Two of the stated rules are not what these designers do: they do not push seams underneath, and
+they cut a fifth of nearly flat edges. On the rest their nets do follow the rules, and ours fall
+short on five: symmetry, small or narrow pieces, branching, jagged cut lines and cuts on short
+edges. Those five are the targets that replace agreement.
+
 ## What this adds up to
 
 - 90% of cuts shared is out of reach for any method that ranks edges: the ranking is the limit,
   local learning is saturated near 73%, a model of the whole mesh adds about four points, and
   slits cap even a perfect choice of pieces at 85%.
 - The tool's default does not explain the designers' nets.
-- What a builder feels is set by the pieces, and that can be steered directly. The gluing
-  measure now matches the designers; plugs are still two above theirs.
-- Still open: a measure of how much two people unfolding the same mesh agree, which would say what
-  the real ceiling is.
+- What a builder feels is set by the pieces and the order they go on in, and both can be
+  steered directly. The gluing measure and plugs now match the designers'.
+- Cuts shared with a designer is a poor target: it did not move while the nets got easier to
+  build, and much of it is the arbitrary choice of slits. It is kept as a check against drift.
+- Next: the five rules where the designers' nets beat ours (section 6), and telling pieces apart
+  by body part, which needs part labels the meshes do not have.
 
 ## Reproducing
 

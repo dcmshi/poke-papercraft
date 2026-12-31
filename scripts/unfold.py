@@ -65,6 +65,7 @@ MIN_TAB_MM = 1.0  # a tab lower than this is not worth cutting out
 MAX_OUTLINE = (
     26  # most outline edges a piece may have to glue to others (the designers' median largest is 26)
 )
+MAX_PLUG = 9  # most edges a piece that closes a hole may have to glue (the designers' mean largest is 9)
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
 
@@ -389,7 +390,7 @@ def colour_groups(mesh: Mesh, apart: float = 48.0) -> np.ndarray:
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = TRI_PER_PIECE, min_faces: int = 3,
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
            short_penalty: float | None = None, slit_penalty: float | None = None,
-           max_outline: int | None = None):  # fmt: skip
+           max_outline: int | None = None, max_plug: int | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
@@ -551,7 +552,82 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                     join(e, max_faces + 2 * min_faces) for e in cands
                 ):  # a scrap may push a piece just over
                     changed = True
+    if not keep_seams:
+        split_closing_pieces(mesh, island, folded, edges, MAX_PLUG if max_plug is None else max_plug)
     return pos, island, folded, edges
+
+
+def split_closing_pieces(mesh: Mesh, island: np.ndarray, folded: set, edges: list, most: int, tries: int = 8):
+    """Cut the largest piece that has to close a hole in two, while it has more than `most` edges to glue.
+
+    The last piece into a hole is glued along its whole outline with nothing left open to reach
+    through, so a long outline there is the hardest step of a build. Cutting one fold of such a
+    piece (the one that shares its outline most evenly) makes two shorter closings of it. The
+    pieces stay as they are on the page; island and folded are changed in place.
+    """
+    import assemble
+
+    def closing():
+        ids = {p: i for i, p in enumerate(np.unique(island).tolist())}
+        net = {
+            "faces": mesh.faces,
+            "piece": [ids[int(p)] for p in island],
+            "verts3d_mm": mesh.verts * mesh.scale,
+            "edges": [
+                {"folded": e.key in folded, "f": e.f, "g": e.g, "length_mm": e.length * mesh.scale}
+                for e in edges
+            ],
+        }
+        back = {i: p for p, i in ids.items()}
+        return [(k, back[p]) for p, k in assemble.build_order(net)["plug pieces"]]
+
+    for _ in range(tries if most else 0):
+        plugs = closing()
+        if not plugs or max(plugs)[0] <= most:
+            return
+        worst, p = max(plugs)
+        faces = np.nonzero(island == p)[0].tolist()
+        inner = [e for e in edges if e.key in folded and island[e.f] == p and island[e.g] == p]
+        outline: dict[int, int] = {}
+        for e in edges:
+            if island[e.f] != island[e.g]:
+                for f in (e.f, e.g):
+                    if island[f] == p:
+                        outline[f] = outline.get(f, 0) + 1
+        joined: dict[int, list[int]] = {}
+        for e in inner:
+            joined.setdefault(e.f, []).append(e.g)
+            joined.setdefault(e.g, []).append(e.f)
+        best = None
+        for e in inner:
+            if mesh.source is not None and mesh.source[e.f] == mesh.source[e.g]:
+                continue  # two parts of one triangle of the model stay together
+            side, todo = {e.g}, [e.g]  # the faces behind e.g once e is cut
+            while todo:
+                x = todo.pop()
+                for y in joined[x]:
+                    if y not in side and not (x == e.g and y == e.f):
+                        side.add(y)
+                        todo.append(y)
+            if min(len(side), len(faces) - len(side)) < 3:
+                continue
+            share = sum(outline.get(f, 0) for f in side)
+            even = min(share, sum(outline.values()) - share)
+            if best is None or even > best[0]:
+                best = (even, e, side)
+        if best is None:
+            return
+        _, e, side = best
+        if p in side:  # the piece keeps its name; the other part gets one of its own faces'
+            side = set(faces) - side
+        was = island.copy()
+        folded.discard(e.key)
+        island[list(side)] = min(side)
+        after = closing()
+        if not after or max(after)[0] >= worst:  # no easier: put it back and stop
+            island[:] = was
+            folded.add(e.key)
+            return
 
 
 def mesh_from_dataset(m: dict, scale: float) -> Mesh:
