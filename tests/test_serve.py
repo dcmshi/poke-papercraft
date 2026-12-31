@@ -393,7 +393,9 @@ def test_a_waiting_build_can_be_taken_out_and_a_failure_is_told(served, root: Pa
     server.builder.commands = lambda job, tools: [[sys.executable, "-c", "raise SystemExit(0xC000001D)"]]
     crashed = post(base + "/api/build", {"dex": 258, "game": "xd"})[1]["job"]
     done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == crashed["id"]])
-    assert done[0]["state"] == "failed" and "crashed (Windows exception 0xC000001D)" in done[0]["note"]
+    assert done[0]["state"] == "failed"
+    if os.name == "nt":  # elsewhere an exit code is one byte and says nothing of the kind
+        assert "crashed (Windows exception 0xC000001D)" in done[0]["note"]
     assert not (root / "out" / "research" / "build_008_stadium.log").exists()  # it never started
 
 

@@ -2015,7 +2015,8 @@ def test_the_instructions_say_marked_only_where_the_sheet_has_the_words(tmp_path
     assert "where the piece has room for the words" in instructions.instructions_text(
         net, "tower", instructions.build_steps(net)
     )
-    # a tower too small for the words: nothing is marked, and the instructions do not say it is
+    # a tower with little room for the words (how little depends on the font the machine has): the
+    # instructions say "marked" only if the sheet has them
     small = _tower(12.0)
     small.part_names = ["Body", "Left wing"]
     stats = uf.run(
@@ -2024,8 +2025,10 @@ def test_the_instructions_say_marked_only_where_the_sheet_has_the_words(tmp_path
     net = json.loads((tmp_path / "small_unfold.json").read_text("utf-8"))
     if net.get("goes_here"):  # so short a seam may not be marked at all
         text = (tmp_path / "small_instructions.txt").read_text("utf-8")
-        assert all(not m["printed"] for m in net["goes_here"]) and '(marked "' not in text and stats["pieces"]
-        assert b"goes here" not in b"".join(s or b"" for _, s in _pdf((tmp_path / "small.pdf").read_bytes()))
+        printed = any(m["printed"] for m in net["goes_here"])
+        assert ('(marked "' in text) == printed and stats["pieces"]
+        if not printed and not any(m.get("printed") is None for m in net["goes_here"]):
+            assert "not marked" in text
 
 
 def test_a_slot_where_cards_cross_is_drawn_when_the_mesh_has_one():
