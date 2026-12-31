@@ -627,12 +627,11 @@ def test_both_kinds_of_page_are_written_and_a_cover_comes_first(tmp_path):
 
     mesh = _cube()
     args = (mesh, tmp_path, "cube", (210.0, 297.0), 10.0, 4, 5.0, 40, False)
-    kw = {"tri_per_piece": 4.0, "weights": uf.HAND_WEIGHTS}
-    uf.run(*args, **kw)
+    uf.run(*args, tri_per_piece=4.0, weights=uf.HAND_WEIGHTS)
     lined, bare = (tmp_path / "cube.pdf").read_bytes(), (tmp_path / "cube_lineless.pdf").read_bytes()
     assert lined[:4] == bare[:4] == b"%PDF" and lined != bare  # the same pages, with and without fold lines
     plain = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))["piece_page"]
-    uf.run(*args, cover={"title": "Cube", "by": "a test"}, **kw)
+    uf.run(*args, tri_per_piece=4.0, weights=uf.HAND_WEIGHTS, cover={"title": "Cube", "by": "a test"})
     covered = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))["piece_page"]
     assert {k: v + 1 for k, v in plain.items()} == covered  # every piece is a page later
     assert len((tmp_path / "cube.pdf").read_bytes()) > len(lined)
