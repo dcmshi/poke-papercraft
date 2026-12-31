@@ -155,7 +155,9 @@ triangles for an Easy model, 630 for Medium, 1090 for Hard. It prints how many e
 
 Chooses cuts, flattens, adds numbered glue tabs and writes `out/unfold/model_lowpoly.pdf` (A4, or
 `--page letter`). Solid lines are cuts, dashed are mountain folds, dash-dot are valley folds; a tab
-and the edge it glues to carry the same number.
+and the edge it glues to carry the same number. `model_lowpoly_lineless.pdf` is the same pages without
+the fold lines, for a cleaner model once you know where the folds go (the Paperpokes packs give both
+kinds); `--lineless` writes only that one.
 
 It also writes building instructions, the way the Paperpokes packs pair their pages with the
 designer's PDO as "3D instructions" and sometimes a short building-suggestions text:
@@ -197,9 +199,11 @@ curvature, colour boundary and so on) and 18 of what surrounds it (the folds mee
 whether a crease carries straight on, the other edges of its two faces, where its angle ranks in
 the mesh). Fitting needs scikit-learn; unfolding does not.
 
-Two things a builder dislikes are then steered away from: cutting an edge under 5 mm, and (lightly,
-to the designers' own rate) leaving slits inside a piece (`SHORT_PENALTY`, `SLIT_PENALTY` in
-`unfold.py`). On a textured model the colour boundary is read from the texture, face by face, not
+The ranking is then steered by rules that designers state and follow in their own nets
+(`unfold.py`): no cut on an edge under 10 mm where it can be helped (`SHORT_PENALTY`), slits inside
+a piece only at the designers' own rate (`SLIT_PENALTY`), pieces that are strips more than
+branching blobs (`BRANCH_PENALTY`), both halves of a model cut alike (`MIRROR`), and no piece too
+small or narrow to handle (`SMALL_PIECE`). On a textured model the colour boundary is read from the texture, face by face, not
 from which material a face has.
 
     uv run --group fit python -I scripts/fit_seam_model.py .   # 5-fold cross-validation over all models, then the final fit
@@ -226,9 +230,14 @@ comes from three things: a piece's outline is capped at 26 edges (`MAX_OUTLINE`)
 closing piece is cut in two while it has more than 9 edges (`MAX_PLUG`), and the build order in the
 instructions never walls a piece in when another piece will do.
 
+Measured by what designers say a good template does (symmetry, no small or narrow pieces, strips,
+smooth cut lines, room for tabs), the automatic nets sit at the designers' own figures; the
+evaluation prints each one.
+
 On the games' own models (below), eight species measured against the designers' models of the same
-species: 48 pieces against 53, largest piece 33 triangles against 34, 6.5 closing pieces against 8,
-the largest with 9 edges against 8, most edges glued in one step 27 against 24.
+species, both about 170 mm tall: 50 pieces against 53, 6.5 closing pieces against 8, the largest
+with 10 edges against 8, most edges glued in one step 26 against 24, 37% of cuts on edges under
+10 mm against 30%.
 
 [docs/research.md](docs/research.md) records what was tried to get closer to the designers' cuts
 (oracle tests, stacked models, a graph network, Pepakura's own automatic unfold) and what each

@@ -356,6 +356,9 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
         finish(root, d, folder, designers.get(d), info)
 
 
+ROM_HEIGHT_MM = 170.0  # the designers build these species 150 to 200 mm tall; smaller leaves no room for tabs
+
+
 def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, pose=None, frame=None,
              disc_path: Path | None = None, names: tuple = ()):  # fmt: skip
     """The game's own model of each species, unfolded and measured against the designer's.
@@ -397,8 +400,8 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             shown = "as stored" if pose is None else f"{pose}, frame {frame or 0}"
             stadium.pose_sheet(rom, d).save(folder / "rom" / "poses.png")
             idle(root, [d], rom_path, None, [])
-        mesh, joined = join_parts.join(source, blender)
-        mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
+        mesh, joined = join_parts.join(source, blender, height_mm=ROM_HEIGHT_MM)
+        mesh.scale = ROM_HEIGHT_MM / float(np.ptp(mesh.verts[:, 1]))
         pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
         page = uf.PAGES["a4"]
         stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
@@ -516,7 +519,8 @@ def rom_block(base: Path, d: str) -> list[str]:
         f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
         f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
         f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
-        f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>",  # fmt: skip
+        f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_lineless.pdf'>without fold lines</a>, "
+        f"<a href='{d}/rom/model_instructions.txt'>instructions</a></p>",  # fmt: skip
         *against,
     ]
 

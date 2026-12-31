@@ -808,7 +808,12 @@ def main():
         "--unfold", action="store_true", help="also unfold each model (PDF, instructions, viewer)"
     )
     ap.add_argument("--blender", help="Blender, to join the model's parts into one surface first")
-    ap.add_argument("--height-mm", type=float, default=110.0)
+    ap.add_argument(
+        "--height-mm",
+        type=float,
+        default=170.0,
+        help="how tall to build (the designers' models of these species are 150 to 200 mm)",
+    )
     a = ap.parse_args()
     disc = gamecube.Disc(a.disc)
     a.out_dir.mkdir(parents=True, exist_ok=True)

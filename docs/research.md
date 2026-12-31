@@ -238,6 +238,85 @@ they cut a fifth of nearly flat edges. On the rest their nets do follow the rule
 short on five: symmetry, small or narrow pieces, branching, jagged cut lines and cuts on short
 edges. Those five are the targets that replace agreement.
 
+## 7. Steering to those rules
+
+Three steers were added to the merging that builds pieces, and two settings changed
+(`scripts/unfold.py`):
+
+- **Both halves alike** (`MIRROR`): where the model has two like halves, an edge and its mirror
+  twin are scored alike, and when one is folded the other is folded straight after.
+- **Strips, not blobs** (`BRANCH_PENALTY`): a join that would give a triangle its third fold waits
+  as if its edge scored 0.7 higher. Fewer branches also means fewer triangles sticking out with
+  two cut edges.
+- **Nothing too small to handle** (`SMALL_PIECE`): a piece under 2 cm2 or 8 mm across is joined
+  to a neighbour, still within the outline cap.
+- A cut counts as short under 10 mm, not 5 (`SHORT_EDGE_MM`), and pieces aim at 13 triangles,
+  not 14.
+
+Tuned on 40 archive meshes; then measured on the usual 60 (which include those 40) and on 60
+others drawn with a different seed, which the tuning never saw. Medians:
+
+| | Designers | Before | After | Designers (other 60) | After (other 60) |
+|---|---|---|---|---|---|
+| Mirror edges cut alike | 99.0% | 97.2% | 97.9% | 99.4% | 99.1% |
+| Pieces under 4 cm2 or 8 mm wide | 22.6% | 33.3% | 22.2% | 20.6% | 22.1% |
+| Triangles where a piece branches | 6.0% | 9.4% | 6.0% | 5.8% | 5.3% |
+| Triangles with two or more cut edges | 17.2% | 20.7% | 17.2% | 16.4% | 16.3% |
+| Cuts on edges under 10 mm | 36.5% | 40.5% | 36.1% | 32.3% | 31.9% |
+| Plugs | 7 | 7 | 6 | 6 | 6 |
+| Largest plug (edges) | 9.5 | 9 | 9 | 10 | 8.5 |
+| Most edges glued in one step | 26 | 26 | 26 | 26 | 26 |
+| Pieces | 44 | 41.5 | 42 | 43 | 41.5 |
+| Cuts shared with the designer | | 73% | 73% | | 76% |
+
+All five rules now sit at the designers' own figures, on meshes the tuning saw and on meshes it
+did not, with the build measures held.
+
+**Game models were being built too small.** On the eight game models the same steers left two
+thirds of cuts on edges under 10 mm (the designers of those species: 30%). The cause was size,
+not cutting: the designers build these species 153 to 200 mm tall and the pipeline built them at
+110 mm. At 170 mm (now the default for models read from a game):
+
+| Eight game models (means) | Designers | At 110 mm | At 170 mm |
+|---|---|---|---|
+| Cuts on edges under 10 mm | 29.8% | 67.2% | 37.0% |
+| Pieces under 4 cm2 or 8 mm wide | 31.2% | 42.5% | 27.3% |
+| Triangles where a piece branches | 6.9% | 8.0% | 7.6% |
+| Triangles with two or more cut edges | 20.8% | 19.8% | 21.2% |
+| Pieces | 53 | 42 | 50.5 |
+| Plugs | 8 | 5.3 | 6.5 |
+| Most edges glued in one step | 24 | 27 | 26 |
+
+Building at the designers' size also turned up a triangle pinched shut by the join step
+(`join_parts.mend_slivers`), which is now dropped.
+
+## 8. What the rebuilt nets looked like, and two fixes outside the cutting
+
+Looking at the rebuilt nets showed what the measures did not: needle-thin triangles and knots of
+tiny ones along the lines where a game model's parts were joined, and pages mostly empty.
+
+**Fiddly triangles from joining.** Across four game models at 170 mm, joining took triangles
+lower than 1.5 mm from 20 to 216 and edges under 3 mm from 23 to 149, most of them made by the
+closing steps after the join lines had been simplified. A last pass (`join_parts.tidy`) now
+collapses edges under 3.5 mm and the shortest edge of any triangle lower than 1.75 mm, wherever
+that neither turns a neighbour over nor pinches the surface:
+
+| Four game models | As stored | Joined, before | Joined, after |
+|---|---|---|---|
+| Triangles lower than 1.5 mm | 20 | 216 | 42 |
+| Triangles under 6 mm2 | 20 | 183 | 30 |
+| Edges under 3 mm | 23 | 149 | 32 |
+| Open edges, edges with three sheets | | 0, 0 | 0, 0 |
+
+**Page layout.** Pieces were laid in rows by height, which left most of a page empty once
+pieces were large. They are now packed into the free rectangles of each page, turned a quarter
+where that fits better (`unfold.layout`). Pikachu went from 5 pages to 4 and Squirtle from 5 to
+4 with the tidy pass and the packer together.
+
+Not fixed: a model made of thin sheets (Ho-Oh's wing and tail feathers) still comes out as over
+a hundred small pockets. Each feather wants to be one flat piece printed on both sides and
+folded over, which the unfolder has no way to make yet. Paperpokés made no Ho-Oh to compare with.
+
 ## What this adds up to
 
 - 90% of cuts shared is out of reach for any method that ranks edges: the ranking is the limit,
@@ -248,8 +327,11 @@ edges. Those five are the targets that replace agreement.
   steered directly. The gluing measure and plugs now match the designers'.
 - Cuts shared with a designer is a poor target: it did not move while the nets got easier to
   build, and much of it is the arbitrary choice of slits. It is kept as a check against drift.
-- Next: the five rules where the designers' nets beat ours (section 6), and telling pieces apart
-  by body part, which needs part labels the meshes do not have.
+- Measured by what designers say a good template does, the automatic nets now sit at the
+  designers' own figures on archive meshes. Game models still cut more short edges than the
+  designers (37% against 30%).
+- Next: telling pieces apart by body part, which needs part labels the meshes do not have; and a
+  net built on paper, since every measure here comes from a simulation.
 
 ## Reproducing
 

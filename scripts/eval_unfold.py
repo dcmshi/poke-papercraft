@@ -86,28 +86,6 @@ def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
     return out
 
 
-def mirror_edges(mesh: uf.Mesh, edges) -> dict[tuple, tuple]:
-    """Edge -> its twin across the model's middle (x), for the edges that have one."""
-    v = mesh.verts
-    size = max(float(np.ptp(v, axis=0).max()), 1e-9)
-    mid = (v[:, 0].min() + v[:, 0].max()) / 2
-
-    def cell(p):
-        return tuple(np.round(p / (size * 4e-3)).astype(int).tolist())
-
-    where: dict[tuple, int] = {}
-    for i, p in enumerate(v):
-        where.setdefault(cell(p - [mid, 0, 0]), i)
-    keys = {e.key for e in edges}
-    twin = {}
-    for e in edges:
-        m = [where.get(cell((v[k] - [mid, 0, 0]) * [-1, 1, 1]), -1) for k in e.key]
-        other = (min(m), max(m))
-        if min(m) >= 0 and other != e.key and other in keys:
-            twin[e.key] = other
-    return twin
-
-
 def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
     """What papercraft designers and builders say a good template does, measured on one net.
 
@@ -124,7 +102,7 @@ def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
     out = {}
 
     # the two halves of a model are cut alike (higher)
-    twin = mirror_edges(mesh, edges)
+    twin = uf.mirror_edges(mesh, edges)
     paired = [e for e in edges if e.key in twin]
     if len(paired) > 0.5 * len(edges):
         length = sum(e.length for e in paired)

@@ -50,7 +50,7 @@ ANGLE_FEATURES = [0, 1, 3]  # columns of FEATURES that carry the fold angle
 # Lower values moved cuts from sharp edges to flat ones with the 14-measurement model; with the
 # neighbourhood measurements they cost six points of the cuts shared with the designers, so off.
 ANGLE_SCALE = 1.0
-SHORT_EDGE_MM = 5.0  # edges shorter than this are hard to glue
+SHORT_EDGE_MM = 10.0  # a tab needs an edge to sit on: two tab heights
 # See unfold(). The short-edge penalty takes cuts on short edges from 5.9% to 5.4% (designers 5.0%).
 # The slit penalty is kept light: at 0.2 slits fell to 26% of cuts where the designers leave 34%,
 # and the pieces that close a hole got harder (largest 12 edges against their 10). At 0.05, on 60
@@ -60,11 +60,19 @@ SHORT_EDGE_MM = 5.0  # edges shorter than this are hard to glue
 SHORT_PENALTY = 2.0
 SLIT_PENALTY = 0.05
 CUT_UP_PIECES = (0.8, 0.7)  # for such a model: triangles a piece and largest piece, as shares of the usual
-TRI_PER_PIECE = 14.0
+TRI_PER_PIECE = 13.0
 MIN_TAB_MM = 1.0  # a tab lower than this is not worth cutting out
 MAX_OUTLINE = (
     26  # most outline edges a piece may have to glue to others (the designers' median largest is 26)
 )
+# Three rules designers state and follow in their own nets (docs/research.md, section 6), tuned on 40
+# archive models to land on the designers' figures: a piece is a strip more than a branching blob
+# (a join that gives a triangle its third fold waits as if its edge scored this much higher); a
+# model with two like halves is cut alike on both; and a piece too small or too narrow to handle
+# (under this many mm2, or this many mm across) is joined to a neighbour.
+BRANCH_PENALTY = 0.7
+MIRROR = True
+SMALL_PIECE = (200.0, 8.0)
 MAX_PLUG = 9  # most edges a piece that closes a hole may have to glue (the designers' mean largest is 9)
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
@@ -387,10 +395,33 @@ def colour_groups(mesh: Mesh, apart: float = 48.0) -> np.ndarray:
     return out
 
 
+def mirror_edges(mesh: Mesh, edges) -> dict[tuple, tuple]:
+    """Edge -> its twin across the model's middle (x), for the edges that have one."""
+    v = mesh.verts
+    size = max(float(np.ptp(v, axis=0).max()), 1e-9)
+    mid = (v[:, 0].min() + v[:, 0].max()) / 2
+
+    def cell(p):
+        return tuple(np.round(p / (size * 4e-3)).astype(int).tolist())
+
+    where: dict[tuple, int] = {}
+    for i, p in enumerate(v):
+        where.setdefault(cell(p - [mid, 0, 0]), i)
+    keys = {e.key for e in edges}
+    twin = {}
+    for e in edges:
+        m = [where.get(cell((v[k] - [mid, 0, 0]) * [-1, 1, 1]), -1) for k in e.key]
+        other = (min(m), max(m))
+        if min(m) >= 0 and other != e.key and other in keys:
+            twin[e.key] = other
+    return twin
+
+
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = TRI_PER_PIECE, min_faces: int = 3,
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
            short_penalty: float | None = None, slit_penalty: float | None = None,
-           max_outline: int | None = None, max_plug: int | None = None):  # fmt: skip
+           max_outline: int | None = None, max_plug: int | None = None, branch_penalty: float | None = None,
+           mirror: bool | None = None, small: tuple | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
@@ -442,6 +473,19 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 - w_len * math.log(max(e.length / mean_len, 0.05))
             )
 
+    twin: dict[tuple, Edge] = {}
+    if (MIRROR if mirror is None else mirror) and not keep_seams and edges:
+        by_key = {e.key: e for e in edges}
+        pairs = mirror_edges(mesh, edges)
+        if len(pairs) > 0.5 * len(edges):  # a model with two like halves: both are cut alike
+            twin = {k: by_key[o] for k, o in pairs.items()}
+            if model:
+                score = {
+                    id(e): (score[id(e)] + score[id(twin[e.key])]) / 2 if e.key in twin else score[id(e)]
+                    for e in edges
+                }
+    branch_penalty = BRANCH_PENALTY if branch_penalty is None else branch_penalty
+    folds_of = np.zeros(len(f), int)  # how many of each face's edges are folds so far
     short_penalty = SHORT_PENALTY if short_penalty is None else short_penalty
     slit_penalty = SLIT_PENALTY if slit_penalty is None else slit_penalty
     max_outline = MAX_OUTLINE if max_outline is None else max_outline
@@ -465,7 +509,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     folded: set[tuple] = set()
     eps = 1e-6 * max(1.0, float(np.ptp(v, axis=0).max()))
 
-    def join(e: Edge, limit: int | None = None) -> bool:
+    def join(e: Edge, limit: int | None = None, capped: bool = False) -> bool:
         ia, ib = int(island[e.f]), int(island[e.g])
         if ia == ib or not e.consistent:
             return False
@@ -475,7 +519,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
         ma, mb = members[ia], members[ib]
         if len(ma) + len(mb) > (limit or max_faces):
             return False
-        if max_outline and not keep_seams and limit is None and len(ma) + len(mb) > 4:
+        if max_outline and not keep_seams and (limit is None or capped) and len(ma) + len(mb) > 4:
             outline = sum(touching[ia].values()) + sum(touching[ib].values()) - 2 * touching[ia].get(ib, 0)
             if outline > max_outline:
                 return False
@@ -495,6 +539,8 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 w, h, _ = min_box(pts)
                 if (tri_area[ma].sum() + tri_area[mb].sum()) / max(w * h, 1e-9) < min_fill:
                     return False
+        folds_of[e.f] += 1
+        folds_of[e.g] += 1
         pos[mb] = moved
         island[mb] = ia
         ma.extend(mb)
@@ -530,10 +576,13 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
             if ia == ib:
                 continue
             now = cost(e) + slit_penalty * (touching[ia].get(ib, 1) - 1)
+            if folds_of[e.f] >= 2 or folds_of[e.g] >= 2:  # a third fold on a triangle: the piece would branch
+                now += branch_penalty
             if now > c + 1e-9:  # the two pieces have grown together since: this join now leaves slits
                 heapq.heappush(heap, (now, n, e))
                 continue
-            join(e)
+            if join(e) and e.key in twin and len(members) > target:
+                join(twin[e.key])  # and the same fold on the other half
     if not keep_seams and min_faces > 1:
         by_face: dict[int, list[Edge]] = {}
         for e in order:  # already sorted, so each face's list is cheapest first
@@ -552,6 +601,21 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                     join(e, max_faces + 2 * min_faces) for e in cands
                 ):  # a scrap may push a piece just over
                     changed = True
+    min_area, min_width = SMALL_PIECE if small is None else small
+    if not keep_seams and (min_area or min_width):  # too small or too narrow to handle: on to a neighbour
+        by_face = {}
+        for e in order:
+            by_face.setdefault(e.f, []).append(e)
+            by_face.setdefault(e.g, []).append(e)
+        for isl in list(members):
+            if isl not in members or len(members) <= 1:
+                continue
+            m = members[isl]
+            w, h, _ = min_box(pos[m].reshape(-1, 2))
+            if tri_area[m].sum() >= min_area and min(w, h) >= min_width:
+                continue
+            cands = sorted({id(e): e for face in m for e in by_face.get(face, [])}.values(), key=cost)
+            any(join(e, max_faces + 2 * max(min_faces, 3), capped=True) for e in cands)
     if not keep_seams:
         split_closing_pieces(mesh, island, folded, edges, MAX_PLUG if max_plug is None else max_plug)
     return pos, island, folded, edges
@@ -796,28 +860,59 @@ def layout(pos, island, flaps, page, margin: float, gap: float = 3.0, loose: dic
     for isl, chunks in pts.items():
         p = np.concatenate([np.asarray(c).reshape(-1, 2) for c in chunks])
         w, h, ang = min_box(p)
-        if w > area[0] or (h > w and h <= area[0]):  # lay pieces on their side when that fits
-            ang += math.pi / 2
-            w, h = h, w
-        r = np.array([[math.cos(ang), -math.sin(ang)], [math.sin(ang), math.cos(ang)]])
-        boxes.append((isl, r, (p @ r.T).min(0), float(w), float(h)))
-    boxes.sort(key=lambda b: -b[4])
-    place, shelves = {}, []  # shelves: [page, y, height, x used]
-    pages = 0
-    for isl, r, lo, w, h in boxes:
-        for s in shelves:
-            if s[3] + w <= area[0] and h <= s[2]:
-                break
-        else:
-            page_i = pages - 1
-            y = max([s[1] + s[2] + gap for s in shelves if s[0] == page_i], default=0.0)
-            if pages == 0 or y + h > area[1]:
-                pages += 1
-                page_i, y = pages - 1, 0.0
-            s = [page_i, y, h, 0.0]
-            shelves.append(s)
-        place[isl] = (r, np.array([margin + s[3], margin + s[1]]) - lo, s[0])
-        s[3] += w + gap
+        ways = []  # as it lies in its smallest box, and turned a quarter
+        for turn in (0.0, math.pi / 2):
+            r = np.array(
+                [[math.cos(ang + turn), -math.sin(ang + turn)], [math.sin(ang + turn), math.cos(ang + turn)]]
+            )
+            q = p @ r.T
+            ways.append((r, q.min(0), float(np.ptp(q[:, 0])), float(np.ptp(q[:, 1]))))
+        boxes.append((isl, ways))
+    boxes.sort(key=lambda b: -max(b[1][0][2], b[1][0][3]))  # the longest first
+    # each page is a list of free rectangles (x, y, w, h); a piece goes where it leaves the narrowest strip
+    place, free = {}, []
+    for isl, ways in boxes:
+        best = None
+        for page_i in range(len(free) + 1):
+            if page_i == len(free):
+                if best is not None:
+                    break
+                free.append([(0.0, 0.0, area[0], area[1])])
+            for x, y, fw, fh in free[page_i]:
+                for r, lo, w, h in ways:
+                    if w <= fw + 1e-9 and h <= fh + 1e-9:
+                        waste = min(fw - w, fh - h)
+                        if best is None or (page_i, waste) < best[:2]:
+                            best = (page_i, waste, x, y, w, h, r, lo)
+        if best is None:  # larger than a page: on a page of its own, as it lies
+            r, lo, w, h = ways[0]
+            free.append([])
+            best = (len(free) - 1, 0.0, 0.0, 0.0, w, h, r, lo)
+        page_i, _, x, y, w, h, r, lo = best
+        place[isl] = (r, np.array([margin + x, margin + y]) - lo, page_i)
+        bw, bh = w + gap, h + gap  # the room it takes, with the gap to its right and below
+        rest = []
+        for fx, fy, fw, fh in free[page_i]:
+            if x >= fx + fw or x + bw <= fx or y >= fy + fh or y + bh <= fy:
+                rest.append((fx, fy, fw, fh))
+                continue
+            if x > fx:
+                rest.append((fx, fy, x - fx, fh))
+            if x + bw < fx + fw:
+                rest.append((x + bw, fy, fx + fw - x - bw, fh))
+            if y > fy:
+                rest.append((fx, fy, fw, y - fy))
+            if y + bh < fy + fh:
+                rest.append((fx, y + bh, fw, fy + fh - y - bh))
+        rest = list(dict.fromkeys(rest))
+        free[page_i] = [
+            a for a in rest
+            if a[2] > 1 and a[3] > 1 and not any(
+                b is not a and b[0] <= a[0] and b[1] <= a[1] and b[0] + b[2] >= a[0] + a[2] and b[1] + b[3] >= a[1] + a[3]
+                for b in rest
+            )
+        ]  # fmt: skip
+    pages = len(free)
     return place, pages
 
 
@@ -1036,6 +1131,13 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())
         imgs[0].save(out_dir / f"{name}_page1.png")
+        if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
+            bare = render(
+                mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose
+            )
+            buf = io.BytesIO()
+            bare[0].save(buf, "PDF", save_all=True, append_images=bare[1:], resolution=dpi)
+            (out_dir / f"{name}_lineless.pdf").write_bytes(buf.getvalue())
         (out_dir / f"{name}_unfold.json").write_text(
             json.dumps({"stats": stats, "page_mm": page, **net}), "utf-8"
         )
@@ -1057,7 +1159,7 @@ def main():
     ap.add_argument("--dpi", type=int, default=200)
     ap.add_argument("--texture", type=Path, help="texture image for an OBJ")
     ap.add_argument("--keep-seams", action="store_true", help="PDO only: keep the designer's cuts")
-    ap.add_argument("--lineless", action="store_true", help="do not draw fold lines")
+    ap.add_argument("--lineless", action="store_true", help="write only the pages without fold lines")
     a = ap.parse_args()
     if a.model.suffix.lower() == ".pdo":
         mesh = mesh_from_pdo(pdo_format.parse(a.model.read_bytes()))

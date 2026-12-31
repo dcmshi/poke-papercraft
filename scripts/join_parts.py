@@ -257,6 +257,12 @@ def mend_slivers(mesh: uf.Mesh, tol: float) -> uf.Mesh:
         faces, uvs, mats = [faces[n] for n in keep], [uvs[n] for n in keep], [mats[n] for n in keep]
         if source is not None:
             source = [source[n] for n in keep]
+    whole = [
+        n for n, t in enumerate(faces) if len({int(c) for c in t}) == 3
+    ]  # a split can pinch a triangle shut
+    faces, uvs, mats = [faces[n] for n in whole], [uvs[n] for n in whole], [mats[n] for n in whole]
+    if source is not None:
+        source = [source[n] for n in whole]
     return uf.Mesh(v, np.array(faces), np.array(uvs), np.array(mats), mesh.textures, mesh.colors, scale=mesh.scale,
                    source=None if source is None else np.array(source))  # fmt: skip
 
@@ -306,6 +312,61 @@ def simplify_joins(mesh: uf.Mesh, made: np.ndarray, shortest: float) -> uf.Mesh:
         if done:
             break
     keep = np.array([len(set(f)) == 3 for f in faces.tolist()])
+    return weld(pick(mesh, keep, v, faces), 1e-9)
+
+
+def tidy(mesh: uf.Mesh, short: float, thin: float, reach: float) -> uf.Mesh:
+    """The joined surface without its fiddly bits: edges under `short`, and triangles lower than
+    `thin` over their longest edge (their shortest edge goes, if it is under `reach`).
+
+    Cutting, zipping and filling leave these all along the lines where parts meet; each would be a
+    fold or a tab too small to make. An edge is collapsed to its middle, shortest first, unless
+    that would turn a neighbouring triangle over or pinch the surface (the two ends may share no
+    neighbour but the corners of the edge's own two triangles).
+    """
+    v, faces = mesh.verts.copy(), mesh.faces.copy()
+    barred: set[tuple] = set()
+    for _ in range(4 * len(v)):
+        live = np.array([len(set(t)) == 3 for t in faces.tolist()])
+        tri = v[faces]
+        side = np.stack([np.linalg.norm(tri[:, (k + 1) % 3] - tri[:, k], axis=1) for k in range(3)], 1)
+        area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        low = live & (area / np.maximum(side.max(1), 1e-18) < thin) & (side.min(1) < reach)
+        cands = {}
+        for i in np.nonzero(live)[0]:
+            for k in range(3):
+                if side[i, k] < short or (low[i] and k == int(np.argmin(side[i]))):
+                    a, b = sorted((int(faces[i, k]), int(faces[i, (k + 1) % 3])))
+                    cands[(a, b)] = float(side[i, k])
+        done = True
+        for (a, b), _length in sorted(cands.items(), key=lambda c: c[1]):
+            if (a, b) in barred:
+                continue
+            has_a, has_b = (faces == a).any(1) & live, (faces == b).any(1) & live
+            both = has_a & has_b
+            around_a = set(faces[has_a].ravel().tolist()) - {a, b}
+            around_b = set(faces[has_b].ravel().tolist()) - {a, b}
+            across = set(faces[both].ravel().tolist()) - {a, b}
+            stay = (has_a | has_b) & ~both
+            to = (v[a] + v[b]) / 2
+            was = v[faces[stay]]
+            now = was.copy()
+            now[(faces[stay] == a) | (faces[stay] == b)] = to
+            n0 = np.cross(was[:, 1] - was[:, 0], was[:, 2] - was[:, 0])
+            n1 = np.cross(now[:, 1] - now[:, 0], now[:, 2] - now[:, 0])
+            cos = (n0 * n1).sum(1) / np.maximum(
+                np.linalg.norm(n0, axis=1) * np.linalg.norm(n1, axis=1), 1e-18
+            )
+            if int(both.sum()) != 2 or (around_a & around_b) != across or (cos < 0.5).any():
+                barred.add((a, b))
+                continue
+            v[a] = to
+            faces[faces == b] = a
+            done = False
+            break
+        if done:
+            break
+    keep = np.array([len(set(t)) == 3 for t in faces.tolist()])
     return weld(pick(mesh, keep, v, faces), 1e-9)
 
 
@@ -438,8 +499,8 @@ def cut(mesh: uf.Mesh, blender: str) -> uf.Mesh:
     return uf.Mesh(verts, faces, uvs, mats, mesh.textures, mesh.colors, scale=mesh.scale, source=source)
 
 
-def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, height_mm: float = 110.0,
-         shortest_mm: float = 4.0):  # fmt: skip
+def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, height_mm: float = 170.0,
+         shortest_mm: float = 4.0, tidy_mm: float = 3.5):  # fmt: skip
     """(one surface from intersecting parts, what was done to get it). Lengths in mm on a model height_mm tall."""
     mm = float(np.ptp(mesh.verts[:, 1])) / height_mm
     info = {"triangles before": len(mesh.faces), "parts before": int(parts(mesh.faces).max()) + 1}
@@ -469,6 +530,10 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
         if not n:
             break
     out = mend_slivers(out, 0.15 * mm)  # closing can leave three corners in a line
+    before = len(out.faces)
+    if tidy_mm:
+        out = mend_slivers(tidy(out, tidy_mm * mm, 0.5 * tidy_mm * mm, 3 * tidy_mm * mm), 0.15 * mm)
+    info["fiddly triangles taken out"] = before - len(out.faces)
     info["triangles"] = len(out.faces)
     info["triangles as modelled"] = len(set(np.asarray(out.source).tolist()))
     info["parts"] = int(parts(out.faces).max()) + 1

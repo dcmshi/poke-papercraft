@@ -574,3 +574,47 @@ def test_a_long_closing_piece_is_cut_in_two():
     for _pos, island, folded, edges in (plain, eased):  # each piece is still a tree of folds
         inside = sum(1 for e in edges if e.key in folded and island[e.f] == island[e.g])
         assert inside == len(folded) == len(mesh.faces) - len(np.unique(island))
+
+
+def test_a_short_edge_on_the_surface_is_collapsed_and_the_surface_stays_closed():
+    import numpy as np
+
+    import join_parts as jp
+
+    # a box with one face's diagonal crossed by a tiny edge: two extra corners 0.2 apart in its middle
+    v, f = _box((0, 0, 0), (10, 10, 10))
+    v = np.vstack([v, [[4.9, 5, 10], [5.1, 5, 10]]])  # corners 8 and 9 on the top (z = 10) face
+    c0, c1, c2, c3, p, q = 1, 5, 7, 3, 8, 9  # the top face's corners in order round it, then the two new ones
+    f = [t for t in f if not all(v[i][2] == 10 for i in t)]
+    f += [(c3, c0, p), (c0, c1, q), (c0, q, p), (c1, c2, q), (c2, c3, p), (c2, p, q)]
+    assert jp.open_edges(np.array(f)) == (0, 0)
+    mesh = _mesh(v, f)
+    out = jp.tidy(mesh, short=1.0, thin=0.5, reach=3.0)
+    tri = out.verts[out.faces]
+    shortest = min(np.linalg.norm(tri[:, (k + 1) % 3] - tri[:, k], axis=1).min() for k in range(3))
+    assert shortest >= 1.0 and len(out.faces) < len(mesh.faces)
+    assert jp.open_edges(out.faces)[1] == 0  # nothing pinched into three sheets
+
+
+def test_pieces_are_packed_turned_where_that_fits_and_never_overlap():
+    import numpy as np
+
+    import unfold as uf
+
+    # six strips 150 x 30 mm on a 190 x 277 mm sheet: turned on end they all fit one page
+    pos, island = [], []
+    for n in range(6):
+        for tri in ([[0, 0], [150, 0], [150, 30]], [[0, 0], [150, 30], [0, 30]]):
+            pos.append(tri)
+            island.append(n)
+    place, pages = uf.layout(np.array(pos, float), np.array(island), [], (210.0, 297.0), 10.0)
+    assert pages == 1
+    boxes = []
+    for n in range(6):
+        r, t, _ = place[n]
+        q = np.array(pos, float)[np.array(island) == n].reshape(-1, 2) @ r.T + t
+        assert q.min() >= 10 - 1e-6 and q[:, 0].max() <= 200 + 1e-6 and q[:, 1].max() <= 287 + 1e-6
+        boxes.append((q.min(0), q.max(0)))
+    for i, (lo, hi) in enumerate(boxes):
+        for lo2, hi2 in boxes[i + 1 :]:
+            assert (hi <= lo2 + 1e-6).any() or (hi2 <= lo + 1e-6).any()
