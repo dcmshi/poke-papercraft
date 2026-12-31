@@ -62,6 +62,9 @@ SLIT_PENALTY = 0.05
 CUT_UP_PIECES = (0.8, 0.7)  # for such a model: triangles a piece and largest piece, as shares of the usual
 TRI_PER_PIECE = 14.0
 MIN_TAB_MM = 1.0  # a tab lower than this is not worth cutting out
+MAX_OUTLINE = (
+    26  # most outline edges a piece may have to glue to others (the designers' median largest is 26)
+)
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
 
@@ -385,7 +388,8 @@ def colour_groups(mesh: Mesh, apart: float = 48.0) -> np.ndarray:
 
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = TRI_PER_PIECE, min_faces: int = 3,
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
-           short_penalty: float | None = None, slit_penalty: float | None = None):  # fmt: skip
+           short_penalty: float | None = None, slit_penalty: float | None = None,
+           max_outline: int | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
@@ -397,7 +401,9 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     Two things a builder dislikes are steered away from: cutting an edge shorter than SHORT_EDGE_MM
     (short_penalty is taken off its score, in full at zero length), and slits inside a piece
     (joining two pieces that touch along n other edges would leave n slits, so that join waits
-    as if its edge scored slit_penalty * n higher).
+    as if its edge scored slit_penalty * n higher). A piece's outline is also kept to max_outline
+    edges glued to other pieces (0 = no limit): the longer it is, the more has to be lined up and
+    glued at once, and how hard a net is to build depends on its pieces, not on its folds.
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
     if mesh.colour is None and not keep_seams and any(t is not None for t in mesh.textures):
@@ -437,6 +443,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
 
     short_penalty = SHORT_PENALTY if short_penalty is None else short_penalty
     slit_penalty = SLIT_PENALTY if slit_penalty is None else slit_penalty
+    max_outline = MAX_OUTLINE if max_outline is None else max_outline
 
     def cost(e: Edge):
         return rank(e) - short_penalty * max(0.0, 1.0 - e.length * mesh.scale / SHORT_EDGE_MM)
@@ -467,6 +474,10 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
         ma, mb = members[ia], members[ib]
         if len(ma) + len(mb) > (limit or max_faces):
             return False
+        if max_outline and not keep_seams and limit is None and len(ma) + len(mb) > 4:
+            outline = sum(touching[ia].values()) + sum(touching[ib].values()) - 2 * touching[ia].get(ib, 0)
+            if outline > max_outline:
+                return False
         p0, p1 = pos[fa, ka], pos[fa, (ka + 1) % 3]
         q0, q1 = pos[fb, kb], pos[fb, (kb + 1) % 3]  # q0 meets p1, q1 meets p0
         da, db = p0 - p1, q1 - q0
