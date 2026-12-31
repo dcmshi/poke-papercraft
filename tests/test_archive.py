@@ -805,7 +805,8 @@ def test_a_pepakura_file_carries_piece_numbers_part_names_and_our_tabs(tmp_path)
         x, y, w, h = parts[at // 2]["bbox"]
         cx, cy = t["bbox"][0] + t["bbox"][2] / 2, t["bbox"][1] + t["bbox"][3] / 2 - (5.0 if at % 2 else 0.0)
         assert x < cx < x + w and y < cy < y + h
-        assert t["font"] == pdo.TEXT_FONT and t["colour"] == pdo.TEXT_COLOUR
+        # on this mid-grey cube the designers' blue would not show: near-black on the piece, blue off it
+        assert t["font"] == pdo.TEXT_FONT and t["colour"] in (pdo.TEXT_COLOUR, pdo.TEXT_DARK)
     again = pdo.text_box((10.0, 20.0), ["Head goes", "here"], 10)
     assert again["bbox"][0] + again["bbox"][2] / 2 == 10.0 and again["bbox"][3] == 2 * 4.7625
     # the tab of every cut is on the face our pages draw it on, and on that face only
@@ -2373,3 +2374,166 @@ def test_a_long_model_is_made_no_longer_than_the_longest_side_allowed():
     lying = SimpleNamespace(verts=np.array([[0, 0, 0], [300, 100, 40]], float))
     assert jp.fit_height(standing, 170.0) == 170.0  # 85 mm wide at 170 tall: as asked
     assert abs(jp.fit_height(lying, 170.0) - 80.0) < 1e-9  # 240 mm long, so 80 tall
+
+
+def test_the_rom_step_can_be_told_where_to_write(tmp_path):
+    import batch_generate as bg
+
+    assert bg.batch_root(tmp_path) == tmp_path / "out" / "batch"  # where the report reads, always
+    assert bg.batch_root(tmp_path, None) == tmp_path / "out" / "batch"
+    elsewhere = tmp_path / "out" / "serve_build" / "1_1"
+    assert bg.batch_root(tmp_path, elsewhere) == elsewhere.resolve()
+
+
+def test_a_curved_sheet_is_told_from_mirrored_halves_and_says_to_close_its_darts(tmp_path):
+    import join_parts as jp
+    import pdfpage
+    import unfold as uf
+    from instructions import build_steps, instructions_text
+
+    mesh = jp.sheet_roots(jp.seal_sheets(_body_with_fin(1.0)))
+    pos, island, folded, edges = uf.unfold(mesh, (180, 267), 40, False, weights=uf.HAND_WEIGHTS)
+    side = mesh.sheet
+    assert side is not None
+    fin = int(island[side >= 0][0])
+    assert uf.fold_over_kinds(mesh, pos, island, folded, edges) == {fin: "halves"}
+    # one side cut inside, both edges of the cut on the piece: a dart, as a curved sheet has
+    inner = next(e for e in edges if side[e.f] == side[e.g] >= 0 and e.key in folded)
+    darted = folded - {inner.key}
+    assert uf.fold_over_kinds(mesh, pos, island, darted, edges) == {fin: "darts"}
+    # the back no mirror image of the front, with nothing to close
+    over = uf.fold_lines(mesh, folded, edges)[0]
+    rim = next(
+        e
+        for e in edges
+        if e.key in uf.rim_edges(mesh, island, folded, edges) and not set(e.key) & set(over.key)
+    )
+    moved = pos.copy()
+    moved[rim.g, rim.kg] += 4.0
+    assert uf.fold_over_kinds(mesh, moved, island, folded, edges) == {fin: "sides"}
+    moved[rim.g, rim.kg] -= 3.0  # a millimetre off is still the same outline to whoever cuts it
+    assert uf.fold_over_kinds(mesh, moved, island, folded, edges) == {fin: "halves"}
+
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    place, count = uf.layout(pos, island, flaps, uf.PAGES["a4"], uf.MARGIN_MM)
+
+    def words(folds) -> bytes:
+        doc = pdfpage.Document(uf.PAGES["a4"], 100)
+        uf.render(
+            mesh, pos, island, folds, edges, flaps, place, count, uf.PAGES["a4"], 100, doc=doc, raster=False
+        )
+        return b"\n".join(s for _, s in _pdf(doc.write()) if s is not None)
+
+    flat, curved = words(folded), words(darted)
+    assert any(b"(%s) Tj" % t.encode() in flat for t in uf.FOLD_OVER_TEXT[:2])
+    assert any(b"(%s) Tj" % t.encode() in curved for t in uf.FOLD_DARTS_TEXT[:2])
+    assert not any(b"(%s) Tj" % t.encode() in flat for t in uf.FOLD_DARTS_TEXT[:2])
+    # the net says which, and the instructions follow it
+    net = uf.net_dict(mesh, pos, island, folded, edges, flaps)
+    assert "fold_over_kind" not in net and "slots" not in net
+    said = instructions_text(net, "fin", build_steps(net))
+    assert "the two halves back to back" in said and "darts" not in said and "red" not in said
+    net = uf.net_dict(mesh, pos, island, darted, edges, flaps)
+    assert net["fold_over_kind"] == {"darts": net["fold_over"]}
+    said = instructions_text(net, "fin", build_steps(net))
+    assert "is a curved sheet" in said and "darts shut" in said and "the two halves" not in said
+    # and in the Pepakura file and on the cover: what the net holds is what is said
+    face = int(next(i for i in range(len(mesh.faces)) if side[i] == 0))
+    corners = mesh.verts[mesh.faces[face]]
+    mesh.sheet_slot = {face: [(corners.mean(0), (corners[0] + corners[1]) / 2)]}
+    net = uf.net_dict(mesh, pos, island, folded, edges, flaps)
+    assert net["slots"] == net["fold_over"]
+    assert "solid red line" in instructions_text(net, "fin", build_steps(net))
+    uf.run(mesh, tmp_path, "fin", uf.PAGES["a4"], 15.0, 40, 5.0, 50, False, weights=uf.HAND_WEIGHTS,
+           cover={"title": "Fin", "by": "nobody"})  # fmt: skip
+    cover = b"\n".join(s for _, s in _pdf((tmp_path / "fin.pdf").read_bytes()) if s is not None)
+    for line in (b"(Blue dashed line: ", b"(Solid blue line with a number: ", b"(Solid red line: "):
+        assert line in cover
+    mesh.sheet_slot = {}
+    uf.run(mesh, tmp_path, "fin", uf.PAGES["a4"], 15.0, 40, 5.0, 50, False, weights=uf.HAND_WEIGHTS,
+           cover={"title": "Fin", "by": "nobody"})  # fmt: skip
+    cover = b"\n".join(s for _, s in _pdf((tmp_path / "fin.pdf").read_bytes()) if s is not None)
+    assert b"(Blue dashed line: " in cover and b"(Solid red line: " not in cover
+    typed = [" ".join(t["lines"]) for t in pdo.parse((tmp_path / "fin.pdo").read_bytes())["unfold"]["texts"]]
+    assert any(t.endswith(uf.FOLD_OVER_TEXT[2]) for t in typed)
+
+
+def test_glue_numbers_carry_a_white_rim_on_pictures_and_vector_pages_alike():
+    import numpy as np
+
+    import pdfpage
+    import unfold as uf
+
+    mesh = _cube()
+    mesh.colors = [(20, 20, 60)]  # a dark piece: grey numbers alone would not show on it
+    page = uf.PAGES["a4"]
+    pos, island, folded, edges = uf.unfold(mesh, (170, 257), 40, False, weights=uf.HAND_WEIGHTS)
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    place, count = uf.layout(pos, island, flaps, page, uf.MARGIN_MM)
+    doc = pdfpage.Document(page, 150)
+    (im,) = uf.render(mesh, pos, island, folded, edges, flaps, place, count, page, 150, doc=doc)
+    k = 150 / 25.4
+    fl = next(f for f in flaps if f["mate"] is not None)
+    mf, mk = fl["mate"]
+    r, t, _ = place[int(island[mf])]
+    mid = (
+        (pos[mf][mk] + pos[mf][(mk + 1) % 3]) / 2
+    ) @ r.T + t  # the edge the tab glues to: its number is beside it
+    x, y = round(mid[0] * k), round(im.height - mid[1] * k)
+    near = np.asarray(im)[y - 20 : y + 20, x - 20 : x + 20].reshape(-1, 3)
+    assert (near.min(1) > 240).sum() >= 20  # white round the number, on a dark piece
+    content = b"\n".join(s for _, s in _pdf(doc.write()) if s is not None)
+    rims = content.count(b"/Span <</ActualText ()>> BDC")
+    assert rims >= 2 * sum(
+        f["mate"] is not None for f in flaps
+    )  # the tab's number and its edge's, each with a rim
+    assert b"%s w" % pdfpage._f(2.0 * max(1, round(uf.TEXT_RIM_MM * k))).encode() in content
+
+
+def test_a_label_in_the_pepakura_file_is_typed_in_a_colour_that_shows_on_its_piece():
+    import unfold as uf
+
+    blue = (0, 128, 255)
+    assert pdo._rgb(pdo.TEXT_COLOUR) == blue
+    assert abs(pdo.contrast((0, 0, 0), (255, 255, 255)) - 21.0) < 1e-9 and pdo.contrast(blue, blue) == 1.0
+    assert pdo.text_colour([(255, 255, 255)]) == pdo.TEXT_COLOUR and pdo.text_colour([]) == pdo.TEXT_COLOUR
+    assert pdo.text_colour([(235, 240, 200)]) == pdo.TEXT_COLOUR  # pale: the designers' blue still shows
+    assert pdo.text_colour([(230, 20, 20)]) in (
+        pdo.TEXT_DARK,
+        pdo.TEXT_LIGHT,
+    )  # red, and blue itself: it does not
+    assert pdo.text_colour([(40, 110, 230)]) in (pdo.TEXT_DARK, pdo.TEXT_LIGHT)
+    assert (
+        pdo.text_colour([(70, 70, 150)]) == pdo.TEXT_LIGHT
+        and pdo.text_colour([(128, 128, 128)]) == pdo.TEXT_DARK
+    )
+    for under in ([(230, 20, 20)], [(40, 110, 230)], [(70, 70, 150)], [(128, 128, 128)], [(255, 255, 255)]):
+        assert pdo.contrast(pdo._rgb(pdo.text_colour(under)), under[0]) >= 3.0
+    # in a file: each text box by what lies under it, and parse() gives the colour back
+    mesh = _tower()
+    page = uf.PAGES["a4"]
+    pos, island, folded, edges = uf.unfold(
+        mesh, (170, 257), 40, False, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS
+    )
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    place, _ = uf.layout(pos, island, flaps, page, uf.MARGIN_MM)
+    ids = sorted({int(i) for i in island})
+    labels, names = {isl: n + 1 for n, isl in enumerate(ids)}, dict.fromkeys(ids, "Body")
+
+    def colours(colour, notes=None):
+        mesh.colors = [colour]
+        data = pdo.write(mesh, pos, island, folded, edges, flaps, place, page, uf.MARGIN_MM, labels=labels,
+                         names=names, notes=notes)  # fmt: skip
+        return [t["colour"] for t in pdo.parse(data)["unfold"]["texts"]]
+
+    assert set(colours((245, 245, 235))) == {pdo.TEXT_COLOUR} and len(colours((245, 245, 235))) == 2 * len(
+        ids
+    )
+    dark = colours((70, 70, 150))
+    assert pdo.TEXT_LIGHT in dark and pdo.TEXT_DARK not in dark
+    assert pdo.TEXT_COLOUR not in colours((230, 20, 20))[::2]  # a piece's number lies wholly on the piece
+    # a note typed off every piece lies on white paper and keeps the blue
+    off = colours(
+        (70, 70, 150), [{"page": 0, "at": (page[0] - 20.0, page[1] - 20.0), "lines": ["Head goes here"]}]
+    )
+    assert off[-1] == pdo.TEXT_COLOUR and off[:-1] == dark

@@ -58,6 +58,9 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
     step_of = {p: i + 1 for i, p in enumerate(order)}
     glue = defaultdict(lambda: defaultdict(list))  # piece -> piece -> glue ids
     flat = set(net.get("fold_over", []))  # pieces folded over and glued back to back
+    # of those, the ones that are not two mirrored halves: "darts" (a curved sheet) or "sides"
+    kind_of = {p: kind for kind, ps in net.get("fold_over_kind", {}).items() for p in ps}
+    slots = set(net.get("slots", []))  # the pieces with slots to cut (red lines)
     root = defaultdict(set)  # such a piece -> the tabs that hold it on the body
     for e in net["edges"]:
         if e["folded"]:
@@ -95,7 +98,8 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
             "glue_to": dict(sorted(to_built.items())),
             "self_glue": sorted(glue[p].get(p, [])),
             "plug": bool(built and others and all(q in built for q in others) and n_edges >= 3) and p not in flat,
-            "fold_over": p in flat, "root": sorted(root[p]),
+            "fold_over": p in flat, "fold_over_kind": kind_of.get(p, "halves"), "root": sorted(root[p]),
+            "slots": p in slots,
             "edges": n_edges,
             "goes_here": marked.get(p, {}), "goes_here_how": marked_how.get(p, {}),
             "seats": sorted(seats[p]), "seated": sorted(seated[p]),
@@ -134,10 +138,36 @@ def fold_over_note(rows: list[dict]) -> list[str]:
     flat = [r["step"] for r in rows if r.get("fold_over")]
     if not flat:
         return []
+    curved = [r["step"] for r in rows if r.get("fold_over") and r.get("fold_over_kind") == "darts"]
+    one = len(flat) == 1
     return [
-        f"{len(flat)} pieces are thin sheets (a feather, a fin, a leaf), printed with both sides side by side:",
-        f"{_ids(flat, 12)}. Cut one out whole, fold it over along its blue dashed line and glue the two",
-        "halves back to back. These go on last, once the body is closed.",
+        f"{len(flat)} piece{' is a thin sheet' if one else 's are thin sheets'} (a feather, a fin, a leaf, a fan"
+        " of feathers),",
+        f"printed with both sides side by side: {_ids(flat, 12)}.",
+        "Cut one out whole, fold it over along its blue dashed line and glue the two sides back to back.",
+        "These go on last, once the body is closed.",
+        *(
+            [
+                (
+                    f"Pieces {_ids(curved, 12)} are curved sheets"
+                    if len(curved) > 1
+                    else f"Piece {curved[0]} is a curved sheet"
+                )
+                + " (a skirt, a cape) whose two sides are not",  # fmt: skip
+                "mirror images: each side has cuts of its own inside it (darts) to glue shut first, which",
+                "gives it its curve.",
+            ]
+            if curved
+            else []
+        ),
+        *(
+            [
+                "A solid red line on such a piece is a slot. Another thin piece crosses this one there: cut",
+                "along the line through both layers once the piece is glued, and slide the two into each other.",
+            ]
+            if any(r.get("slots") for r in rows)
+            else []
+        ),
         *(
             [
                 "A blue line on the body, with the tabs' number beside it, is where such a piece is glued on.",
@@ -180,11 +210,26 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
         if r["self_glue"]:
             n = "s" if len(r["self_glue"]) > 1 else ""
             out.append(f"     Close it on itself first: tab{n} {_ids(r['self_glue'])}.")
-        if r.get("fold_over"):
+        if r.get("fold_over") and r.get("fold_over_kind") == "darts":
+            out.append(
+                "     A curved sheet, its two sides printed side by side and cut differently: glue each side's"
+            )
+            out.append(
+                "     darts shut (the tabs above), then fold it over along the blue dashed line and glue the"
+                if r["self_glue"]
+                else "     darts shut, then fold it over along the blue dashed line and glue the"
+            )
+            out.append("     two sides back to back, rim to rim. Its outline has no tabs.")
+        elif r.get("fold_over"):
             out.append(
                 "     A flat piece printed on both sides: fold it over along the blue dashed line and glue"
             )
-            out.append("     the two halves back to back. Its outline has no tabs.")
+            out.append(
+                "     the two sides back to back; they are not quite alike, so line up the outlines as you"
+                " glue. Its outline has no tabs."
+                if r.get("fold_over_kind") == "sides"
+                else "     the two halves back to back. Its outline has no tabs."
+            )
             if r["root"]:
                 out.append(f"     Then fold tab{'s' if len(r['root']) > 1 else ''} {_ids(r['root'])} out, one half to each"
                            f" side, and glue them onto the model along the blue line with the same number"
@@ -202,6 +247,9 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
                 out.append(
                     f"     It has no tab: glue its end onto the model where it sits ({name}_guide.png)."
                 )
+            if r.get("slots"):
+                out.append("     Cut along its solid red lines, through both layers: they are slots, where the"
+                           " thin pieces that cross this one slide in.")  # fmt: skip
         elif not r["glue_to"]:
             out.append("     Start here." if r["step"] == 1 else "     A separate part: build it on its own.")
         for q, ids in r["glue_to"].items():

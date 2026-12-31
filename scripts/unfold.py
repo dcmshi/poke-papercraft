@@ -93,6 +93,9 @@ GOES_HERE = (2.2, 40.0, 15.0)
 # the fold is under 5 degrees.
 MARGIN_MM = 15.0
 HIDE_FOLD_DEG = 5.0
+TEXT_RIM_MM = (
+    0.3  # the white rim round every word and number written on a piece, so that it shows on any colour
+)
 BLEED_MM = 1.2  # how far colour runs past a piece's outline on the page
 MAX_PLUG = 9  # most edges a piece that closes a hole may have to glue (the designers' mean largest is 9)
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
@@ -767,6 +770,11 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
 
 FOLD_OVER_COLOUR = (20, 110, 220)  # the line a sheet is folded over along, and the words on it
 FOLD_OVER_TEXT = ("fold over, glue back to back", "fold over + glue", "fold over")  # the longest that fits
+# the same on a curved sheet (fold_over_kinds: "darts"), whose two sides are cut differently
+FOLD_DARTS_TEXT = ("close the darts, glue back to back", "close darts + glue", "fold over")
+FOLD_MIRROR_MM = (
+    1.5  # a rim edge and its other copy mirrored in the fold: this close, the halves are mirror images
+)
 FOLD_STRAIGHT_DEG = 3.0  # rim edges that carry on within this many degrees are one straight fold line
 FOLD_FLAT_MM = 0.05  # two copies of an edge this close on the sheet are one line: nothing to cut
 
@@ -797,6 +805,50 @@ def rim_edges(mesh: Mesh, island, folded, edges: list) -> set[tuple]:
 def fold_lines(mesh: Mesh, folded, edges: list) -> list:
     """The folds a sheet is folded over along: folded edges between its front and its back."""
     return [e for _, rim in sheet_edges(mesh, edges).values() for e in rim if e.key in folded]
+
+
+def fold_over_kinds(mesh: Mesh, pos, island, folded, edges: list) -> dict[int, str]:
+    """What each fold-over piece is, from the net: {piece: "halves", "darts" or "sides"}.
+
+    "halves": a flat sheet (a feather, a fin, a fan of feathers), its back the mirror image of its
+    front across the fold: every cut edge of its rim lies, mirrored in the fold line, within
+    FOLD_MIRROR_MM of its other copy, and neither side is cut inside. "darts": a curved sheet, each
+    side cut to its own shape with cuts inside it that are closed first. "sides": the two sides
+    differ in outline but have nothing to close first. A sheet in several pieces is judged piece
+    by piece, by the edges that lie wholly in each."""
+    out: dict[int, str] = {}
+    longest: dict[int, Edge] = {}
+    side = mesh.sheet if mesh.sheet is not None else np.zeros(0, int)
+    for e in fold_lines(mesh, folded, edges):
+        isl = int(island[e.f])
+        if isl not in longest or e.length > longest[isl].length:
+            longest[isl] = e
+    for inner, rim in sheet_edges(mesh, edges).values():
+        for isl in {int(island[e.f]) for e in rim if e.key in folded} & set(longest):
+            e = longest[isl]
+            a, b = pos[e.f, e.kf], pos[e.f, (e.kf + 1) % 3]
+            d = (b - a) / max(float(np.linalg.norm(b - a)), 1e-12)
+
+            def mirrored(p, a=a, d=d):
+                return a + 2 * ((p - a) @ d)[:, None] * d - (p - a)
+
+            kind = out.get(isl, "halves")
+            for x in inner + rim:
+                if x.key in folded:
+                    continue
+                mine = (int(island[x.f]) == isl) + (int(island[x.g]) == isl)
+                if mine == 2 and side[x.f] == side[x.g]:  # a cut inside one side, glued to itself
+                    kind = "darts"
+                elif mine == 2:
+                    p = mirrored(pos[x.f, [x.kf, (x.kf + 1) % 3]])
+                    q = pos[x.g, [x.kg, (x.kg + 1) % 3]]
+                    apart = min(
+                        np.linalg.norm(p - q, axis=1).max(), np.linalg.norm(p - q[::-1], axis=1).max()
+                    )
+                    if apart > FOLD_MIRROR_MM and kind == "halves":
+                        kind = "sides"
+            out[isl] = kind
+    return out
 
 
 def fold_over(mesh: Mesh, edges: list, pos, island, folded: set, folds_of, join) -> None:
@@ -1301,6 +1353,7 @@ def render(
     # what draws the lines and words: on the picture, on the vector page, or on both
     draws = [pdfpage.Pen(out[n] if raster else None, sheets[n]) for n in range(pages)]
     font = ImageFont.load_default(size=max(8, round(1.9 * k)))
+    halo = max(1, round(TEXT_RIM_MM * k))
     lw = max(1, round(0.18 * k))
     edge_of = {e.key: e for e in edges}
     over = {e.key for e in fold_lines(mesh, folded, edges)}
@@ -1328,13 +1381,14 @@ def render(
         isl = int(island[e.f])
         if isl not in longest or e.length > longest[isl].length:
             longest[isl] = e
+    kinds = fold_over_kinds(mesh, pos, island, folded, edges) if longest else {}
     for isl, e in longest.items():
         a, b = to_px(isl, pos[e.f, e.kf]), to_px(isl, pos[e.f, (e.kf + 1) % 3])
         inward = to_px(isl, pos[e.f, (e.kf + 2) % 3]) - (a + b) / 2
         inward /= max(float(np.linalg.norm(inward)), 1e-9)
         room = float(np.linalg.norm(b - a))
-        for text in FOLD_OVER_TEXT:
-            left, top, right, bottom = font.getbbox(text, anchor="mm", stroke_width=1)
+        for text in FOLD_DARTS_TEXT if kinds.get(isl) == "darts" else FOLD_OVER_TEXT:
+            left, top, right, bottom = font.getbbox(text, anchor="mm", stroke_width=halo)
             if right - left > room:
                 continue
             turn = math.degrees(math.atan2(-(b[1] - a[1]), b[0] - a[0]))
@@ -1345,7 +1399,7 @@ def render(
                 text,
                 font,
                 FOLD_OVER_COLOUR,
-                1,
+                halo,
                 (round(right - left) + 6, round(bottom - top) + 6),
                 turn,
                 True,
@@ -1362,7 +1416,8 @@ def render(
         else:
             c = to_px(isl, pos[fl["face"]]).mean(0)
             taken.setdefault(isl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
-        d.text(tuple(c), label, fill=(60, 60, 60), font=font, anchor="mm")
+        d.text(tuple(c), label, fill=(60, 60, 60), font=font, anchor="mm",
+               stroke_width=halo, stroke_fill=(255, 255, 255))  # fmt: skip
         if fl["mate"] is None:  # a loose sheet's root tab is glued onto the body, not under an edge
             continue
         mf, mk = fl["mate"]
@@ -1371,7 +1426,8 @@ def render(
         mid = (mp[mk] + mp[(mk + 1) % 3]) / 2
         inward = mp[(mk + 2) % 3] - mid
         inward = inward / max(np.linalg.norm(inward), 1e-9) * min(2.2 * k, np.linalg.norm(inward) * 0.4)
-        draws[place[misl][2]].text(tuple(mid + inward), label, fill=(60, 60, 60), font=font, anchor="mm")
+        draws[place[misl][2]].text(tuple(mid + inward), label, fill=(60, 60, 60), font=font, anchor="mm",
+                                   stroke_width=halo, stroke_fill=(255, 255, 255))  # fmt: skip
         c = mid + inward
         taken.setdefault(misl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
     for key, rect in (loose or {}).items():  # backing strips for the cuts that have no tab
@@ -1443,7 +1499,7 @@ def render(
             taken.setdefault(isl, []).append((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
             if names and names.get(isl):
                 d.text((c[0], c[1] + r + 1.6 * k), names[isl], fill=(20, 110, 220), font=font, anchor="mm",
-                       stroke_width=rim, stroke_fill=(255, 255, 255))  # fmt: skip
+                       stroke_width=halo, stroke_fill=(255, 255, 255))  # fmt: skip
                 half = d.textlength(names[isl], font=font) / 2
                 taken[isl].append((c[0] - half, c[1] + r + 0.4 * k, c[0] + half, c[1] + r + 2.8 * k))
     if strokes:
@@ -1534,7 +1590,7 @@ def write_marks(
     """
     out = [o if isinstance(o, pdfpage.Pen) else pdfpage.Pen(o) for o in out]
     font = ImageFont.load_default(size=max(8, round(GOES_HERE[0] * k)))
-    halo = max(1, round(0.25 * k))
+    halo = max(1, round(TEXT_RIM_MM * k))
     faces_of: dict[int, list[int]] = {}
     for i, isl in enumerate(island):
         faces_of.setdefault(int(isl), []).append(i)
@@ -1728,7 +1784,7 @@ def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict
     """
     out = [o if isinstance(o, pdfpage.Pen) else pdfpage.Pen(o) for o in out]
     font = ImageFont.load_default(size=max(8, round(1.9 * k)))
-    halo, thin = max(1, round(0.25 * k)), max(1, round(0.2 * k))
+    halo, thin = max(1, round(TEXT_RIM_MM * k)), max(1, round(0.2 * k))
     high = font.getbbox("0123456789", anchor="mm", stroke_width=halo)
     high = high[3] - high[1]
     faces_of: dict[int, list[int]] = {}
@@ -1938,9 +1994,22 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
         "pos2d_mm": np.round(pos, 5).tolist(),
         "edges": rows,
     }
+    slots = getattr(mesh, "sheet_slot", None) or {}
+    slotted = {  # the pieces with a slot to cut (render() draws them in red; one slot may be several strokes)
+        remap[int(island[int(i)])]
+        for i, segs in (slots.items() if isinstance(slots, dict) else enumerate(slots))
+        if segs and 0 <= int(i) < len(mesh.faces)
+    }
+    if slotted:
+        out["slots"] = sorted(slotted)
     if mesh.sheet is not None and (mesh.sheet >= 0).any():
         out["sheet"] = [int(x) for x in mesh.sheet]  # per face: 2 * sheet (+ 1 for its back), -1 for none
         out["fold_over"] = sorted({remap[int(island[e.f])] for e in fold_lines(mesh, folded, edges)})
+        # of those, the ones that are not two mirrored halves (fold_over_kinds): {"darts": [...], "sides": [...]}
+        kinds = fold_over_kinds(mesh, pos, island, folded, edges)
+        odd = {kind: sorted(remap[i] for i, k in kinds.items() if k == kind) for kind in ("darts", "sides")}
+        if any(odd.values()):
+            out["fold_over_kind"] = {kind: ps for kind, ps in odd.items() if ps}
     return out
 
 
@@ -2056,9 +2125,18 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
         seat_rows: list[dict] = []  # how each page set numbered the lines thin sheets are glued along
         (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
-        notes = [f"{stats['pieces']} pieces on {pages} pages. Solid lines are cuts, dashed are mountain folds,",
+        notes = [f"{stats['pieces']} pieces on the {pages} pages that follow. Solid lines are cuts, dashed are mountain folds,",
                  "dash-dot are valley folds. A tab and the edge it glues to carry the same number.",
                  f"Build in the order of the circled numbers; {name}_instructions.txt says where each piece goes."]  # fmt: skip
+        # what the coloured lines mean, where this net has them
+        if stats.get("fold_over_pieces"):
+            notes.append("Blue dashed line: a thin piece printed with both sides; fold it over there and glue it back to back.")  # fmt: skip
+        if mesh.sheet_seat:
+            notes.append(
+                "Solid blue line with a number: glue on the thin piece whose tabs carry that number."
+            )
+        if net.get("slots"):
+            notes.append("Solid red line: a slot to cut, where another thin piece slides in.")
         mark_rows: list[list] = []  # the "goes here" marks each page set had room for
         seat_from: list[int] = []  # where each page set's rows start in seat_rows
 
@@ -2094,9 +2172,11 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         import pdo  # the net as a Pepakura file too, which the designers' packs use as 3D instructions
 
         typed = dict(named)  # a fold-over piece says so in the Pepakura file as well, beside its name
+        kinds = fold_over_kinds(mesh, pos, island, folded, edges)
         for isl in {int(island[e.f]) for e in fold_lines(mesh, folded, edges)}:
+            said = FOLD_DARTS_TEXT[1] if kinds.get(isl) == "darts" else FOLD_OVER_TEXT[2]
             typed[isl] = (
-                typed.get(isl, "") + "\n" + FOLD_OVER_TEXT[2]
+                typed.get(isl, "") + "\n" + said
             ).strip()  # two short lines: a long one runs over its neighbours
         # what the pages say beyond that, typed where the last set of pages (the one that names its
         # pieces, as the file does) has it: "Head goes here", and the number of each line a thin

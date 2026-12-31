@@ -706,6 +706,26 @@ area. After the rebuild all 36 files (eighteen nets, A4 and Letter) open in Pepa
 and print the same number of sheets as ours. The instructions record whether each mark was
 printed and otherwise name the tab numbers along the join.
 
+**Words and labels.** A fold-over piece is now told apart from the net
+(`unfold.fold_over_kinds`): "halves" where no side is cut inside and every cut rim edge, mirrored
+in the fold, lies within 1.5 mm of its other copy; "darts" where a side has a cut glued to
+itself; "sides" where the outlines differ with nothing to close. Gardevoir's two dress pieces are
+"darts" (7 and 8 darts) and say "close the darts, glue back to back"; Ho-Oh's 60 fold-over
+pieces, fans included, are "halves" (worst mirror error 0.87 mm). Glue numbers had no rim and
+could not be read on red, dark blue or near-black textures; every word and number now has a
+0.3 mm white rim, the same in pictures and vector pages, at no cost in marks placed on Ho-Oh.
+Text boxes in the Pepakura file take their colour from what lies under them: the designers' blue
+where its WCAG contrast is 2.5 or more, otherwise near-black or white (Ho-Oh 101 / 67 / 73 of
+241). The cover has a legend for blue dashed, blue numbered and red lines, and the instructions
+mention slots. Not checked: the files were not opened in Pepakura after this change, and no real
+shiny or Gyarados-dark texture was looked at (only inverted textures).
+
+**Builds that do not disturb the net on the page.** `batch_generate.py rom --out DIR` writes
+somewhere other than `out/batch`; the server builds each net under `out/serve_build/` and renames
+it into place when whole (copying over the old net, kept in `out/serve_backup/`, where Windows
+will not rename), and records the names each build read so names saved mid-build stay flagged.
+Tested with builds that only write files; not yet run with a real ROM and Blender.
+
 **The crash.** One long batch died with an illegal instruction (0xC000001D) in the Python process
 while joining its twelfth species. Memory does not grow across species (about 200 MB), Windows
 kept no record because Git Bash suppresses the fault report, and the machine's System log shows

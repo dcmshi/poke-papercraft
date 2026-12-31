@@ -79,11 +79,49 @@ def root(tmp_path: Path) -> Path:
 
 SLOW = [sys.executable, "-c", "import time; print('working', flush=True); time.sleep(60)"]
 QUICK = [sys.executable, "-c", "print('made the net', flush=True)"]
+# a net written the way batch_generate.py does, into the folder it is told: file by file, compare.json
+# last. It says 'working' once the first file is there, then waits: so many seconds, or for a file to appear
+NET = """
+import json, pathlib, sys, time
+f = pathlib.Path(sys.argv[1])
+(f / 'letter').mkdir(parents=True, exist_ok=True)
+(f / 'model.pdf').write_bytes(b'new')
+(f / 'letter' / 'new.pdf').write_bytes(b'new')
+print('working', flush=True)
+wait, end = sys.argv[2], time.time() + 60
+if wait.replace('.', '').isdigit():
+    time.sleep(float(wait))
+else:
+    while time.time() < end and not pathlib.Path(wait).exists():
+        time.sleep(0.05)
+if len(sys.argv) > 3:
+    raise SystemExit(int(sys.argv[3]))
+names = json.loads((f / 'parts.json').read_text('utf-8')) if (f / 'parts.json').exists() else None
+(f / 'compare.json').write_text(json.dumps({'game': 'a test', 'pages': 5, 'read': names, 'metrics': {'pieces': 7},
+                                            'joined': {'body parts': ['Body', 'Head', 'Tail']}}), 'utf-8')
+print('made the net', flush=True)
+"""
+
+
+def building(job: dict) -> Path:
+    """Where a build is told to write its net."""
+    return Path(job["out"]) / f"{job['dex']:03d}" / serve.GAMES[job["game"]]
+
+
+def net_command(job: dict, wait: str = "0", code: int | None = None) -> list[str]:
+    """wait: seconds, or a file to wait for; code: end with it before compare.json is written."""
+    return [sys.executable, "-c", NET, str(building(job)), wait, *([str(code)] if code is not None else [])]
 
 
 def fake_commands(job: dict, tools: dict) -> list[list[str]]:
     """In place of batch_generate.py: Squirtle takes a minute, everything else is done at once."""
-    return [SLOW if job["dex"] == 7 else QUICK, QUICK]
+    return [SLOW if job["dex"] == 7 else net_command(job), QUICK]
+
+
+def snapshot(folder: Path) -> dict:
+    """Every file of a folder: what it holds and when it was written."""
+    return {p.relative_to(folder).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in sorted(folder.rglob("*")) if p.is_file()}  # fmt: skip
 
 
 @pytest.fixture
@@ -378,12 +416,17 @@ def test_no_build_without_the_game_and_blender(root: Path):
     (root / "out" / "roms" / "xd" / "xd.ciso").write_bytes(b"x")
     found = serve.Builder(serve.Site(root), blender=sys.executable)  # the images where the README keeps them
     assert found.ready()["stadium"]["ok"] and found.ready()["xd"]["ok"]
-    stadium, report = found.default_commands({"dex": 7, "game": "stadium", "letter": True}, found.tools())
+    out = str(root / "out" / "serve_build" / "1_1")
+    stadium, report = found.default_commands(
+        {"dex": 7, "game": "stadium", "letter": True, "out": out}, found.tools()
+    )
     assert stadium[1:] == ["-I", "-X", "faulthandler", str(Path(serve.__file__).resolve().parent / "batch_generate.py"), "rom", str(root),
                            "--dex", "7", "--rom", str(root / "out" / "roms" / "stadium2.z64"),
-                           "--blender", sys.executable, "--letter"]  # fmt: skip
-    assert report[-2:] == ["report", str(root)]
-    xd, _ = found.default_commands({"dex": 258, "game": "xd", "letter": False}, found.tools())
+                           "--blender", sys.executable, "--out", out, "--letter"]  # fmt: skip
+    assert (
+        report[-2:] == ["report", str(root)] and "--out" not in report
+    )  # the report reads the nets in place
+    xd, _ = found.default_commands({"dex": 258, "game": "xd", "letter": False, "out": out}, found.tools())
     assert "--disc" in xd and "--rom" not in xd and "--letter" not in xd
     found.close()
     missing = serve.Builder(serve.Site(root), blender="no-such-blender-anywhere")
@@ -495,49 +538,213 @@ def test_a_key_that_is_no_part_is_refused_when_saved(served, root: Path):
     assert post(url, {"dex": 7, "game": "stadium", "names": {"5": "Crest"}})[0] == 400
 
 
-SCRIBBLE = (
-    "import sys, time, pathlib; f = pathlib.Path(sys.argv[1]); (f / 'letter').mkdir(exist_ok=True); "
-    "(f / 'model.pdf').write_bytes(b'half'); (f / 'model_viewer.html').unlink(); "
-    "(f / 'letter' / 'new.pdf').write_bytes(b'new'); print('working', flush=True); time.sleep(float(sys.argv[2]))"
-)
+def build(base: str, server, dex: int, game: str = "stadium", letter: bool = False) -> dict:
+    """Starts a build from the page and waits for its end."""
+    job = post(base + "/api/build", {"dex": dex, "game": game, "letter": letter})[1]["job"]
+    return wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == job["id"]])[0]
 
 
-def test_a_build_that_does_not_finish_leaves_the_net_as_it_was(served, root: Path):
-    base, server = served
+def named_net(root: Path) -> Path:
+    """Squirtle's net with parts that can be named, a name typed for one, and a file no build makes."""
     folder = root / "out" / "batch" / "007" / "rom"
+    data = json.loads((folder / "compare.json").read_text("utf-8"))
+    data["joined"]["body parts"] = ["Body", "Head", "Tail"]
+    (folder / "compare.json").write_text(json.dumps(data), "utf-8")
+    (folder / "old_only.png").write_bytes(b"x")
+    (folder / "parts.json").write_text('{"Head": "Face"}', "utf-8")
+    return folder
+
+
+def test_a_finished_build_takes_the_place_of_the_net(served, root: Path):
+    base, server = served
+    folder = named_net(root)
+    go = root / "go"
+    server.builder.commands = lambda job, tools: [net_command(job, str(go)), QUICK]
+    before = snapshot(folder)
+
+    def shown() -> dict:
+        return json.loads(fetch(base + "/api/species/7")[1])["nets"][0]
+
+    job = post(base + "/api/build", {"dex": 7, "game": "stadium"})[1]["job"]
+    assert "out" not in job and "names" not in job  # where it builds is the server's own business
+    wait_for(lambda: server.builder.state()["jobs"][0].get("last") == "working")
+    (temp,) = (root / "out" / "serve_build").iterdir()
+    assert temp.name == f"{os.getpid()}_{job['id']}"
+    assert (temp / "007" / "rom" / "model.pdf").read_bytes() == b"new"
+    assert json.loads((temp / "007" / "rom" / "parts.json").read_text("utf-8")) == {"Head": "Face"}
+    assert snapshot(folder) == before and shown()["pages"] == 4  # the net on the page is the old one, whole
+    # names saved while it builds: this build has read its own already
+    names = {"Head": "Face", "Tail": "Shell"}
+    assert post(base + "/api/parts", {"dex": 7, "game": "stadium", "names": names})[0] == 200
+    go.write_bytes(b"")
+    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == job["id"]])[0]
+    assert done["state"] == "done" and "out" not in done and "installed" not in done
+
+    made = json.loads((folder / "compare.json").read_text("utf-8"))
+    assert made["pages"] == 5 and made["read"] == {"Head": "Face"}
+    assert (folder / "model.pdf").read_bytes() == b"new" and (folder / "letter" / "new.pdf").is_file()
+    assert (
+        not (folder / "old_only.png").exists() and not (folder / "model_viewer.html").exists()
+    )  # one whole build's
+    assert json.loads((folder / "parts.json").read_text("utf-8")) == names  # what was typed is kept
+    assert json.loads((folder / "parts.built.json").read_text("utf-8")) == {"Head": "Face"}
+    now = shown()
+    assert now["pages"] == 5 and now["names_waiting"]  # saved mid-build: not on these sheets
+    rows = {r["key"]: r for r in now["parts"]["rows"]}
+    assert rows["Tail"]["on_model"] == "Tail" and rows["Tail"]["typed"] == "Shell"
+    assert rows["Head"]["on_model"] == "Face"
+    assert not (root / "out" / "serve_build").exists() and not (root / "out" / "serve_backup").exists()
+    log = (root / "out" / "research" / "build_007_stadium.log").read_text("utf-8")
+    assert "the new net is in place" in log and "copied" not in log
+
+    # the next build reads them, and nothing waits
+    server.builder.commands = lambda job, tools: [net_command(job), QUICK]
+    assert build(base, server, 7)["state"] == "done"
+    assert json.loads((folder / "compare.json").read_text("utf-8"))["read"] == names
+    assert (
+        json.loads((folder / "parts.built.json").read_text("utf-8")) == names and not shown()["names_waiting"]
+    )
+    # the same names saved again after it change nothing; others wait
+    assert post(base + "/api/parts", {"dex": 7, "game": "stadium", "names": names})[1]["unchanged"]
+    assert not shown()["names_waiting"]
+    post(base + "/api/parts", {"dex": 7, "game": "stadium", "names": {"Tail": "Shell"}})
+    assert shown()["names_waiting"]
+    assert json.loads((folder / "parts.built.json").read_text("utf-8")) == names
+
+    # a first build: the folder appears whole, with no names
     first = root / "out" / "batch" / "008" / "rom"
-    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()}
+    assert build(base, server, 8)["state"] == "done"
+    assert (first / "compare.json").is_file() and not (first / "parts.json").exists()
+    assert json.loads((first / "parts.built.json").read_text("utf-8")) == {}
+    assert not json.loads(fetch(base + "/api/species/8")[1])["nets"][0]["names_waiting"]
+
+    # the net is in place before the written report: a report that fails does not take it away again
+    server.builder.commands = lambda job, tools: [
+        net_command(job),
+        [sys.executable, "-c", "raise SystemExit(3)"],
+    ]
+    (first / "model.pdf").write_bytes(b"older")
+    done = build(base, server, 8)
+    assert done["state"] == "failed" and "the new net is in place all the same" in done["note"]
+    assert (first / "model.pdf").read_bytes() == b"new" and not (root / "out" / "serve_build").exists()
+
+
+def test_a_build_that_does_not_finish_leaves_the_net_alone(served, root: Path):
+    base, server = served
+    folder = named_net(root)
+    mudkip = root / "out" / "batch" / "258" / "xd"
+    first = root / "out" / "batch" / "008" / "rom"
+    before, before_mudkip = snapshot(folder), snapshot(mudkip)
 
     def commands(job: dict, tools: dict) -> list[list[str]]:
         if job["dex"] == 8:  # a first build that fails
-            return [[sys.executable, "-c", "import sys, pathlib; f = pathlib.Path(sys.argv[1]); "
-                     "f.mkdir(parents=True); (f / 'sheet.png').write_bytes(b'x'); raise SystemExit(2)", str(first)]]  # fmt: skip
-        return [[sys.executable, "-c", SCRIBBLE, str(folder), "60" if job["letter"] else "0"]]
+            return [net_command(job, "0", 2)]
+        if job["dex"] == 258:  # one that ends well and has made nothing
+            return [QUICK, QUICK]
+        return [net_command(job, "60") if job["letter"] else net_command(job, "0", 3)]
 
     server.builder.commands = commands
     job = post(base + "/api/build", {"dex": 7, "game": "stadium", "letter": True})[1]["job"]
     wait_for(lambda: server.builder.state()["jobs"][0].get("last") == "working")
-    assert (folder / "model.pdf").read_bytes() == b"half" and not (folder / "model_viewer.html").exists()
-    backup = root / "out" / "serve_backup" / "007_rom"
-    assert (backup / "owner").read_text("utf-8") == str(os.getpid())
-    (folder / "parts.json").write_text('{"Head": "Face"}', "utf-8")  # names typed while it builds are kept
+    temp = root / "out" / "serve_build" / f"{os.getpid()}_{job['id']}"
+    assert (temp / "007" / "rom" / "model.pdf").read_bytes() == b"new" and snapshot(folder) == before
     post(base + "/api/build/cancel", {"id": job["id"]})
-    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == job["id"]])
-    assert done[0]["state"] == "cancelled" and "back as it was" in done[0]["note"]
-    after = {
-        p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir() if p.name != "parts.json"
-    }
-    assert after == before and not backup.exists()
-    assert json.loads((folder / "parts.json").read_text("utf-8")) == {"Head": "Face"}
-    assert "back as it was" in (root / "out" / "research" / "build_007_stadium.log").read_text("utf-8")
+    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == job["id"]])[0]
+    assert done["state"] == "cancelled" and "was not touched" in done["note"]
+    assert snapshot(folder) == before and not (root / "out" / "serve_build").exists()
+    assert "was not touched" in (root / "out" / "research" / "build_007_stadium.log").read_text("utf-8")
 
-    # a build that finishes keeps what it wrote, and a first build that fails leaves no folder
-    job = post(base + "/api/build", {"dex": 7, "game": "stadium"})[1]["job"]
-    fails = post(base + "/api/build", {"dex": 8, "game": "stadium"})[1]["job"]
-    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == fails["id"]])
-    assert done[0]["state"] == "failed" and not first.exists()
-    assert (folder / "model.pdf").read_bytes() == b"half" and (folder / "letter" / "new.pdf").exists()
-    assert not backup.exists()
+    done = build(base, server, 7)  # it fails with half a net written
+    assert done["state"] == "failed" and "code 3" in done["note"] and "was not touched" in done["note"]
+    assert snapshot(folder) == before
+    done = build(base, server, 8)
+    assert done["state"] == "failed" and not first.parent.exists() and "not touched" not in done["note"]
+    done = build(base, server, 258, "xd")
+    assert done["state"] == "failed" and "without a net" in done["note"] and snapshot(mudkip) == before_mudkip
+    assert not (root / "out" / "serve_build").exists() and not (root / "out" / "serve_backup").exists()
+
+
+def test_a_net_that_cannot_be_renamed_is_copied_over(served, root: Path, monkeypatch):
+    base, server = served
+    folder = named_net(root)
+    server.builder.commands = lambda job, tools: [net_command(job), QUICK]
+    monkeypatch.setattr(serve, "SWAP_TRIES", 2)
+    rename, copy_over, tried = serve.rename, serve.copy_net_over, []
+
+    def stuck(source: Path, target: Path):
+        if Path(source) == folder:  # as Windows answers while the page is being sent a file of it
+            tried.append(source)
+            raise PermissionError(13, "a file of it is open")
+        rename(source, target)
+
+    monkeypatch.setattr(serve, "rename", stuck)
+    assert build(base, server, 7)["state"] == "done" and len(tried) == 2  # tried again, then the other way
+    log = (root / "out" / "research" / "build_007_stadium.log").read_text("utf-8")
+    assert "could not be renamed into place" in log and "the new net is in place (copied)" in log
+    assert (folder / "model.pdf").read_bytes() == b"new" and (folder / "letter" / "new.pdf").is_file()
+    assert not (folder / "old_only.png").exists() and not (folder / "model_viewer.html").exists()
+    assert json.loads((folder / "parts.json").read_text("utf-8")) == {"Head": "Face"}
+    assert json.loads((folder / "parts.built.json").read_text("utf-8")) == {"Head": "Face"}
+    assert not json.loads(fetch(base + "/api/species/7")[1])["nets"][0]["names_waiting"]
+    assert not (root / "out" / "serve_build").exists() and not (root / "out" / "serve_backup").exists()
+
+    # and when the copy goes wrong half way, the net that was there is put back
+    def broken(source: Path, target: Path, tries: int = 20):
+        if "serve_build" in Path(source).as_posix():
+            (Path(target) / "model.pdf").write_bytes(b"half")
+            (Path(target) / "extra.png").write_bytes(b"x")
+            raise OSError("the disc is full")
+        copy_over(source, target, tries)
+
+    monkeypatch.setattr(serve, "copy_net_over", broken)
+    (folder / "model.pdf").write_bytes(b"the one before")
+    before = snapshot(folder)
+    done = build(base, server, 7)
+    assert done["state"] == "failed" and "back as it was" in done["note"] and "disc is full" in done["note"]
+    assert snapshot(folder) == before
+    assert not (root / "out" / "serve_build").exists() and not (root / "out" / "serve_backup").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows refuses to rename a folder with an open file"
+)
+def test_a_net_with_an_open_file_is_still_replaced(served, root: Path, monkeypatch):
+    base, server = served
+    folder = named_net(root)
+    server.builder.commands = lambda job, tools: [net_command(job), QUICK]
+    monkeypatch.setattr(serve, "SWAP_TRIES", 1)
+    with (folder / "model.pdf").open("rb"):  # as while the page is being sent it
+        assert build(base, server, 7)["state"] == "done"
+    assert "(copied)" in (root / "out" / "research" / "build_007_stadium.log").read_text("utf-8")
+    assert (folder / "model.pdf").read_bytes() == b"new" and not (folder / "old_only.png").exists()
+    assert json.loads((folder / "parts.json").read_text("utf-8")) == {"Head": "Face"}
+    assert not (root / "out" / "serve_build").exists() and not (root / "out" / "serve_backup").exists()
+
+
+def test_folders_of_builds_that_were_cut_off_are_removed(root: Path):
+    builds = root / "out" / "serve_build"
+    dead = builds / "999999999_3" / "007" / "rom"  # its server is gone
+    dead.mkdir(parents=True)
+    (dead / "model.pdf").write_bytes(b"half")
+    running = builds / f"{os.getpid()}_1" / "008" / "rom"  # its server runs: not touched
+    running.mkdir(parents=True)
+    (builds / "notes").mkdir()  # not a build's folder: not ours to remove
+    # killed between the two renames: the net is inside its build's folder and nothing is in its place
+    live = root / "out" / "batch" / "258" / "xd"
+    aside = builds / "999999998_2" / "old" / "258" / "xd"
+    aside.parent.mkdir(parents=True)
+    live.rename(aside)
+    (builds / "999999998_2" / "258" / "xd").mkdir(parents=True)
+    before = snapshot(root / "out" / "batch" / "007" / "rom")
+    other = serve.Builder(serve.Site(root), guess=False, own_pid=os.getpid() + 1)
+    assert other.restored == ["out/batch/258/xd"] and (live / "compare.json").is_file()
+    assert sorted(p.name for p in builds.iterdir()) == sorted([f"{os.getpid()}_1", "notes"])
+    assert snapshot(root / "out" / "batch" / "007" / "rom") == before
+    other.close()
+    (builds / "notes").rmdir()
+    builder = serve.Builder(serve.Site(root), guess=False)  # its own number, from a run before: left over
+    assert builder.restored == [] and not builds.exists()
+    builder.close()
 
 
 def test_a_net_cut_off_by_a_killed_server_is_put_back(root: Path):

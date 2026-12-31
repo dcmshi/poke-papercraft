@@ -408,14 +408,25 @@ def letter_pack(mesh, net, folder: Path, cover: dict | None, variants: dict | No
     return {"pages": stats["pages"], "pieces": stats["pieces"], "same cuts as A4": bool(same)}
 
 
+def batch_root(root: Path, out: Path | None = None) -> Path:
+    """Where the rom and idle steps write: root/out/batch, or the folder --out names in its place."""
+    return Path(out).resolve() if out else root / "out" / "batch"
+
+
 def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, pose=None, frame=None,
-             disc_path: Path | None = None, names: tuple = (), letter: bool = False):  # fmt: skip
+             disc_path: Path | None = None, names: tuple = (), letter: bool = False, out: Path | None = None):  # fmt: skip
     """The game's own model of each species, unfolded and measured against the designer's.
 
     Read from a Stadium 2 ROM image into <dex>/rom, or from an XD disc image into <dex>/xd: there
     --dex are national Pokédex numbers as well (xd.species_names finds each one's archive), unless
     names gives the archives, one per --dex in the same order. An XD model is posed from its idle
     unless told. letter: also write the same pieces on Letter paper, in a letter folder inside.
+
+    out: a folder to write to in place of root/out/batch (serve.py builds in one and moves the
+    finished net in). Everything is written there, and the names typed for the parts are read from
+    there (<out>/<dex>/<rom|xd>/parts.json). Only two things still look at root/out/batch: the
+    table of what the XD disc holds (xd/dex.json, kept so the disc is searched once) and whether
+    the designer's net is there already, which is then not made again.
     """
     import eval_unfold as ev
     import join_parts
@@ -424,6 +435,7 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
     import unfold as uf
 
     rows = designer_rows(root)
+    base, live = batch_root(root, out), batch_root(root)
     if disc_path:
         import gamecube
         import xd
@@ -447,7 +459,7 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
         rom = rom_path.read_bytes()
     sub = "xd" if disc_path else "rom"
     for at, d in enumerate(dex):
-        folder = root / "out" / "batch" / f"{d:03d}"
+        folder = base / f"{d:03d}"
         (folder / sub).mkdir(parents=True, exist_ok=True)
         print(f"{d} {stadium.species_name(d)}: {at + 1} of {len(dex)}, reading and joining the parts ...")
         if disc_path:
@@ -462,7 +474,7 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             source = stadium.load(rom, d, pose, frame).mesh()
             shown = "as stored" if pose is None else f"{pose}, frame {frame or 0}"
             stadium.pose_sheet(rom, d).save(folder / sub / "poses.png")
-            idle(root, [d], rom_path, None, [])
+            idle(root, [d], rom_path, None, [], out)
         tall = join_parts.fit_height(source, ROM_HEIGHT_MM)
         mesh, joined = join_parts.join(source, blender, height_mm=tall)
         for typed in join_parts.apply_part_names(mesh, folder / sub / "parts.json"):
@@ -499,7 +511,7 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             dnet = uf.unfold(dmesh, (dpage[0] - 30, dpage[1] - 30), 10**9, True)
             result["designer"] = ev.net_metrics(dmesh, *dnet)
             result["designer_model"] = {k: row[k] for k in ("title", "triangles", "pages")}
-            if not (folder / "designer" / "model_viewer.html").exists():
+            if not any((b / f"{d:03d}" / "designer" / "model_viewer.html").exists() for b in (base, live)):
                 uf.run(dmesh, folder / "designer", "model", dpage, 10.0, 10**9, 5.0, 100, True)
         (folder / sub / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
         print(d, f"from {result['game']}:", len(mesh.faces), "triangles,", stats["pieces"], "pieces,", stats["pages"],
@@ -516,12 +528,14 @@ def idle_frames(count: int, most: int = 60) -> tuple[list[int], int]:
     return list(range(0, count, every)), round(every * 1000 / 30)
 
 
-def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | None, names: list[str]):
-    """Each species' idle animation as a picture that plays, for the report. Nothing is unfolded."""
+def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | None, names: list[str],
+         out: Path | None = None):  # fmt: skip
+    """Each species' idle animation as a picture that plays, for the report. Nothing is unfolded.
+    out: a folder to write to in place of root/out/batch (the XD disc's table stays where it is)."""
     import project_view as pv
     import stadium
 
-    base = root / "out" / "batch"
+    base = batch_root(root, out)
     if rom_path:
         rom = stadium.to_z64(rom_path.read_bytes())
         for d in dex:
@@ -539,7 +553,7 @@ def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | No
 
         disc = gamecube.Disc(disc_path)
         (base / "xd").mkdir(parents=True, exist_ok=True)
-        table = xd.species_names(disc, base / "xd")  # national Pokédex number -> archive
+        table = xd.species_names(disc, batch_root(root) / "xd")  # national Pokédex number -> archive
         for label, name in [(f"{d:03d}", table[d]) for d in dex if not rom_path] + [(n, n + ".fsys") for n in names]:  # fmt: skip
             model = xd.load(disc, name)
             clip = xd.pick_clip(model.clips(), "idle")
@@ -548,7 +562,7 @@ def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | No
                 continue
             frames, ms = idle_frames(clip["frames"])
             meshes = [model.mesh(model.pose(clip, f)) for f in frames]
-            (base / "xd" / label).mkdir(exist_ok=True)
+            (base / "xd" / label).mkdir(parents=True, exist_ok=True)
             pv.animation(meshes, base / "xd" / label / "idle.webp", ms)
             pv.turnaround([meshes[0]]).save(base / "xd" / label / "sheet.png")
             (base / "xd" / label / "model.json").write_text(json.dumps(
@@ -739,6 +753,11 @@ def main():
     ap.add_argument(
         "--letter", action="store_true", help="rom step: also lay the same pieces out on Letter paper"
     )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        help="rom and idle steps: write to this folder in place of ROOT/out/batch (the report reads ROOT/out/batch)",
+    )
     ap.add_argument("root", type=Path)
     ap.add_argument("--dex", type=int, nargs="+", default=[])
     ap.add_argument("--comfy-input", type=Path)
@@ -759,10 +778,10 @@ def main():
     elif a.step == "rom":
         from_rom(
             root, a.dex, a.rom, a.blender, int(a.pose) if a.pose and a.pose.isdigit() else a.pose, a.frame,
-            a.disc, tuple(a.name), a.letter,
+            a.disc, tuple(a.name), a.letter, a.out,
         )  # fmt: skip
     elif a.step == "idle":
-        idle(root, a.dex, a.rom, a.disc, a.name)
+        idle(root, a.dex, a.rom, a.disc, a.name, a.out)
     elif a.step == "repaint":
         repaint(root, a.dex, a.comfy_output)
     else:

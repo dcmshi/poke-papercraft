@@ -344,9 +344,12 @@ Two things these models do that paper cannot, and what the reader does about the
   inside). Both faces are kept; the pictures and the pose player show whichever is turned to the
   camera, and joining with `--blender` gives the sheet a thin back of its own.
 
-A thin part (a feather, a fin, a flame) is printed as one piece with both sides side by side: cut
-it out whole, fold it over along the blue dashed line, glue the halves back to back, and glue its
-tabs onto the blue line with the same number.
+A thin part (a feather, a fin, a fan of feathers) is printed with both sides side by side: fold it
+over along the blue dashed line and glue it back to back. A curved two-sided sheet (Gardevoir's
+dress) says "close the darts, glue back to back": its two sides are cut differently, so glue each
+side's darts shut first. A solid blue line with a number is where a thin piece's tabs are glued
+on; a solid red line is a slot to cut where another thin piece slides in. The cover page carries
+this legend.
 
 The PDFs are vector pages: cut lines, fold lines, tabs and numbers stay sharp at any zoom, and the
 words on them are real text. `--raster` writes each page as one picture of `--dpi` dots an inch
@@ -393,8 +396,13 @@ the page is open appears by itself. `?` lists the keys (`/` search, arrows betwe
 runs `batch_generate.py rom` and then `report` as a child of the server, one build at a time and
 each in a process of its own, the rest waiting in a queue shown in the jobs panel, with the output
 in `out/research/build_<dex>_<game>.log`. A build can be cancelled; stopping the server stops its
-build. A build writes over the net that is there, so the server first copies that net to
-`out/serve_backup/` and puts it back if the build is cancelled or fails. It needs `--blender`, and
+build. A build writes into a folder of its own under `out/serve_build/`, so the net on the page
+stays whole while it runs; when the build has finished, its folder takes the place of
+`out/batch/<dex>/<rom|xd>` in one step, and a build that is cancelled or fails is simply removed.
+Only `parts.json` and `parts.built.json` are carried over: the folder is one whole build's, so a
+Letter pack from an earlier build goes unless Letter is asked for again. If Windows will not
+rename the folder because a file in it is open, the new files are copied over the old net
+instead, with the old one kept in `out/serve_backup/` until that is done. It needs `--blender`, and
 a ROM or disc image of your own: `--rom FILE` / `--disc FILE`, or by default
 `out/roms/stadium2.z64` and the first image under `out/roms/xd/`.
 

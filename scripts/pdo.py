@@ -258,9 +258,82 @@ PAGE_STEP = {9: (216.0, 279.0)}
 
 
 TEXT_COLOUR = 0xFF8000  # the blue the designers type their part names in (blue, green, red bytes)
+TEXT_DARK, TEXT_LIGHT = 0x202020, 0xFFFFFF  # what a label is typed in where the blue would not show
+TEXT_CONTRAST = (
+    2.5  # the least contrast (as WCAG counts it, 1 to 21) at which the blue is kept; on white it has 3.8
+)
 TEXT_FONT = "Arial"
 NOTE_SIZE = 6  # points: "Head goes here" and the numbers of glue lines, about as large as the PDF has them
 NOTE_EDGE_MM = 3.0  # such a note stays this far inside its sheet's printable area
+
+
+def contrast(a, b) -> float:
+    """The contrast of two colours (r, g, b of 0 to 255) as WCAG 2 counts it: 1 (alike) to 21."""
+
+    def light(c):
+        x = [v / 255 for v in c[:3]]
+        x = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in x]
+        return 0.2126 * x[0] + 0.7152 * x[1] + 0.0722 * x[2]
+
+    hi, lo = sorted((light(a), light(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _rgb(colour: int) -> tuple[int, int, int]:
+    return colour & 0xFF, (colour >> 8) & 0xFF, (colour >> 16) & 0xFF  # stored as blue, green, red bytes
+
+
+def text_colour(under: list) -> int:
+    """The colour to type a label in, given the colours (r, g, b) it lies on: the designers' blue
+    where that shows (a mean contrast of TEXT_CONTRAST or more), otherwise near-black or white,
+    whichever shows better."""
+    if not under:
+        return TEXT_COLOUR
+
+    def mean(colour):
+        return sum(contrast(_rgb(colour), u) for u in under) / len(under)
+
+    if mean(TEXT_COLOUR) >= TEXT_CONTRAST:
+        return TEXT_COLOUR
+    return max((TEXT_DARK, TEXT_LIGHT), key=mean)
+
+
+def colours_under(bbox, corners, mesh, pictures: dict) -> list:
+    """The colours of the sheet under a text box (x, y, w, h in the sheet's mm): at nine points
+    of it, the texture or the material colour of the triangle there, white where there is none.
+    corners = (m, 3, 2), each triangle on the sheet; pictures caches each texture as an array."""
+    import numpy as np
+
+    a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
+    den = (b[:, 1] - c[:, 1]) * (a[:, 0] - c[:, 0]) + (c[:, 0] - b[:, 0]) * (a[:, 1] - c[:, 1])
+    den = np.where(np.abs(den) < 1e-12, np.inf, den)
+    out = []
+    for fx in (0.15, 0.5, 0.85):
+        for fy in (0.15, 0.5, 0.85):
+            x, y = bbox[0] + fx * bbox[2], bbox[1] + fy * bbox[3]
+            w0 = ((b[:, 1] - c[:, 1]) * (x - c[:, 0]) + (c[:, 0] - b[:, 0]) * (y - c[:, 1])) / den
+            w1 = ((c[:, 1] - a[:, 1]) * (x - c[:, 0]) + (a[:, 0] - c[:, 0]) * (y - c[:, 1])) / den
+            hit = np.nonzero((w0 >= 0) & (w1 >= 0) & (w0 + w1 <= 1))[0]
+            if not len(hit):
+                out.append((255, 255, 255))
+                continue
+            i = int(hit[0])
+            m = int(mesh.mats[i])
+            tex = mesh.textures[m] if m < len(mesh.textures) else None
+            if tex is None:
+                col = mesh.colors[m] if m < len(mesh.colors) and mesh.colors[m] else (255, 255, 255)
+                out.append(tuple(int(v) for v in col[:3]))
+                continue
+            if m not in pictures:
+                pictures[m] = np.asarray(tex.convert("RGB"))
+            pic = pictures[m]
+            uv = np.asarray(mesh.uvs[i], float)
+            u, v = w0[i] * uv[0] + w1[i] * uv[1] + (1 - w0[i] - w1[i]) * uv[2]
+            px = pic[
+                int(np.floor(v * pic.shape[0])) % pic.shape[0], int(np.floor(u * pic.shape[1])) % pic.shape[1]
+            ]
+            out.append(tuple(int(t) for t in px))
+    return out
 
 
 def text_box(centre, lines: list[str], size: int = 10) -> dict:
@@ -408,7 +481,8 @@ def write(
     "lines": [...]}] are typed as they are, centred there: "Head goes here" where a limb joins a
     piece and the number of each line a thin sheet is glued along (NOTE_SIZE points). Each is kept
     NOTE_EDGE_MM inside the printable area of its own sheet, since Pepakura prints what reaches
-    over it on the next sheet.
+    over it on the next sheet. Every text box is typed in the designers' blue where that shows on
+    the colours under it, and in near-black or white where it would not (text_colour).
 
     Follows the format notes in dpethes/pdo-tools and what the designers' own files hold.
     """
@@ -603,6 +677,9 @@ def write(
             most = first[axis] + room[axis] - NOTE_EDGE_MM - t["bbox"][2 + axis]
             t["bbox"][axis] = float(max(first[axis] + NOTE_EDGE_MM, min(t["bbox"][axis], most)))
         texts.append(t)
+    pictures: dict = {}
+    for t in texts:  # each in a colour that shows on what it lies on: the piece's own colours there
+        t["colour"] = text_colour(colours_under(t["bbox"], corners, mesh, pictures))
     w.u32(len(texts))
     for t in texts:
         w.f64(*t["bbox"], t["line_spacing"])

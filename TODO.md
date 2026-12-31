@@ -11,8 +11,8 @@ eighteen game nets in `out/batch` are built on the current code, and their 36 Pe
   one hub, with slots; fan feathers are tapered toward the root. Its closure gap rose to 0.34 mm
   (limit 0.5), not traced.
 - **Curved sheets are not mirrored strips.** Gardevoir's dress is two fold-over pieces whose
-  sides are cut differently and glued rim to rim; the "fold over, glue back to back" wording on
-  them is not literally right. Chikorita's leaf is only partly caught.
+  sides are cut differently (now labelled "close the darts, glue back to back"). Chikorita's
+  leaf is only partly caught.
 - **Open edges after joining**: Chikorita (a neck bud and a pair each side of the neck), Ho-Oh's
   left wing root (8 open, 2 three-sheet), Zapdos (30). In the Pepakura file such tabs have no
   partner.
@@ -43,8 +43,10 @@ eighteen game nets in `out/batch` are built on the current code, and their 36 Pe
 - **Combs for small feathers** that do not touch (Ho-Oh's wings), and mirrored strips for curved
   sheets (needs the join to keep the two sides' triangles in step).
 - **Close the open edges** in the join's zip and fill steps.
-- **Build into a temporary folder** (`batch_generate.py --out DIR`) so the web page never shows a
-  half-written net; names saved while a build runs are not flagged as waiting afterwards.
+- **Check when the machine is free**: a real Stadium 2 and XD build through the server's new
+  temporary-folder route (`--out`), the swap with a browser on the page, cancel with real
+  Blender children; the new Pepakura label colours and "close darts" label opened in Pepakura;
+  a rebuild of `out/batch` for the new wording, rims and legend.
 - **Pokemon Stadium 1** models (needs a ROM) and XD effects (flames, particles).
 - **The generated-from-artwork route** (TRELLIS in ComfyUI) is on hold: the full run over the
   first 151 was not queued.

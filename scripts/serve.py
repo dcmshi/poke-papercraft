@@ -19,13 +19,18 @@ a time, the others waiting in a queue, its output in ROOT/out/research/build_<de
 That needs --blender, and a ROM (--rom, or out/roms/stadium2.z64) or disc image (--disc, or one
 under out/roms/xd/) of your own. A build can be cancelled; only builds started here can.
 
-A build writes into the net's folder as it goes, so before one starts the net that is there is
-copied to ROOT/out/serve_backup/<dex>_<rom|xd>, and put back if the build is cancelled or fails:
-a net on the page is always one whole build's. Each build is a process of its own.
+A build writes into a folder of its own, ROOT/out/serve_build/<server's process>_<build>/, and
+the net on the page is not touched while it runs. When it has finished, its folder takes the
+place of out/batch/<dex>/<rom|xd> in one step (the old one renamed aside, the new one renamed
+in), the typed names kept; a build that is cancelled or fails is only removed. So a net on the
+page is always one whole build's. Should the folder not be free to rename (Windows: a file of it
+is open), the old net is copied to ROOT/out/serve_backup/<dex>_<rom|xd>, the new files are copied
+over it, and the copy is put back if that goes wrong. Each build is a process of its own.
 
 It listens on 127.0.0.1 only and reads files only from ROOT/out, ROOT/archive/images and
-ROOT/site/sprites. It writes a build's log and output (through batch_generate.py), that copy, and
-out/batch/<dex>/<rom|xd>/parts.json with parts.built.json (the names the net there was made with). A POST must come from this server's own pages (the Origin
+ROOT/site/sprites. It writes a build's log and output (through batch_generate.py), those two
+folders, and out/batch/<dex>/<rom|xd>/parts.json with parts.built.json (the names the net there
+was made with: what parts.json said when its build started). A POST must come from this server's own pages (the Origin
 header) with a JSON body, and nothing typed in a page reaches a command line: a build is given a
 species number and a choice of game. Standard library only; the pages are scripts/web/.
 """
@@ -69,7 +74,9 @@ NAME_MOST = 40  # letters in a part's name
 TYPED = "parts.json"  # the names typed for a net's parts, read by the next build
 BUILT = "parts.built.json"  # the typed names the net in the folder was made with, kept when they change
 NAMES = (TYPED, BUILT)  # not a build's work: neither copied before a build nor put back after one
-BACKUP = "out/serve_backup"  # where a net waits while a build writes over it
+BACKUP = "out/serve_backup"  # where a net waits while a finished build is copied over it (the fallback)
+BUILD = "out/serve_build"  # where builds write: <this server's process number>_<build number> in it
+SWAP_TRIES = 8  # times a rename is tried, a quarter of a second apart, before the net is copied instead
 
 # the measures batch_generate.py's report puts in its table, in its order
 KEYS = [
@@ -190,6 +197,9 @@ class Site:
         self.root = root.resolve()
         self.batch = self.root / "out" / "batch"
         self.lock = threading.Lock()
+        self.names_lock = (
+            threading.RLock()
+        )  # held to write a net's typed names, and to put a new net in its place
         self._json: dict[Path, tuple[tuple[int, int], object]] = {}
         self._catalog: tuple[object, list[dict], dict[int, list[dict]]] | None = None
 
@@ -439,15 +449,19 @@ class Site:
 
     def names_built(self, folder: Path) -> dict[str, str] | None:
         """The typed names the net in a folder was made with, or None when that is not known.
-        parts.json itself while it is older than the net; after that the copy save_parts() kept."""
+        parts.built.json where it is newer than the net: a build started here writes what it read
+        (names saved while it ran are newer than that and older than the net), and save_parts()
+        keeps what it replaces. Without one, parts.json itself while it is older than the net."""
         made = stamp(folder / "compare.json")
         if made is None:
             return None
+        kept = stamp(folder / BUILT)
+        if kept and kept[0] > made[0]:
+            return typed_names(self.read_json(folder / BUILT))
         typed = stamp(folder / TYPED)
         if typed is None or typed[0] <= made[0]:
             return typed_names(self.read_json(folder / TYPED)) or {} if typed else {}
-        kept = stamp(folder / BUILT)
-        return typed_names(self.read_json(folder / BUILT)) if kept and kept[0] > made[0] else None
+        return None
 
     def names_waiting(self, folder: Path) -> bool:
         """Whether names typed for a net differ from the ones on its sheets: by what the files
@@ -640,6 +654,13 @@ def plain_name(text) -> str | None:
 
 
 def save_parts(site: Site, dex, game, names) -> dict:
+    """write_parts(), not while a finished build's folder is taking the net's place (the names
+    are carried across then, and a save in the middle of that would be lost)."""
+    with site.names_lock:
+        return write_parts(site, dex, game, names)
+
+
+def write_parts(site: Site, dex, game, names) -> dict:
     """Writes out/batch/<dex>/<rom|xd>/parts.json in the form join_parts.apply_part_names reads:
     one object, a part's automatic name (or its number) -> the name it should have. An entry with
     an empty name is left out. The folder must be there already: names are for a net that exists.
@@ -760,11 +781,11 @@ def keep_net(folder: Path, backup: Path):
     (backup / "owner").write_text(str(os.getpid()), "utf-8")
 
 
-def put_net_back(folder: Path, backup: Path, tries: int = 20):
-    """Makes folder what keep_net() copied: what a build added is taken out, the rest written
-    back with the times it had. The typed names stay as they are now. A file a stopped process
-    has not let go of yet is tried again for a few seconds."""
-    kept = tree_files(backup / "net")
+def copy_net_over(source: Path, folder: Path, tries: int = 20):
+    """Makes the files of folder those of source: what source has not is taken out, the rest
+    written with the times it has there. The typed names stay as they are in folder. A file that
+    is not let go of yet is tried again for a few seconds."""
+    kept = tree_files(source)
     for at in range(tries):
         try:
             for rel, path in tree_files(folder).items():
@@ -781,8 +802,100 @@ def put_net_back(folder: Path, backup: Path, tries: int = 20):
             time.sleep(0.25)
     for path in sorted((p for p in folder.rglob("*") if p.is_dir()), reverse=True):
         with contextlib.suppress(OSError):
-            path.rmdir()  # a folder the build made and nothing is left in
+            path.rmdir()  # a folder nothing is left in
+
+
+def put_net_back(folder: Path, backup: Path, tries: int = 20):
+    """Makes folder what keep_net() copied, and drops the copy."""
+    copy_net_over(backup / "net", folder, tries)
     shutil.rmtree(backup, ignore_errors=True)
+
+
+def rename(source: Path, target: Path):
+    """os.rename, by a name of its own so that the tests can make it fail."""
+    os.rename(source, target)
+
+
+def rename_patiently(source: Path, target: Path, tries: int):
+    for at in range(tries):
+        try:
+            return rename(source, target)
+        except OSError:
+            if at == tries - 1:
+                raise
+            time.sleep(0.25)
+
+
+def swap_net(new: Path, folder: Path, aside: Path, tries: int | None = None):
+    """Puts the folder new in folder's place: folder is renamed to aside, new renamed in. Both
+    are on one disc, so each is one step and a page never sees half of either. Windows will not
+    rename a folder while a file in it is open (a PDF being sent, say), so each is tried a few
+    times; OSError when it still cannot be done, with folder as it was."""
+    tries = tries or SWAP_TRIES
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    was_there = folder.exists()
+    if was_there:
+        aside.parent.mkdir(parents=True, exist_ok=True)
+        rename_patiently(folder, aside, tries)
+    try:
+        rename_patiently(new, folder, tries)
+    except OSError:
+        if was_there:
+            with contextlib.suppress(OSError):
+                rename_patiently(aside, folder, tries)
+        raise
+
+
+def remove_tree(folder: Path, tries: int = 20) -> bool:
+    """Removes a folder and all in it; a file a stopped process has not let go of yet is tried
+    again for a few seconds. Whether it is gone."""
+    for _ in range(tries):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def write_built(folder: Path, names: dict):
+    """Writes parts.built.json, the typed names the net in folder was made with, newer than the net."""
+    path = folder / BUILT
+    path.write_text(json.dumps(names, indent=1, ensure_ascii=False) + "\n", "utf-8")
+    made, at = stamp(folder / "compare.json"), stamp(path)
+    if made and at and at[0] <= made[0]:  # a clock too coarse to tell them apart
+        os.utime(path, ns=(made[0] + 1_000_000, made[0] + 1_000_000))
+
+
+def clean_left_over_builds(root: Path, own_pid: int | None = None) -> list[str]:
+    """Removes the folders builds were writing to when their server was killed. One whose server
+    still runs (another one over the same folder) is left alone. A server killed in the instant
+    between the two renames of swap_net() left the old net inside its build's folder and nothing
+    in its place: that net is moved back first. Returns the nets moved back."""
+    done = []
+    try:
+        builds = sorted(p for p in (root / BUILD).iterdir() if p.is_dir())
+    except OSError:
+        return done
+    for build in builds:
+        m = re.fullmatch(r"(\d+)_\d+", build.name)
+        if not m or (int(m.group(1)) != (own_pid or os.getpid()) and alive(int(m.group(1)))):
+            continue
+        for aside in sorted(build.glob("old/*/*")):
+            folder = root / "out" / "batch" / aside.parent.name / aside.name
+            if (
+                aside.is_dir()
+                and re.fullmatch(r"\d{3,4}", aside.parent.name)
+                and aside.name in GAMES.values()
+                and not folder.exists()
+            ):
+                with contextlib.suppress(OSError):
+                    folder.parent.mkdir(parents=True, exist_ok=True)
+                    rename(aside, folder)
+                    done.append(folder.relative_to(root).as_posix())
+        remove_tree(build, tries=2)
+    with contextlib.suppress(OSError):
+        (root / BUILD).rmdir()
+    return done
 
 
 def put_back_left_over(root: Path, own_pid: int | None = None) -> list[str]:
@@ -816,12 +929,14 @@ def put_back_left_over(root: Path, own_pid: int | None = None) -> list[str]:
 class Builder:
     """Builds nets one at a time by running batch_generate.py as a child process.
 
-    A build writes into the net's folder file by file and compare.json last. So that a build
-    that is cancelled or fails does not leave half of a new net among the files of the old one,
-    the folder is copied aside first and put back unless the build finishes (keep_net).
+    A build writes file by file and compare.json last. So that the page never shows half of a
+    net, and a build that is cancelled or fails leaves the net that is there alone, a build is
+    given a folder of its own (job["out"], under out/serve_build) in place of out/batch, and its
+    <dex>/<rom|xd> there is put in the net's place once it is whole (install).
 
     A job is a species number, a game and whether to add Letter pages: nothing else, so nothing a
-    page sends is ever part of a command. commands(job, tools) can be replaced (the tests do).
+    page sends is ever part of a command. commands(job, tools) can be replaced (the tests do); the
+    first command makes the net under job["out"], the rest run once that net is in place.
     """
 
     def __init__(self, site: Site, rom: Path | None = None, disc: Path | None = None, blender: str | None = None,
@@ -840,7 +955,9 @@ class Builder:
         self.ids = itertools.count(1)
         self.closed = False
         self.on_change: Callable[[], None] = lambda: None
-        self.restored = put_back_left_over(site.root, own_pid)  # from a server that was killed mid-build
+        self.pid = own_pid or os.getpid()
+        # what a server that was killed in the middle of a build left behind
+        self.restored = put_back_left_over(site.root, own_pid) + clean_left_over_builds(site.root, own_pid)
         self.thread = threading.Thread(target=self.work, daemon=True, name="builder")
         self.thread.start()
 
@@ -875,13 +992,15 @@ class Builder:
         return out
 
     def default_commands(self, job: dict, tools: dict) -> list[list[str]]:
-        """The net, then the written report. The same interpreter this server runs in (uv's); a
-        process for each, so one species' build cannot run into what another left behind. Should
-        one die inside compiled code (numpy, Pillow), faulthandler writes where to the log."""
+        """The net, written under job["out"], then (the net in its place) the written report. The
+        same interpreter this server runs in (uv's); a process for each, so one species' build
+        cannot run into what another left behind. Should one die inside compiled code (numpy,
+        Pillow), faulthandler writes where to the log."""
         script = str(Path(__file__).resolve().parent / "batch_generate.py")
         base = [sys.executable, "-I", "-X", "faulthandler", script]
         image = ["--rom", str(tools["rom"])] if job["game"] == "stadium" else ["--disc", str(tools["disc"])]
-        rom = [*base, "rom", str(self.site.root), "--dex", str(job["dex"]), *image, "--blender", str(tools["blender"])]  # fmt: skip
+        rom = [*base, "rom", str(self.site.root), "--dex", str(job["dex"]), *image, "--blender", str(tools["blender"]),
+               "--out", str(job["out"])]  # fmt: skip
         return [rom + (["--letter"] if job["letter"] else []), [*base, "report", str(self.site.root)]]
 
     # ---- asking
@@ -911,9 +1030,11 @@ class Builder:
                 )
             if len(self.jobs) >= QUEUE_MOST:
                 raise Refused(HTTPStatus.CONFLICT, f"{QUEUE_MOST} builds are waiting already")
-            job = {"id": next(self.ids), "dex": dex, "name": row["name"], "game": game, "letter": letter,
+            number_ = next(self.ids)
+            job = {"id": number_, "dex": dex, "name": row["name"], "game": game, "letter": letter,
                    "state": "waiting", "step": "", "queued": time.time(), "started": None, "ended": None,
-                   "log": f"research/build_{dex:03d}_{game}.log", "note": "", "cancel": False}  # fmt: skip
+                   "log": f"research/build_{dex:03d}_{game}.log", "note": "", "cancel": False,
+                   "out": str(self.site.root / BUILD / f"{self.pid}_{number_}")}  # fmt: skip
             self.jobs.append(job)
             self.lock.notify_all()
         self.on_change()
@@ -936,7 +1057,7 @@ class Builder:
         return self.public(job)
 
     def public(self, job: dict) -> dict:
-        return {k: v for k, v in job.items() if k != "cancel"}
+        return {k: v for k, v in job.items() if k not in ("cancel", "out", "names", "installed")}
 
     def state(self) -> dict:
         with self.lock:
@@ -986,47 +1107,117 @@ class Builder:
             self.on_change()
 
     def run(self, job: dict) -> tuple[str, str]:
-        """A build from start to end: the net that is there is copied aside, the commands run,
-        and unless they all finished the net is put back as it was."""
-        folder = self.site.batch / f"{job['dex']:03d}" / GAMES[job["game"]]
-        backup = self.site.root / BACKUP / f"{job['dex']:03d}_{GAMES[job['game']]}"
+        """A build from start to end: a folder of its own to write to, with the typed names as
+        they are now for it to read; the commands; and the folder removed again, whatever happened."""
+        sub = f"{job['dex']:03d}/{GAMES[job['game']]}"
+        folder = self.site.batch / sub
+        temp = Path(job["out"])
         path = self.site.root / "out" / job["log"]
         path.parent.mkdir(parents=True, exist_ok=True)
-        was_there = folder.is_dir()
-        had_net = (folder / "compare.json").is_file()
-        if had_net:
-            try:
-                keep_net(folder, backup)
-            except OSError as e:
-                shutil.rmtree(backup, ignore_errors=True)
-                path.write_text(f"could not copy the net aside before building ({e})\n", "utf-8")
-                return "failed", f"could not copy the net aside before building: {e}"
-        state, note = self.make(job, path)
-        if state == "done":
-            shutil.rmtree(backup, ignore_errors=True)
-            with contextlib.suppress(OSError):
-                backup.parent.rmdir()  # no copy is kept once nothing is being built
-            return state, note
-        said = ""
         try:
-            if had_net:
-                put_net_back(folder, backup)
-                said = "the net that was there is back as it was"
-            elif not was_there and folder.is_dir():  # a first build: what it left is no net
-                shutil.rmtree(folder, ignore_errors=True)
-                said = "the files it had written were removed"
+            remove_tree(temp, tries=2)
+            (temp / sub).mkdir(parents=True)
+            with self.site.names_lock:  # the names this build will read: it reads them from its own folder
+                typed = self.site.read_json(folder / TYPED)
+                if (folder / TYPED).is_file():
+                    shutil.copy2(folder / TYPED, temp / sub / TYPED)
+            job["names"] = typed if isinstance(typed, dict) else {}
         except OSError as e:
-            said = f"THE NET COULD NOT BE PUT BACK ({e}); it is in {backup.relative_to(self.site.root).as_posix()}/net"
+            remove_tree(temp, tries=2)
+            path.write_text(f"could not make a folder to build in ({e})\n", "utf-8")
+            return "failed", f"could not make a folder to build in: {e}"
+        try:
+            state, note = self.make(job, path)
+        finally:
+            said = (
+                ""
+                if remove_tree(temp)
+                else f"{temp.relative_to(self.site.root).as_posix()} could not be removed"
+            )
+            with contextlib.suppress(OSError):
+                temp.parent.rmdir()  # nothing is kept once nothing is being built
+        if state != "done":
+            if job.get("installed"):
+                kept = "the new net is in place all the same"
+            else:
+                kept = "the net that was there was not touched" if (folder / "compare.json").is_file() else ""
+            said = "; ".join(s for s in (kept, said) if s)
         if said:
             with contextlib.suppress(OSError), path.open("ab") as log:
                 log.write(f"[{time.strftime('%H:%M:%S')}] {said}\n".encode())
             note = f"{note}; {said}"
-        with contextlib.suppress(OSError):
-            backup.parent.rmdir()
         return state, note
 
+    def install(self, job: dict, say: Callable[[str], None]) -> str:
+        """Puts the net a build finished in its own folder in the place of the one on the page:
+        by two renames, or, when Windows will not rename (a file of the old net is open), by
+        copying over it with the old net kept aside until that is done. The names typed for the
+        parts stay as they are now, and the names this build read become parts.built.json.
+        Returns what went wrong ("" when nothing did; the net on the page is then the new one)."""
+        sub = f"{job['dex']:03d}/{GAMES[job['game']]}"
+        folder, temp = self.site.batch / sub, Path(job["out"])
+        new, aside = temp / sub, temp / "old" / sub
+        backup = self.site.root / BACKUP / sub.replace("/", "_")
+        if not (new / "compare.json").is_file():
+            return "the build ended without a net (it wrote no compare.json)"
+        with self.site.names_lock:
+            try:
+                (new / TYPED).unlink(missing_ok=True)
+                if (folder / TYPED).is_file():
+                    shutil.copy2(folder / TYPED, new / TYPED)
+                write_built(new, job.get("names") or {})
+            except OSError as e:
+                return f"could not write the part names beside the new net ({e})"
+            try:
+                swap_net(new, folder, aside)
+            except OSError as e:
+                say(f"the new net could not be renamed into place ({e}): a file of the net there is probably "
+                    "open. Copying the new files over it instead; the net there is kept in "
+                    f"{backup.relative_to(self.site.root).as_posix()} until that is done")  # fmt: skip
+                had_net = False
+                try:
+                    if not folder.exists() and aside.is_dir():  # renamed aside, and would not go back
+                        shutil.copytree(aside, folder)
+                    had_net = folder.is_dir()
+                    if had_net:
+                        keep_net(folder, backup)
+                    copy_net_over(new, folder)
+                    write_built(folder, job.get("names") or {})
+                except OSError as e2:
+                    try:
+                        if had_net and (backup / "owner").is_file():
+                            put_net_back(folder, backup)
+                            return f"the new net could not be copied into place ({e2}); the net that was there is back as it was"
+                        if not had_net:
+                            shutil.rmtree(folder, ignore_errors=True)
+                    except OSError as e3:
+                        return (f"THE NET COULD NOT BE PUT BACK ({e3}); it is in "
+                                f"{backup.relative_to(self.site.root).as_posix()}/net")  # fmt: skip
+                    finally:
+                        with contextlib.suppress(OSError):
+                            backup.parent.rmdir()  # only when nothing is left in it
+                    return f"the new net could not be copied into place ({e2})"
+                shutil.rmtree(backup, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    backup.parent.rmdir()
+                say("the new net is in place (copied)")
+            else:
+                say("the new net is in place")
+        job["installed"] = True
+        # the designer's net, made beside ours the first time a species with one is built
+        theirs = temp / f"{job['dex']:03d}" / "designer"
+        target = folder.parent / "designer"
+        if (theirs / "model_viewer.html").is_file() and not (target / "model_viewer.html").is_file():
+            try:
+                shutil.rmtree(target, ignore_errors=True)
+                shutil.copytree(theirs, target)
+            except OSError as e:
+                say(f"the designer's net could not be put beside it ({e})")
+        return ""
+
     def make(self, job: dict, path: Path) -> tuple[str, str]:
-        """Runs a job's commands, their output into its log. (how it ended, a sentence about it)"""
+        """Runs a job's commands, their output into its log; after the first, the net it made is
+        put in place (install). (how it ended, a sentence about it)"""
         tools = self.tools()
         commands = self.commands(job, tools)
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
@@ -1067,6 +1258,11 @@ class Builder:
                     how = f"crashed (Windows exception 0x{code & 0xFFFFFFFF:08X})" if code & 0xC0000000 == 0xC0000000 else f"ended with code {code}"  # fmt: skip
                     say(f"failed: {step} {how}")
                     return "failed", f"{step} {how}; the log says why"
+                if at == 0:
+                    wrong = self.install(job, say)
+                    if wrong:
+                        say(f"failed: {wrong}")
+                        return "failed", wrong
             took = time.time() - (job["started"] or time.time())
             say(f"done in {took:.0f} s")
             return "done", f"took {took:.0f} s"
@@ -1081,7 +1277,7 @@ class Builder:
         if process is not None:
             stop_tree(process)
         if threading.current_thread() is not self.thread:
-            self.thread.join(20)  # the net a stopped build was writing over is being put back
+            self.thread.join(20)  # the folder a stopped build was writing to is being removed
 
 
 def byte_range(header: str, size: int) -> tuple[int, int] | str | None:
