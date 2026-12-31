@@ -288,6 +288,7 @@ disc is in this repository.
     # run each out/batch/<dex>/graph_api.json in ComfyUI
     uv run python -I scripts/batch_generate.py post . --dex 1 4 7 --comfy-output <ComfyUI>/output --blender blender
     uv run python -I scripts/batch_generate.py rom . --dex 1 4 7 --rom stadium2.z64 --blender blender   # optional
+    uv run python -I scripts/batch_generate.py rom . --dex 258 --disc XD.iso --name pkx_mizugorou --blender blender   # or from XD
     uv run python -I scripts/batch_generate.py idle . --dex 1 4 7 --rom stadium2.z64 --disc XD.iso --name pkx_achamo   # optional
     uv run python -I scripts/batch_generate.py report .
 

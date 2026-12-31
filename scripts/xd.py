@@ -406,6 +406,7 @@ class Model:
             raise ValueError("the model has no scene")
         self.set = sets[0]
         self.joints: list[dict] = []
+        self.rgba: dict[int, np.ndarray] = {}  # texture slot -> its picture with see-through texels kept
         self.at: dict[int, int] = {}  # joint offset -> its number
         self._walk(dat.ptr(self.set), -1)
 
@@ -666,13 +667,15 @@ class Model:
                     mats.append(slot)
         if not faces:
             raise ValueError("the model has no visible triangles")
-        uvs, mats, textures = np.array(uvs), np.array(mats), list(textures)
+        faces, uvs, mats, textures, colors = np.array(faces), np.array(uvs), np.array(mats), list(textures), list(colors)  # fmt: skip
+        keep = lay_decals(np.array(pos)[faces], uvs, mats, textures, colors, self.rgba)
+        faces, uvs, mats = faces[keep], uvs[keep], mats[keep]
         for slot, axes in held.items():
             if (mats == slot).any():
                 textures[slot], uvs[mats == slot] = stadium.hold_edges(
                     textures[slot], uvs[mats == slot], axes
                 )
-        return uf.Mesh(np.array(pos), np.array(faces), uvs, mats, textures, list(colors))
+        return uf.Mesh(np.array(pos), faces, uvs, mats, textures, colors)
 
     def _material(self, mobj, slots, textures, colors, held):
         """(texture slot, scale and shift for its texture coordinates) for a material, adding it if new."""
@@ -700,17 +703,76 @@ class Model:
         pal = None
         if tlut is not None and dat.ptr(tlut) is not None:
             pal = _palette(dat.d, dat.ptr(tlut), dat.u32(tlut + 4), dat.u16(tlut + 0xC))
-        img = stadium.opaque(decode_gx(dat.d, dat.ptr(image) or 0, w, h, fmt, pal))
+        img = decode_gx(dat.d, dat.ptr(image) or 0, w, h, fmt, pal)
         wrap = (dat.u32(tobj + 0x34), dat.u32(tobj + 0x38))
         for axis, mode in ((1, wrap[0]), (0, wrap[1])):
             if mode == 2:  # mirrored: the mirror image beside it, sampled half as fast
                 img = np.concatenate([img, np.flip(img, axis)], axis)
                 scale[1 - axis] *= 0.5
+        self.rgba[slots[key]] = img
+        img = stadium.opaque(img)
         if 0 in wrap:
             held[slots[key]] = (wrap[0] == 0, wrap[1] == 0)
         textures.append(Image.fromarray(img[..., :3].copy()))
         colors.append(tuple(int(c) for c in img[..., :3].reshape(-1, 3).mean(0)))
         return slots[key], scale, shift
+
+
+def lay_decals(corners, uvs, mats, textures: list, colors: list, rgba: dict, finer: int = 2) -> np.ndarray:
+    """Fold each decal into the face under it; returns which faces to keep.
+
+    The games draw eyes and markings as a second face on top of another, with a picture that is
+    see-through around the marking. On paper there is one layer, so the decal's picture gets the
+    picture underneath wherever it is see-through (in textures and colors, at `finer` times its
+    resolution), and the face underneath goes. corners: (faces, 3, 3) positions.
+    """
+    keep = np.ones(len(corners), bool)
+    tol = max(float(np.ptp(corners.reshape(-1, 3), axis=0).max()), 1e-9) / 1e5
+    first: dict[tuple, tuple[int, int]] = {}
+    done: dict[int, np.ndarray] = {}
+    for i, tri in enumerate(np.round(corners / tol).astype(np.int64).tolist()):
+        tri = [tuple(c) for c in tri]
+        turn = tri.index(min(tri))  # the same corner first, the winding kept
+        key = tuple(tri[turn:] + tri[:turn])
+        slot = int(mats[i])
+        if key not in first or slot not in rgba or not (rgba[slot][..., 3] == 0).any():
+            first.setdefault(key, (i, turn))
+            continue
+        under, turn_under = first[key]
+        base = rgba.get(int(mats[under]))
+        if slot not in done:
+            done[slot] = np.repeat(np.repeat(rgba[slot], finer, 0), finer, 1)
+        img = done[slot]
+        h, w = img.shape[:2]
+        a = np.roll(uvs[i], -turn, 0) * (w, h)  # decal corners in its texels, matched to the face under
+        b = np.roll(uvs[under], -turn_under, 0)
+        x0, y0 = np.clip(np.floor(a.min(0)).astype(int), 0, (w - 1, h - 1))
+        x1, y1 = np.clip(np.ceil(a.max(0)).astype(int), 0, (w - 1, h - 1))
+        xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        d = (a[1, 1] - a[2, 1]) * (a[0, 0] - a[2, 0]) + (a[2, 0] - a[1, 0]) * (a[0, 1] - a[2, 1])
+        if abs(d) > 1e-9:
+            w0 = ((a[1, 1] - a[2, 1]) * (xs - a[2, 0]) + (a[2, 0] - a[1, 0]) * (ys - a[2, 1])) / d
+            w1 = ((a[2, 1] - a[0, 1]) * (xs - a[2, 0]) + (a[0, 0] - a[2, 0]) * (ys - a[2, 1])) / d
+            w2 = 1 - w0 - w1
+            part = img[y0 : y1 + 1, x0 : x1 + 1]
+            fill = (np.minimum(np.minimum(w0, w1), w2) > -0.05) & (part[..., 3] == 0)
+            if base is None:
+                colour = np.array([*colors[int(mats[under])][:3], 255], np.uint8)
+                part[fill] = colour
+            else:
+                at = w0[..., None] * b[0] + w1[..., None] * b[1] + w2[..., None] * b[2]
+                bh, bw = base.shape[:2]
+                got = base[
+                    np.mod((at[..., 1] * bh).astype(int), bh), np.mod((at[..., 0] * bw).astype(int), bw)
+                ]
+                fill &= got[..., 3] > 0
+                part[fill] = got[fill]
+        keep[under] = False
+    for slot, img in done.items():
+        img = stadium.opaque(img)
+        textures[slot] = Image.fromarray(img[..., :3].copy())
+        colors[slot] = tuple(int(c) for c in img[..., :3].reshape(-1, 3).mean(0))
+    return keep
 
 
 def pick_clip(clips: list[dict], want: str | int | None) -> dict | None:

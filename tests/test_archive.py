@@ -518,3 +518,23 @@ def test_idle_frames_are_thinned_to_fit():
     assert bg.idle_frames(40) == (list(range(0, 40, 2)), 67)
     frames, ms = bg.idle_frames(300)
     assert len(frames) == 60 and ms == 167
+
+
+def test_a_decal_is_folded_into_the_face_under_it():
+    import numpy as np
+
+    import xd
+
+    tri = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
+    corners = np.array([tri, tri[[1, 2, 0]], tri + 5])  # a face, a decal on it (corners turned), one apart
+    uv = np.array([[0, 0], [1, 0], [0, 1]], float)
+    uvs = np.array([uv, uv[[1, 2, 0]], uv])
+    under = np.full((4, 4, 4), (0, 200, 0, 255), np.uint8)
+    decal = np.zeros((4, 4, 4), np.uint8)
+    decal[0, 0] = (255, 255, 0, 255)  # one solid texel, the rest see-through
+    textures, colors = [None, None], [(0, 200, 0), (255, 255, 0)]
+    keep = xd.lay_decals(corners, uvs, np.array([0, 1, 0]), textures, colors, {0: under, 1: decal})
+    assert keep.tolist() == [False, True, True]  # the face under the decal goes
+    got = np.asarray(textures[1])
+    assert got.shape == (8, 8, 3) and tuple(got[0, 0]) == (255, 255, 0)  # the marking stays
+    assert tuple(got[2, 4]) == (0, 200, 0)  # and what was under shows through the rest

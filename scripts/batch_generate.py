@@ -9,6 +9,8 @@
     uv run python -I scripts/batch_generate.py repaint ROOT --dex 1 4 7 --comfy-output DIR
     uv run python -I scripts/batch_generate.py rom ROOT --dex 1 4 7 --rom stadium2.z64 --blender EXE
     (the game's own model of each species instead: read from a ROM image you own, parts joined, unfolded)
+    uv run python -I scripts/batch_generate.py rom ROOT --dex 258 --disc XD.iso --name pkx_mizugorou --blender EXE
+    (the same from a Pokémon XD disc image: one archive name per Pokédex number)
     uv run python -I scripts/batch_generate.py idle ROOT --dex 1 4 7 --rom stadium2.z64 --disc XD.iso --name pkx_achamo
     (each species' idle animation as a picture that plays; --dex are read from the ROM, --name from the XD disc)
     uv run python -I scripts/batch_generate.py report ROOT
@@ -354,22 +356,49 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
         finish(root, d, folder, designers.get(d), info)
 
 
-def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str, pose=None, frame=None):
-    """The game's own model of each species, read from a Stadium 2 ROM image, unfolded and measured."""
+def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, pose=None, frame=None,
+             disc_path: Path | None = None, names: tuple = ()):  # fmt: skip
+    """The game's own model of each species, unfolded and measured against the designer's.
+
+    Read from a Stadium 2 ROM image, or from an XD disc image: then names are the archives, one per
+    --dex in the same order (XD numbers its species its own way), posed from the idle unless told.
+    """
     import eval_unfold as ev
     import join_parts
     import project_view as pv
     import stadium
     import unfold as uf
 
-    rom = rom_path.read_bytes()
-    for d in dex:
+    rows = designer_rows(root)
+    if disc_path:
+        import gamecube
+        import xd
+
+        disc = gamecube.Disc(disc_path)
+        if len(names) != len(dex):
+            raise SystemExit("with --disc, give one --name for each --dex")
+    else:
+        if rom_path is None:
+            raise SystemExit("give --rom or --disc")
+        rom = rom_path.read_bytes()
+    for at, d in enumerate(dex):
         folder = root / "out" / "batch" / f"{d:03d}"
-        mesh, joined = join_parts.join(stadium.load(rom, d, pose, frame).mesh(), blender)
-        mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
         (folder / "rom").mkdir(parents=True, exist_ok=True)
-        stadium.pose_sheet(rom, d).save(folder / "rom" / "poses.png")
-        idle(root, [d], rom_path, None, [])
+        if disc_path:
+            model = xd.load(disc, names[at] + ".fsys")
+            clip = xd.pick_clip(model.clips(), "idle" if pose is None else pose)
+            source = model.mesh(model.pose(clip, frame or 0) if clip else None)
+            shown = f"{clip['number']}, frame {frame or 0}" if clip else "as stored"
+            frames, ms = idle_frames(clip["frames"]) if clip else ([], 0)
+            if clip and frames:
+                pv.animation([model.mesh(model.pose(clip, f)) for f in frames], folder / "rom" / "idle.webp", ms)  # fmt: skip
+        else:
+            source = stadium.load(rom, d, pose, frame).mesh()
+            shown = "as stored" if pose is None else f"{pose}, frame {frame or 0}"
+            stadium.pose_sheet(rom, d).save(folder / "rom" / "poses.png")
+            idle(root, [d], rom_path, None, [])
+        mesh, joined = join_parts.join(source, blender)
+        mesh.scale = 110.0 / float(np.ptp(mesh.verts[:, 1]))
         pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
         page = uf.PAGES["a4"]
         stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
@@ -377,13 +406,27 @@ def from_rom(root: Path, dex: list[int], rom_path: Path, blender: str, pose=None
         result = {
             "triangles": joined["triangles as modelled"],
             "joined": joined,
-            "pose": "as stored" if pose is None else f"{pose}, frame {frame or 0}",
+            "pose": shown,
+            "game": f"Pokémon XD ({names[at]})" if disc_path else "Pokémon Stadium 2",
             "pages": stats["pages"],
             "metrics": ev.net_metrics(mesh, *net, tabs=True),
         }
+        if d in rows:
+            row = rows[d]
+            dmesh = designer_mesh(root, row)
+            dpage = tuple(row["page_size"])
+            dnet = uf.unfold(dmesh, (dpage[0] - 30, dpage[1] - 30), 10**9, True)
+            result["designer"] = ev.net_metrics(dmesh, *dnet)
+            result["designer_model"] = {k: row[k] for k in ("title", "triangles", "pages")}
+            if not (folder / "designer" / "model_viewer.html").exists():
+                uf.run(dmesh, folder / "designer", "model", dpage, 10.0, 10**9, 5.0, 100, True)
         (folder / "rom" / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
         print(d, "from the ROM:", len(mesh.faces), "triangles,", stats["pieces"], "pieces,", stats["pages"], "pages, gap",
               stats["closure_gap_mm"])  # fmt: skip
+
+
+KEYS = ["pieces", "tri per piece (median)", "cuts closing a piece on itself %", "closure gap mm (simulated assembly)",
+        "build: largest plug (edges)", "cut rate at 60-180 deg %", "cut rate at 0-10 deg %"]  # fmt: skip
 
 
 def idle_frames(count: int, most: int = 60) -> tuple[list[int], int]:
@@ -444,27 +487,45 @@ def rom_block(base: Path, d: str) -> list[str]:
         return []
     rom = json.loads((base / d / "rom" / "compare.json").read_text("utf-8"))
     m = rom["metrics"]
-    return [f"<h3>The game's own model, read from the ROM</h3><div><img src='{d}/rom/sheet.png' "
-                f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
-                + (f"<div><img src='{d}/rom/idle.webp' style='height:300px'></div><p>its idle animation, as the game "
-                   f"plays it.{poses_link(base, 'poses', d)}</p>" if (base / d / "rom" / "idle.webp").exists() else "")
-                + (f"<div><img src='{d}/rom/poses.png' style='height:auto;max-width:900px'></div><p>frames of "
-                   f"its idle animation; the model above is posed: {rom.get('pose', 'as stored')}</p>"
-                   if (base / d / "rom" / "poses.png").exists() else "") +
-                f"<p>{rom['joined']['parts before']} parts joined into one surface ({rom['joined']['hidden triangles dropped']} "
-                f"hidden fragments dropped, {rom['joined']['holes filled']} gaps closed). "
-                f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
-                f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
-                f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
-                f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>"]  # fmt: skip
+    against = []
+    if "designer" in rom and not (base / d / "compare.json").exists():  # else the generated section shows it
+        dm = rom["designer_model"]
+        rows = "".join(
+            f"<tr><th>{k}</th><td>{rom['designer'][k]:.2f}</td><td>{m[k]:.2f}</td></tr>" for k in KEYS
+        )
+        against = [f"<h3>Against the designer's: {dm['title']}</h3><iframe src='{d}/designer/model_viewer.html'></iframe>"
+                   f"<table><tr><th></th><th>designer</th><th>game model</th></tr><tr><th>triangles</th><td>{dm['triangles']}</td>"
+                   f"<td>{rom['triangles']}</td></tr><tr><th>pages</th><td>{dm['pages']}</td><td>{rom['pages']}</td></tr>{rows}</table>"]  # fmt: skip
+    return [
+        f"<h3>The game's own model, read from {rom.get('game', 'the ROM')}</h3><div><img src='{d}/rom/sheet.png' "
+        f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
+        + (
+            f"<div><img src='{d}/rom/idle.webp' style='height:300px'></div><p>its idle animation, as the game "
+            f"plays it.{poses_link(base, 'poses', d)}</p>"
+            if (base / d / "rom" / "idle.webp").exists()
+            else ""
+        )
+        + (
+            f"<div><img src='{d}/rom/poses.png' style='height:auto;max-width:900px'></div><p>frames of "
+            f"its idle animation; the model above is posed: {rom.get('pose', 'as stored')}</p>"
+            if (base / d / "rom" / "poses.png").exists()
+            else ""
+        )
+        + f"<p>{rom['joined']['parts before']} parts joined into one surface ({rom['joined']['hidden triangles dropped']} "
+        f"hidden fragments dropped, {rom['joined']['holes filled']} gaps closed). "
+        f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
+        f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
+        f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
+        f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_instructions.txt'>instructions</a></p>",  # fmt: skip
+        *against,
+    ]
 
 
 def report(root: Path):
     base = root / "out" / "batch"
     every = [json.loads(p.read_text("utf-8")) for p in sorted(base.glob("*/compare.json"))]
     rows = [r for r in every if "failed" not in r]
-    keys = ["pieces", "tri per piece (median)", "cuts closing a piece on itself %", "closure gap mm (simulated assembly)",
-            "build: largest plug (edges)", "cut rate at 60-180 deg %", "cut rate at 0-10 deg %"]  # fmt: skip
+    keys = KEYS
     html = ["<!doctype html><meta charset='utf-8'><title>Generated against designer</title>",
             "<style>body{font:14px system-ui;margin:20px}td,th{padding:4px 10px;text-align:right}"
             "iframe{width:420px;height:330px;border:1px solid #ccc}img{height:150px}h2{margin-top:36px}</style>",
@@ -552,8 +613,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", choices=["prepare", "post", "guide", "repaint", "rom", "idle", "report"])
     ap.add_argument("--rom", type=Path, help="a Pokémon Stadium 2 ROM image you own (for the rom step)")
-    ap.add_argument("--disc", type=Path, help="a Pokémon XD disc image you own (for the idle step)")
-    ap.add_argument("--name", nargs="+", default=[], help="idle step, XD: archive names such as pkx_gangar")
+    ap.add_argument("--disc", type=Path, help="a Pokémon XD disc image you own (rom and idle steps)")
+    ap.add_argument(
+        "--name", nargs="+", default=[], help="XD archive names such as pkx_gangar (rom step: one per --dex)"
+    )
     ap.add_argument("root", type=Path)
     ap.add_argument("--dex", type=int, nargs="+", default=[])
     ap.add_argument("--comfy-input", type=Path)
@@ -573,8 +636,9 @@ def main():
         guide(root, a.dex, a.comfy_input)
     elif a.step == "rom":
         from_rom(
-            root, a.dex, a.rom, a.blender, int(a.pose) if a.pose and a.pose.isdigit() else a.pose, a.frame
-        )
+            root, a.dex, a.rom, a.blender, int(a.pose) if a.pose and a.pose.isdigit() else a.pose, a.frame,
+            a.disc, tuple(a.name),
+        )  # fmt: skip
     elif a.step == "idle":
         idle(root, a.dex, a.rom, a.disc, a.name)
     elif a.step == "repaint":
