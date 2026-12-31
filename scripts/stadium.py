@@ -179,7 +179,7 @@ def decode_texture(
             base = tlut + (bank * 32 if siz == 0 else 0)
             p = np.frombuffer(d[base : base + entries * 2].ljust(entries * 2, b"\0"), np.uint8).reshape(-1, 2)
             pal = rgba5551(p.astype(np.uint32) @ np.array([256, 1], np.uint32))
-        out = pal[(nibbles() if siz == 0 else raw[:n]) % entries]
+        out = pal[nibbles() if siz == 0 else raw[:n]]  # 4 or 8 bits: never past the palette
     elif fmt == 3:
         if siz == 2:
             lum, a = raw[: n * 2 : 2], raw[1 : n * 2 : 2]
