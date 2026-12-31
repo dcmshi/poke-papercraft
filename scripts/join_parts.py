@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -482,8 +483,9 @@ SHEET_MM = 1.8  # a part thinner than this from front to back is a sheet of pape
 SHEET_SIDE_DEG = 60.0  # one side of a sheet runs on across folds flatter than this
 SHEET_MIN_MM2 = 100.0  # a side smaller than this is too small to fold over
 # How flat a side must be to fold over: the length of its triangles' summed normals over its area
-# (1 = flat; a half pipe is 0.64, a skirt round the legs near 0). A dress stays part of the surface.
-SHEET_FLAT = 0.8
+# (1 = flat; a half pipe is 0.64, a skirt round the legs near 0). A panel of a dress (0.70 and 0.74 on
+# Gardevoir) is a sheet: its two sides are each cut and closed to their curve, then glued rim to rim.
+SHEET_FLAT = 0.65
 
 
 def flatness(verts: np.ndarray, faces: np.ndarray) -> float:
@@ -699,6 +701,7 @@ def thin_sheets(mesh: uf.Mesh, thick_mm: float = SHEET_MM, min_mm2: float = SHEE
     return out
 
 
+ROOT_MIN_MM = 4.0  # a card is glued on by the edges this long where it meets the body, or by its longest
 CARD_SHELL = 12  # a separate shell of no more triangles than this is a card all over if most of it is
 BACK_SEEN_FROM = (
     16  # directions a triangle's back must be seen from to count as a sheet drawn once for both sides
@@ -836,6 +839,313 @@ def inside(tri: np.ndarray, points: np.ndarray) -> np.ndarray:
     return votes >= 2
 
 
+FAN_CARDS = 3  # so many cards that pass through each other and start from one spot are a fan
+FAN_ROOT_MM = 6.0  # how near that spot the middle line of each has to pass
+FAN_REACH = 0.5  # two feathers of one piece lie far enough apart to be clear of each other beyond this share of their length
+FAN_SPAN_DEG = 60.0  # the most one piece of a fan opens to: its back fits beside it on a page
+FAN_GAP_DEG = 45.0  # neighbours in a piece are no further apart than this
+FAN_TURN_DEG = 60.0  # nor is a feather creased along its middle more sharply than this
+FAN_HUB_MM = 2.0  # a fan starts this far from the spot its feathers start from
+
+
+def clip_convex(pts: np.ndarray, attrs: np.ndarray, normal: np.ndarray, offset: float):
+    """The part of a convex polygon (k, 2) where normal . p <= offset, its corners' attributes (k, m) with it."""
+    side = pts @ normal - offset
+    side[np.abs(side) < 1e-12 * max(1.0, float(np.abs(pts).max()))] = 0.0
+    out_p, out_a = [], []
+    for k in range(len(pts)):
+        j = (k + 1) % len(pts)
+        if side[k] <= 0:
+            out_p.append(pts[k])
+            out_a.append(attrs[k])
+        if side[k] * side[j] < 0:
+            t = side[k] / (side[k] - side[j])
+            out_p.append(pts[k] + t * (pts[j] - pts[k]))
+            out_a.append(attrs[k] + t * (attrs[j] - attrs[k]))
+    return np.array(out_p).reshape(-1, 2), np.array(out_a).reshape(len(out_p), -1)
+
+
+def ears(pts: np.ndarray, tiny: float) -> list[tuple]:
+    """Triangles of a convex polygon that may have corners along its sides, none of them flat."""
+    ring, out = list(range(len(pts))), []
+    while len(ring) >= 3:
+        p = pts[ring]
+        q = np.roll(p, -1, axis=0)
+        whole = float((p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]).sum())  # twice the area still to cut up
+        best, most = None, tiny
+        for n in range(len(ring)):
+            a, b, c = pts[ring[n - 1]], pts[ring[n]], pts[ring[(n + 1) % len(ring)]]
+            area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if area > most and (len(ring) == 3 or area < whole - tiny):  # never leaving corners in a line
+                best, most = n, area
+        if best is None:
+            break
+        out.append((ring[best - 1], ring[best], ring[(best + 1) % len(ring)]))
+        del ring[best]
+    return out
+
+
+def fan_cards(cards: list[dict], mm: float) -> tuple[list[dict], int]:
+    """(the cards, with each fan of cards that cross made into a few pieces; how many such pieces).
+
+    A tail drawn as a spray of feathers from one spot (Ho-Oh's: 25 from a space 10 mm across)
+    cannot be built from whole cards: each passes through a dozen others near the root. It is made
+    as a paper modeller makes a tassel. Feathers whose middle lines lie FAN_REACH apart or more
+    (far enough to clear each other beyond that share of their length) are strung into a chain,
+    nearest first, no wider than FAN_SPAN_DEG; a chain is one piece (fan_piece): a flat fan with
+    the feathers as lobes, neighbours joined from the root out to where they clear each other and
+    each trimmed there to its own side of the line half-way between them, which is where the
+    other hid it anyway. Feathers too close together to share a piece go to different pieces, which lie
+    over each other as the feathers did. Every feather keeps its middle line (moved onto the
+    common spot), its length and its picture, and is turned about its middle line to lie in the fan.
+    Lengths in the cards' own units, mm of them to a millimetre.
+    """
+    if len(cards) < FAN_CARDS:
+        return cards, 0
+    frames = []
+    for card in cards:
+        v, f = card["verts"], card["faces"]
+        n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]).sum(0)
+        n /= max(float(np.linalg.norm(n)), 1e-30)
+        centre = v.mean(0)
+        axis = np.linalg.svd(v - centre)[2][0]
+        axis = axis - (axis @ n) * n
+        frames.append((centre, axis / max(float(np.linalg.norm(axis)), 1e-30), n))
+    tris = [card["verts"][card["faces"]] for card in cards]
+    lo = np.array([t.min((0, 1)) for t in tris])
+    hi = np.array([t.max((0, 1)) for t in tris])
+
+    def through(a, b):  # does an edge of card a pass through card b?
+        return any(
+            (ray_hits(tris[b], t[k], t[(k + 1) % 3] - t[k]) < 1).any() for t in tris[a] for k in range(3)
+        )
+
+    group = list(range(len(cards)))
+
+    def find(a):
+        while group[a] != a:
+            group[a] = group[group[a]]
+            a = group[a]
+        return a
+
+    for a in range(len(cards)):
+        for b in range(a + 1, len(cards)):
+            if (lo[a] <= hi[b]).all() and (lo[b] <= hi[a]).all() and (through(a, b) or through(b, a)):
+                group[find(a)] = find(b)
+    out, gone = [], set()
+    for g in sorted(set(find(a) for a in range(len(cards)))):
+        fan = [a for a in range(len(cards)) if find(a) == g]
+        apex = None
+        for _ in range(2):  # the spot nearest every middle line, then again without those that miss it
+            if len(fan) < FAN_CARDS:
+                break
+            m, rhs = np.zeros((3, 3)), np.zeros(3)
+            for a in fan:
+                q = np.eye(3) - np.outer(frames[a][1], frames[a][1])
+                m += q
+                rhs += q @ frames[a][0]
+            if np.linalg.cond(m) > 1e6:
+                fan = []
+                break
+            apex = np.linalg.solve(m, rhs)
+            kept = []
+            for a in fan:
+                centre, axis, _ = frames[a]
+                along = (cards[a]["verts"] - apex) @ axis
+                if abs(along.min()) > abs(along.max()):
+                    along = -along
+                miss = np.linalg.norm((centre - apex) - ((centre - apex) @ axis) * axis)
+                if miss <= FAN_ROOT_MM * mm and along.min() < 0.25 * along.max():
+                    kept.append(a)
+            fan = kept
+        if len(fan) < FAN_CARDS or apex is None:
+            continue
+        lobes: dict[int, dict[str, Any]] = {}
+        for a in fan:  # each feather's middle line from the spot outwards, its length and its width
+            centre, axis, n = frames[a]
+            if (centre - apex) @ axis < 0:
+                axis = -axis
+            x = (cards[a]["verts"] - apex) @ axis
+            y = (cards[a]["verts"] - centre) @ np.cross(n, axis)
+            room = float(np.arctan(np.ptp(y) / 2 / max(FAN_REACH * x.max(), 1e-30)))
+            lobes[a] = {"axis": axis, "n": n, "x": x, "y": y, "room": room}
+        middle = np.sum([lb["axis"] for lb in lobes.values()], axis=0)
+
+        def apart(a, b, lobes=lobes):
+            return float(np.arccos(np.clip(lobes[a]["axis"] @ lobes[b]["axis"], -1, 1)))
+
+        def bend(
+            a, b, c, lobes=lobes
+        ):  # how sharply a chain through a, b and c would crease b along its middle
+            p, q = np.cross(lobes[a]["axis"], lobes[b]["axis"]), np.cross(lobes[b]["axis"], lobes[c]["axis"])
+            size = float(np.linalg.norm(p) * np.linalg.norm(q))
+            return float(np.arccos(np.clip(p @ q / size, -1, 1))) if size > 1e-12 else np.pi
+
+        left = set(lobes)
+        while left:
+            slope = {a: float(lobes[a]["axis"] @ middle) for a in left}
+            chain = [min(sorted(left), key=lambda a: slope[a])]  # the outermost left
+            left.discard(chain[0])
+            span = 0.0
+            for end, before in ((-1, -2), (0, 1)):  # grown at its tail, then at its head
+                while True:
+                    tip = chain[end]
+                    fit = [
+                        b for b in sorted(left)
+                        if lobes[tip]["room"] + lobes[b]["room"] <= apart(tip, b) <= np.radians(FAN_GAP_DEG)
+                        and span + apart(tip, b) <= np.radians(FAN_SPAN_DEG)
+                        and (len(chain) < 2 or bend(chain[before], tip, b) <= np.radians(FAN_TURN_DEG))
+                    ]  # fmt: skip
+                    if not fit:
+                        break
+                    b = min(fit, key=lambda b: apart(tip, b))  # noqa: B023
+                    span += apart(tip, b)
+                    left.discard(b)
+                    chain.insert(len(chain) if end else 0, b)
+            if len(chain) >= 2:
+                out.append(fan_piece(cards, lobes, chain, apex, mm))
+                gone |= set(chain)
+    return [card for a, card in enumerate(cards) if a not in gone] + out, len(out)
+
+
+def fan_piece(
+    cards: list[dict], lobes: dict[int, Any], chain: list[int], apex: np.ndarray, mm: float
+) -> dict:
+    """One card from a chain of feathers of a fan (see fan_cards), which start at apex.
+
+    Laid flat, the feathers' middle lines leave the apex as far apart as they are on the model;
+    each feather is cut off along the line half-way to its neighbour, where the two are joined, and
+    FAN_HUB_MM from the apex. On the model the piece is the cone of flat faces through the middle
+    lines, so a feather between two others is creased along its middle and one at an end is flat.
+    """
+    tiny = 1e-4 * mm
+    # cut off where the last of its feathers begins, so that all begin on one line
+    hub = max(
+        FAN_HUB_MM * mm,
+        max(float(lobes[a]["x"][lobes[a]["x"] < 0.25 * lobes[a]["x"].max()].max()) for a in chain),
+    )
+    side: list[
+        Any
+    ] = []  # per feather: (half the angle to the one before, to the one after; the way to each, square to its middle)
+    for n, a in enumerate(chain):
+        axis = lobes[a]["axis"]
+        half: list[Any] = [None, None]
+        way: list[Any] = [None, None]
+        for k, m in enumerate((n - 1, n + 1)):
+            if 0 <= m < len(chain):
+                other = lobes[chain[m]]["axis"]
+                half[k] = float(np.arccos(np.clip(axis @ other, -1, 1))) / 2
+                way[k] = other - (other @ axis) * axis
+                way[k] /= np.linalg.norm(way[k])
+        way = [-way[1] if way[0] is None else way[0], -way[0] if way[1] is None else way[1]]
+        side.append((half, way))
+    polys: list[
+        Any
+    ] = []  # [feather, corners (k, 2), their pictures front and back (k, 4), the triangle they came from, crease per corner]
+    for n, a in enumerate(chain):
+        lb, card = lobes[a], cards[a]
+        half, way = side[n]
+        turn = (
+            1.0 if lb["n"] @ np.cross(lb["axis"], way[1]) >= 0 else -1.0
+        )  # which way round it lies nearest as it was
+        flat = np.column_stack([lb["x"], lb["y"] * turn])
+        for k, f in enumerate(card["faces"].tolist()):
+            pts, attrs = flat[f], np.column_stack([card["uvs"][k], card["back_uvs"][k]])
+            if turn < 0:  # seen from the other side: the back's picture is in front
+                pts, attrs = pts[::-1], attrs[::-1][:, [2, 3, 0, 1]]
+            pts, attrs = clip_convex(pts, attrs, np.array([-1.0, 0.0]), -hub)
+            for angle, sign in ((half[0], -1.0), (half[1], 1.0)):
+                if angle is not None and len(pts) >= 3:
+                    pts, attrs = clip_convex(
+                        pts, attrs, np.array([-np.sin(angle), sign * np.cos(angle)]), 0.0
+                    )
+            halves = [(pts, attrs)]
+            if half[0] is not None and half[1] is not None and len(pts) >= 3:  # creased along its middle
+                halves = [clip_convex(pts, attrs, np.array([0.0, s]), 0.0) for s in (1.0, -1.0)]
+            for pts, attrs in halves:
+                if len(pts) < 3:
+                    continue
+                on = np.full(
+                    len(pts), -1
+                )  # the join each corner lies on: n - 1 before this feather, n after it
+                for angle, sign, which in ((half[0], -1.0, n - 1), (half[1], 1.0, n)):
+                    if angle is not None:
+                        on[np.abs(pts @ np.array([-np.sin(angle), sign * np.cos(angle)])) < tiny] = which
+                polys.append([n, pts, attrs, k, on])
+
+    radii: dict[int, list] = {}  # along each join, how far out its corners are, in steps of tiny
+
+    def reach(p, c):  # how far along join c this corner is: as one already there, if as good as there
+        r = round(float(np.linalg.norm(p)) / tiny)
+        near = [x for x in radii.setdefault(c, []) if abs(x - r) <= 500]
+        if not near:
+            radii[c].append(r)
+        return near[0] if near else r
+
+    for _, pts, _, _, on in polys:
+        for p, c in zip(pts, on, strict=True):
+            if c >= 0:
+                reach(p, int(c))
+    verts, ids, faces, uvs, back_uvs, mats, back_mats, part, held = [], {}, [], [], [], [], [], [], set()
+    for n, pts, attrs, k, on in polys:
+        lb, card = lobes[chain[n]], cards[chain[n]]
+        half, way = side[n]
+        ring_p, ring_a, ring_on, ring_r = [], [], [], []
+        for i in range(len(pts)):  # a corner on a join wherever the neighbouring feather has one there
+            j = (i + 1) % len(pts)
+            ring_p.append(pts[i])
+            ring_a.append(attrs[i])
+            ring_on.append(int(on[i]))
+            ring_r.append(reach(pts[i], int(on[i])) if on[i] >= 0 else 0)
+            if on[i] >= 0 and on[i] == on[j]:
+                r0, r1 = reach(pts[i], int(on[i])), reach(pts[j], int(on[i]))
+                for r in sorted(
+                    (r for r in radii[int(on[i])] if min(r0, r1) < r < max(r0, r1)), reverse=r0 > r1
+                ):
+                    t = (r - r0) / (r1 - r0)
+                    ring_p.append(pts[i] + t * (pts[j] - pts[i]))
+                    ring_a.append(attrs[i] + t * (attrs[j] - attrs[i]))
+                    ring_on.append(int(on[i]))
+                    ring_r.append(r)
+        ring_p, ring_a = np.array(ring_p), np.array(ring_a)
+        corner = []
+        for p, c, r in zip(ring_p, ring_on, ring_r, strict=True):
+            if c >= 0:
+                key = ("join", c, r)
+                angle = half[1] if c == n else half[0]
+                where = apex + key[2] * tiny * (
+                    np.cos(angle) * lb["axis"] + np.sin(angle) * way[1 if c == n else 0]
+                )
+            else:
+                key = (n, round(float(p[0]) / tiny), round(float(p[1]) / tiny))
+                where = apex + p[0] * lb["axis"] + abs(p[1]) * way[1 if p[1] >= 0 else 0]
+            if key not in ids:
+                ids[key] = len(verts)
+                verts.append(where)
+            corner.append(ids[key])
+        for tri in ears(ring_p, tiny * tiny):
+            if len({corner[i] for i in tri}) < 3:
+                continue
+            faces.append([corner[i] for i in tri])
+            uvs.append(ring_a[list(tri), :2])
+            back_uvs.append(ring_a[list(tri), 2:])
+            flipped = lb["n"] @ np.cross(lb["axis"], way[1]) < 0
+            mats.append(card["back_mats"][k] if flipped else card["mats"][k])
+            back_mats.append(card["mats"][k] if flipped else card["back_mats"][k])
+            part.append(-1 if card["part"] is None else int(card["part"][k]))
+            for i in range(3):
+                p, q = tri[i], tri[(i + 1) % 3]
+                if abs(ring_p[p][0] - hub) < tiny and abs(ring_p[q][0] - hub) < tiny:
+                    held.add(tuple(sorted((corner[p], corner[q]))))
+    if held:  # glued on by the longest edge of its narrow end: tabs on the rest would only be in the way
+        held = {max(sorted(held), key=lambda e: float(np.linalg.norm(verts[e[0]] - verts[e[1]])))}
+    return {
+        "verts": np.array(verts), "faces": np.array(faces), "uvs": np.array(uvs), "back_uvs": np.array(back_uvs),
+        "mats": np.array(mats), "back_mats": np.array(back_mats),
+        "part": None if any(cards[a]["part"] is None for a in chain) else np.array(part), "held": held,
+    }  # fmt: skip
+
+
 def add_cards(mesh: uf.Mesh, cards: list[dict], min_area: float) -> tuple[uf.Mesh, int]:
     """(the joined surface with each card of lift_cards() put back as a sheet to fold over, how many).
 
@@ -938,6 +1248,12 @@ def add_cards(mesh: uf.Mesh, cards: list[dict], min_area: float) -> tuple[uf.Mes
             mats += [np.array(m2)[sel], np.array(bm2)[sel]]
             sheet += [np.full(len(sel), 2 * count), np.full(len(sel), 2 * count + 1)]
             root = {tuple(sorted((local[a], local[b]))) for a, b in chord | held if a in local and b in local}
+            if root:  # edges too short to carry a tab are no help where a longer one holds the card
+                length = {
+                    key: float(np.linalg.norm(v[ids[key[0] - base]] - v[ids[key[1] - base]])) for key in root
+                }
+                enough = min(ROOT_MIN_MM * float(np.sqrt(min_area / SHEET_MIN_MM2)), max(length.values()))
+                root = {key for key in root if length[key] >= enough}
             roots |= root
             if mesh.part is not None:
                 p = np.bincount([own[i] for i in sel if own[i] >= 0] or [0]).argmax()
@@ -961,6 +1277,171 @@ def add_cards(mesh: uf.Mesh, cards: list[dict], min_area: float) -> tuple[uf.Mes
         colour=None,
     )  # fmt: skip
     return split_shared(out), count - first
+
+
+SLOT_MIN_MM = 3.0  # two sheets that cross for less than this are left to the builder
+
+
+def tri_cross(a: np.ndarray, b: np.ndarray):
+    """The stretch along which two triangles (3, 3) pass through each other: (end, end), or None."""
+    na, nb = np.cross(a[1] - a[0], a[2] - a[0]), np.cross(b[1] - b[0], b[2] - b[0])
+    along = np.cross(na, nb)
+    size = float(np.linalg.norm(along))
+    if size <= 1e-9 * float(np.linalg.norm(na) * np.linalg.norm(nb)):
+        return None
+    along /= size
+    spans = []
+    for tri, normal, at in ((a, nb, b[0]), (b, na, a[0])):
+        side = (tri - at) @ normal
+        pts = []
+        for k in range(3):
+            j = (k + 1) % 3
+            if side[k] == 0:
+                pts.append(tri[k])
+            elif side[k] * side[j] < 0:
+                pts.append(tri[k] + side[k] / (side[k] - side[j]) * (tri[j] - tri[k]))
+        if len(pts) < 2:
+            return None
+        spans.append((pts[0], sorted(float(p @ along) for p in pts)))
+    origin = spans[0][0]
+    lo, hi = max(spans[0][1][0], spans[1][1][0]), min(spans[0][1][-1], spans[1][1][-1])
+    if hi <= lo:
+        return None
+    base = origin - (origin @ along) * along
+    return base + lo * along, base + hi * along
+
+
+def sheet_slots(mesh: uf.Mesh) -> uf.Mesh:
+    """Slots where two sheets pass through each other: mesh.sheet_slot filled in.
+
+    Two cards of paper that cross are each cut along the line where they cross, one from one end
+    of it to the middle and the other from the other end, and slid into each other. The end a
+    sheet is cut from is the one where its own outline is; a sheet that stops short of both ends
+    (it passes right through the other) is not cut and the other gets a slit the whole way. Only
+    the fronts are looked at and marked: the slot is cut through both layers once the piece is
+    folded over. Crossings shorter than SLOT_MIN_MM are left out. mesh.sheet_slot is
+    {front triangle: [(end, end)]}, the ends points in space on that triangle in the mesh's units.
+    """
+    if mesh.sheet is None or (mesh.sheet < 0).all():
+        return mesh
+    v = mesh.verts * mesh.scale
+    fronts = {s: np.nonzero(mesh.sheet == 2 * s)[0] for s in range((int(mesh.sheet.max()) + 1) // 2)}
+    fronts = {s: f for s, f in fronts.items() if len(f)}
+    box = {s: (v[mesh.faces[f]].min((0, 1)), v[mesh.faces[f]].max((0, 1))) for s, f in fronts.items()}
+    corners = {s: set(mesh.faces[f].ravel().tolist()) for s, f in fronts.items()}
+    slots: dict[int, list] = {}
+    order = sorted(fronts)
+    for n, a in enumerate(order):
+        for b in order[n + 1 :]:
+            if (box[a][0] > box[b][1]).any() or (box[b][0] > box[a][1]).any() or corners[a] & corners[b]:
+                continue
+            found = []  # (face of a, face of b, end, end)
+            for i in fronts[a]:
+                for j in fronts[b]:
+                    got = tri_cross(v[mesh.faces[i]], v[mesh.faces[j]])
+                    if got is not None:
+                        found.append((int(i), int(j), got[0], got[1]))
+            if not found:
+                continue
+            ends = np.array([p for _, _, p, _ in found] + [q for _, _, _, q in found])
+            centre = ends.mean(0)
+            along = np.linalg.svd(ends - centre)[2][0]
+            t = (ends - centre) @ along
+            lo, hi = float(t.min()), float(t.max())
+            if hi - lo < SLOT_MIN_MM:
+                continue
+
+            def stops(s, where):  # does sheet s stop short of this point of the line?
+                tri = v[mesh.faces[fronts[s]]]
+                normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]).sum(0)
+                normal /= max(float(np.linalg.norm(normal)), 1e-30)
+                return not np.isfinite(ray_hits(tri, where - normal, 2 * normal)).any()
+
+            step = min(1.0, 0.25 * (hi - lo))
+            beyond = [centre + (lo - step) * along, centre + (hi + step) * along]
+            a_ends, b_ends = [stops(a, p) for p in beyond], [stops(b, p) for p in beyond]
+            mid = (lo + hi) / 2
+            if all(a_ends) and not all(b_ends):
+                cut = {a: None, b: (lo, hi)}  # a passes right through b
+            elif all(b_ends) and not all(a_ends):
+                cut = {a: (lo, hi), b: None}
+            elif (a_ends[0] and not b_ends[0]) or (b_ends[1] and not a_ends[1]):
+                cut = {a: (lo, mid), b: (mid, hi)}
+            else:
+                cut = {a: (mid, hi), b: (lo, mid)}
+            for i, j, p, q in found:
+                tp, tq = sorted((float((p - centre) @ along), float((q - centre) @ along)))
+                for face, s in ((i, a), (j, b)):
+                    part = cut[s]
+                    if part is None or min(tq, part[1]) - max(tp, part[0]) <= 1e-6:
+                        continue
+                    two = [
+                        p + (x - float((p - centre) @ along)) * along
+                        for x in (max(tp, part[0]), min(tq, part[1]))
+                    ]
+                    slots.setdefault(face, []).append((two[0] / mesh.scale, two[1] / mesh.scale))
+    return dataclasses.replace(mesh, sheet_slot=slots)
+
+
+def merge_sheets(mesh: uf.Mesh) -> uf.Mesh:
+    """Thin sheets that carry on into each other made one sheet, so one piece to fold over.
+
+    A game draws a long feather as a row of thin boxes, some of them inside out; each comes out of
+    thin_sheets() as a sheet of its own. Two sheets are one where a side of one runs on into a
+    side of the other across an edge only those two triangles share, flatter than SHEET_SIDE_DEG
+    once both face the same way. The second is turned to face as the first does, and its front is
+    the side that carries on from the first's front.
+    """
+    if mesh.sheet is None or (mesh.sheet < 0).all():
+        return mesh
+    faces, uvs, sheet = mesh.faces.copy(), mesh.uvs.copy(), mesh.sheet.copy()
+    tri = mesh.verts[faces]
+    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-30)
+    links: dict[
+        tuple, dict
+    ] = {}  # (sheet, sheet) -> (turned round?, sides swapped?) -> length of edge saying so
+    for key, u in edge_users(faces).items():
+        if len(u) != 2:
+            continue
+        (i, ki), (j, kj) = u
+        if sheet[i] < 0 or sheet[j] < 0 or sheet[i] // 2 == sheet[j] // 2:
+            continue
+        same_way = faces[i][ki] == faces[j][(kj + 1) % 3]
+        cos = float(normal[i] @ normal[j]) * (1 if same_way else -1)
+        if cos < np.cos(np.radians(SHEET_SIDE_DEG)):
+            continue
+        how = (not same_way, bool(sheet[i] % 2 != sheet[j] % 2))
+        length = float(np.linalg.norm(mesh.verts[key[0]] - mesh.verts[key[1]]))
+        for pair in ((int(sheet[i]) // 2, int(sheet[j]) // 2), (int(sheet[j]) // 2, int(sheet[i]) // 2)):
+            votes = links.setdefault(pair, {})
+            votes[how] = votes.get(how, 0.0) + length
+    if not links:
+        return mesh
+    state: dict[int, tuple] = {}  # sheet -> (the merged sheet it is part of, turned round?, sides swapped?)
+    merged = 0
+    for first in range((int(sheet.max()) + 1) // 2):
+        if first in state or not (sheet // 2 == first).any():
+            continue
+        state[first] = (merged, False, False)
+        stack = [first]
+        while stack:
+            a = stack.pop()
+            for (x, b), votes in sorted(links.items()):
+                if x != a or b in state:
+                    continue
+                turned, swapped = max(votes, key=lambda k: votes[k])
+                state[b] = (merged, state[a][1] ^ turned, state[a][2] ^ swapped)
+                stack.append(b)
+        merged += 1
+    old = sheet.copy()
+    for s, (into, turned, swapped) in state.items():
+        for side in (0, 1):
+            mine = old == 2 * s + side
+            sheet[mine] = 2 * into + (side ^ int(swapped))
+            if turned:
+                faces[mine], uvs[mine] = faces[mine][:, ::-1], uvs[mine][:, ::-1]
+    return dataclasses.replace(mesh, faces=faces, uvs=uvs, sheet=sheet)
 
 
 def sheet_roots(mesh: uf.Mesh) -> uf.Mesh:
@@ -1038,6 +1519,7 @@ TWIN_ALIKE = 1.5  # two limbs are a left and a right one when neither carries mo
 BODY_SHARE = 0.2  # a joint with this share of the model hanging off it, and twice its own surface, is body
 LIMB_SHARE = 0.01  # a pair of limbs this large (each, as a share of the model) can show its joint is body
 EAR_SHARE = 0.007  # a pair this large on a head is a pair of parts of its own (ears)
+HEAD_ON_CHEST = 0.3  # a lump with arms below is a chest when a branch this large (of the lump) rises from it
 
 
 def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: np.ndarray) -> dict:
@@ -1059,7 +1541,9 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
     "twin": its twin's number or -1, "joints": how many of its joints carry surface, "forks":
     whether it divides in two at its first joint, "direct": for one of a pair on another limb,
     whether it sits on that limb's largest joint (an ear on the head, not a feather of a crest),
-    "lump": the share of its surface on its largest joint}.
+    "lump": the share of its surface on its largest joint, "tips": how many of its joints end a
+    chain (one for a tail or a wing, several for a hand with fingers), "hub": the joint its
+    branch leaves (the same for every tail of nine, though a neck's worth of one went to the body)}.
     """
     n = len(parent)
     ok = (joint >= 0) & (joint < n)
@@ -1098,6 +1582,15 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
     def live(j: int) -> list[int]:
         return [c for c in (roots if j < 0 else kids[j]) if mass[c] > 0 and c in seen]
 
+    shapes: dict[int, tuple] = {}
+
+    def shape(j: int) -> tuple:
+        """The branch at j as a tree of which joints carry surface: the same for a left and a right limb."""
+        if j not in shapes:
+            shapes[j] = (bool(own[j] > 0), *sorted(shape(c) for c in live(j)))
+        return shapes[j]
+
+    middle = float(tri[ok][:, :, 0].min() + tri[ok][:, :, 0].max()) / 2 if ok.any() else 0.0
     twin: dict[int, int] = {}
     for j in [-1, *order]:
         cs = live(j)
@@ -1106,9 +1599,16 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
             for b in cs[i + 1 :]:
                 ratio = max(mass[a], mass[b]) / min(mass[a], mass[b])
                 d = np.abs(centre[a] - centre[b])
-                if (ratio <= TWIN_ALIKE and abs(count[a] - count[b]) <= max(1, 0.15 * max(count[a], count[b]))
-                        and d[0] > 0 and d[0] >= 0.7 * max(d[1], d[2])):  # fmt: skip
-                    pairs.append((ratio, a, b))
+                if not (ratio <= TWIN_ALIKE and d[0] > 0
+                        and abs(count[a] - count[b]) <= max(1, 0.15 * max(count[a], count[b]))):  # fmt: skip
+                    continue
+                # mostly apart across the model; or, caught mid-stride, the same bones on either side of the middle
+                stride = (count[a] >= 3 and ratio <= 1.25 and shape(a) == shape(b)
+                          and (centre[a, 0] - middle) * (centre[b, 0] - middle) < 0)  # fmt: skip
+                if d[0] >= 0.7 * max(d[1], d[2]) or stride:
+                    # of several that could pair, the two most alike and most evenly either side of what carries them
+                    over = centre[a, 0] + centre[b, 0] - 2 * (centre[j, 0] if j >= 0 else middle)
+                    pairs.append((ratio + min(abs(over) / d[0], 2.0), a, b))
         for _, a, b in sorted(pairs):
             if a not in twin and b not in twin:
                 twin[a], twin[b] = b, a
@@ -1124,8 +1624,11 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
                 continue
             if (own[h] > 0 and max(centre[a, 1], centre[b, 1]) < own_centre[h, 1]
                     and (min(mass[a], mass[b]) >= 0.25 * own[h]
-                         or max(low[a], low[b]) < floor + 0.15 * height)):  # fmt: skip
+                         or max(low[a], low[b]) < floor + 0.15 * height
+                         or any(c not in twin and count[c] >= 2 and centre[c, 1] > own_centre[h, 1]
+                                and mass[c] >= max(HEAD_ON_CHEST * own[h], 0.05 * total) for c in live(h)))):  # fmt: skip
                 return True  # (a joint with no surface of its own has nothing to hang below)
+        # (the last of those: arms below and a neck and head above make it a chest, however small the arms)
         return False
 
     top = -1
@@ -1137,6 +1640,7 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
         trunk.add(j)
         j = parent[j]
     starts: list[tuple[int, int]] = []  # (a limb's first joint, its twin's or -1), all on the body
+    stem: dict[int, int] = {}  # a limb's first joint -> where its branch left the body, if before that
     queue = [top]
     while queue:
         t = queue.pop()
@@ -1148,13 +1652,16 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
             while len(live(path[-1])) == 1:
                 path.append(live(path[-1])[0])
             h = path[-1]
-            if len(live(h)) >= 2 and bodylike(h):
+            pair = len(live(h)) == 2 and twin.get(live(h)[0], -1) == live(h)[1]
+            # (a joint that carries nothing, with two legs off it, is no limb of its own)
+            if len(live(h)) >= 2 and (bodylike(h) or (pair and not own[path].any())):
                 trunk.update(path)
                 queue.append(h)
                 continue
             lump = int(np.argmax(own[path]))
             if lump > 0 and live(path[lump]) and own[path[lump]] >= 2 * own[path[:lump]].mean():
                 trunk.update(path[:lump])  # a neck
+                stem[path[lump]] = c
                 c = path[lump]
             starts.append((c, -1))
     if not any(own[j] > 0 for j in trunk):
@@ -1189,6 +1696,8 @@ def skeleton_limbs(parent: list[int], joint: np.ndarray, area: np.ndarray, tri: 
         one.pop("hangs", None)
         mine = own[[j for j in range(n) if limb[j] == me]]
         one["lump"] = float(mine.max() / max(mine.sum(), 1e-12))
+        one["tips"] = sum(1 for j in range(n) if limb[j] == me and own[j] > 0 and not live(j))
+        one["hub"] = parent[stem.get(one["root"], one["root"])]
     return {"limb": limb, "limbs": limbs}
 
 
@@ -1329,6 +1838,14 @@ def namer_classes(model: dict, x: np.ndarray) -> list[str]:
 NAMER_SURE = 0.7  # how sure the fitted namer must be to overrule a name the hand rules gave
 NAMER_FILL = 0.4  # and to name a part the hand rules could not
 SKELETON_SURE = 0.8  # how sure it must be to settle what the skeleton and the shape leave open
+FAN_ALIKE = 1.5  # branches off one joint are alike when each carries no more than this times the next smaller
+STAR_GAP = 120.0  # a fan is the points of a star when no two neighbours are further apart, in degrees
+LEGS_ALIKE = 3.0  # of two pairs of legs, a pair of single bones carries no less than the other over this
+SEGMENT_SHARE = 0.05  # a single lump this large, on a model with no legs, is a segment of its body
+ARM_SHARE = 0.15  # one of a pair this large (as a share of the model) is no arm unless it ends in a hand
+HEAD_OF_BODY = 0.25  # a head carries at least this share of what the body does
+FIN_OF_BODY = 0.08  # and each of a pair of legs this much, on a model whose tail is a fin
+BODY_CHAIN = 1.5  # on a model with no legs a chain carrying this many times what the body does is the body
 _namer: list = []  # the fitted namer once read (None where there is no file)
 
 
@@ -1352,6 +1869,18 @@ def skeleton_names(
     A pair on the head itself and above its middle is a pair of ears. Nothing else is named, and nothing
     at all is an arm or a leg on a model whose skeleton has no body to hang them on. model: the
     fitted namer, asked only whether a flat pair on the ground is a pair of legs after all.
+
+    Body plans with no ordinary body are told from the skeleton first. Five or more like branches
+    off one joint, in pairs with one on the middle line, are a fan: all round and one shape, the
+    points of a star ("Point", and nothing else on the model is named); all behind the body, so many
+    tails ("Tail", "Tail 2" ...). A model with no legs whose tail is a sheet on edge is a fish, and
+    its flat pairs are fins ("Left fin"). One with no legs and a chain of lumps, or a chain far
+    larger than what the skeleton calls the body, is a serpent: the chain is "Body" or "Body
+    segment", and what everything hangs from is the head where it is the front or top end. A wing
+    must start on the upper back or rise above it, and is no wing beside a third blade like itself
+    (a flame) or on a model with neither legs nor arms; three like pairs or more off one joint are
+    its feathers. An arm is not a card, a whisker, a ribbon of many joints, nor larger than the
+    body. Several pairs on a head are a "Crest". Where the evidence is short a part gets no name.
     """
     n = int(shell.max()) + 1
     joint = np.full(len(faces), -1)
@@ -1390,31 +1919,115 @@ def skeleton_names(
     solid = trunk is not None and share[trunk] >= 0.05
     body = trunk if solid and trunk is not None else int(np.argmax(total))
     names[body] = "Body"
-    if not solid:
-        return names
+    lump = [limb[i] > 0 and limbs[limb[i]]["joints"] == 1 and limbs[limb[i]]["on"] == 0 and thin[i] >= 0.5
+            for i in range(n)]  # fmt: skip
     on = [at.get(limbs[q]["on"], -1) if q > 0 else -1 for q in limb]
     twin = [at.get(limbs[q]["twin"], -1) if q > 0 else -1 for q in limb]
-    single = [i for i in range(n) if limb[i] > 0 and on[i] == body and twin[i] < 0 and i != body]
-    eared = {on[i] for i in range(n) if twin[i] >= 0}
-    heads = [i for i in single if share[i] >= 0.04 and limbs[limb[i]]["lump"] >= 0.3]  # mostly one lump
-    head = -1
-    if heads:
-        largest = max(heads, key=lambda i: total[i])
+    if not solid:  # no body to hang a name on; but a chain of single lumps is a body in segments
+        chain = [i for i in range(n) if lump[i] and share[i] >= 0.01]
+        box = {i: (tri[shell == i].min((0, 1)), tri[shell == i].max((0, 1))) for i in chain}
+        reach = 0.02 * float(np.linalg.norm(np.ptp(verts[np.unique(faces)], axis=0)))
+        group, grown = {body} & set(chain), True
+        while grown:  # the lumps that touch the body's, each by way of the last
+            near = [i for i in chain if i not in group and any(
+                (box[i][0] <= box[k][1] + reach).all() and (box[k][0] <= box[i][1] + reach).all() for k in group)]  # fmt: skip
+            grown = bool(near)
+            group.update(near)
+        chain = [i for i in chain if i in group]
+        # four large ones or more in a row: three balls, or six eggs lying apart, are no serpent
+        if sum(1 for i in chain if share[i] >= SEGMENT_SHARE) < 4:
+            return names
+        for i in chain:
+            if i != body:
+                names[i] = "Body segment"
+        # its head is the one lump with something on it (a jaw), at the top or the front of the chain
+        heads = [i for i in range(n) if limb[i] > 0 and limbs[limb[i]]["on"] == 0 and twin[i] < 0 and i != body
+                 and limbs[limb[i]]["joints"] >= 2 and limbs[limb[i]]["lump"] >= 0.8 and share[i] >= 0.1
+                 and thin[i] >= 0.35]  # fmt: skip
+        if len(heads) == 1 and any(all(centre[heads[0], k] > centre[i, k] for i in chain) for k in (1, 2)):
+            names[heads[0]] = "Head"
+        arms = [i for i in range(n) if twin[i] > i and on[i] in chain and min(share[i], share[twin[i]]) >= 0.01
+                and all(thin[k] >= 0.2 and f["elongation"][k] < 10 for k in (i, twin[i]))]  # fmt: skip
+        if len(arms) == 1:
+            i, t = arms[0], twin[arms[0]]
+            for k, other in ((i, t), (t, i)):
+                names[k] = ("Left " if centre[k, 0] > centre[other, 0] else "Right ") + "arm"
+        return names
+    root = [limbs[q]["root"] if q > 0 else -1 for q in limb]
+    long = f["elongation"]
+    top = np.array([tri[shell == i][:, :, 1].max() if total[i] > 0 else -np.inf for i in range(n)])
 
-        def headlike(i):
-            return (2 * (i in eared) + (i == largest) + (centre[i, 1] > centre[body, 1])
-                    + (centre[i, 2] > centre[body, 2]) - 2 * (f["elongation"][i] > 2.5 and i not in eared))  # fmt: skip
+    def sheet(j: int) -> tuple[float, float, float]:
+        """(share of the surface, height of the centre, thickness over breadth) of one joint's own triangles."""
+        sel = joint == j
+        if not sel.any() or area[sel].sum() <= 0:
+            return 0.0, -np.inf, 1.0
+        a = area[sel]
+        c = (tri[sel].mean(1) * a[:, None]).sum(0) / a.sum()
+        d = tri[sel].mean(1) - c
+        w = np.linalg.eigvalsh((d * a[:, None]).T @ d / a.sum() + 1e-12 * np.eye(3))
+        flatness = float(np.sqrt(max(w[0], 0) / max(w[1], 1e-12)))
+        return float(a.sum() / max(area.sum(), 1e-12)), float(c[1]), flatness
 
-        best = max(heads, key=headlike)
-        if headlike(best) >= 2:
-            head = best
-            names[head] = "Head"
+    # fans: three or more like branches off one joint, a pair or more with one on the middle line between
+    # them (a star's points, nine tails). No limb comes in threes, so none of them is an arm, a leg or a wing.
+    fan: dict[int, int] = {}
+    fans: list[list[int]] = []
+    hubs: dict[tuple[int, int], list[int]] = {}
+    for i in range(n):
+        if limb[i] > 0 and on[i] >= 0 and total[i] > 0:
+            hubs.setdefault((on[i], limbs[limb[i]]["hub"]), []).append(i)
+    for members in hubs.values():
+        members.sort(key=lambda i: total[i])
+        runs = [[members[0]]]
+        for i in members[1:]:
+            if total[i] <= FAN_ALIKE * total[runs[-1][-1]]:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        for run in runs:
+            if len(run) < 3:
+                continue
+            joints = float(np.median([limbs[limb[i]]["joints"] for i in run]))
+            el, th = float(np.median(long[run])), float(np.median(thin[run]))
+            keep = [i for i in run if abs(limbs[limb[i]]["joints"] - joints) <= 1
+                    and el / 1.6 <= long[i] <= 1.6 * el and abs(thin[i] - th) <= 0.25]  # fmt: skip
+            paired = [i for i in keep if twin[i] in keep]
+            if not paired:
+                continue
+            mid, wide = float(np.mean(centre[paired, 0])), float(np.ptp(centre[paired, 0]))
+            odd = [i for i in keep if twin[i] not in keep and abs(centre[i, 0] - mid) <= 0.15 * wide]
+            if odd and len(paired) >= 4:  # (two legs and a tail can be as alike as that)
+                fans.append(paired + odd)
+
+    def gap(members: list[int]) -> float:
+        """The widest angle, in degrees, between neighbours of a fan seen from the middle of what carries it."""
+        d = centre[members] - centre[on[members[0]]]
+        d = d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+        vt = np.linalg.svd(d)[2]
+        ang = np.sort(np.degrees(np.arctan2(d @ vt[1], d @ vt[0])))
+        return float(max(np.diff(ang).max(), ang[0] + 360 - ang[-1]))
+
     rear = f["rearmost"][body] + 0.25 * (f["foremost"][body] - f["rearmost"][body])
-    tails = [i for i in single if i != head and share[i] >= 0.01 and i not in eared
-             and not limbs[limb[i]]["forks"] and f["front to back"][i] < rear]  # fmt: skip
-    if tails:
-        names[min(tails, key=lambda i: centre[i, 2])] = "Tail"
-    pairs = [(i, twin[i]) for i in range(n) if twin[i] > i]
+    star = False
+    for members in fans:
+        # the points of a star stand all round and are one shape: as many joints each, and near the same size
+        # (a turtle's arms, legs, cannons and tail stand all round it too, the legs twice the arms)
+        regular = (len({limbs[limb[i]]["joints"] for i in members}) == 1
+                   and max(total[i] for i in members) <= FAN_ALIKE * min(total[i] for i in members))  # fmt: skip
+        if regular and gap(members) <= STAR_GAP:
+            star = star or on[members[0]] == body
+            word = "Point"
+        elif on[members[0]] == body and all(f["front to back"][i] < rear for i in members):
+            word = "Tail"
+        else:
+            continue  # not a fan after all: each is looked at as a limb
+        for i in members:
+            names[i] = word
+            fan[i] = len(fan)
+    if star:
+        return names  # a star has no head, tail, arms or legs
+    pairs = [(i, twin[i]) for i in range(n) if twin[i] > i and i not in fan]
     score = None if model is None else namer_scores(model, np.column_stack([f[k] for k in PART_FEATURES]))
 
     def says(i: int, t: int, word: str) -> float:
@@ -1423,31 +2036,106 @@ def skeleton_names(
             return 0.0
         return float(score[[i, t], model["classes"].index(word)].mean())
 
+    def blade(i: int) -> bool:
+        """Whether a pair hangs either side of a flat sheet like itself (three blades of a flame, not wings)."""
+        j = limbs[limb[i]]["hub"]
+        if j < 0 or sum(1 for k in range(n) if limb[k] > 0 and limbs[limb[k]]["hub"] == j) != 2:
+            return False
+        part, _, flatness = sheet(j)
+        return part >= 0.25 * share[i] and flatness < 0.5
+
+    def sideways(i: int) -> float:
+        """How far a flat part faces left and right (1) and not up, down, forward or back (0)."""
+        d = tri[shell == i].mean(1) - centre[i]
+        v = np.linalg.eigh((d * area[shell == i, None]).T @ d + 1e-12 * np.eye(3))[1]
+        return float(abs(v[0, 0]))
+
+    def flat(i: int) -> bool:
+        # (wings and skirts measure 0.04 to 0.39, arms and legs 0.6 up)
+        return bool(thin[i] + thin[twin[i]] < 0.9)
+
+    def grounded(i: int) -> bool:
+        return all(f["lowest"][k] < 0.12 and centre[k, 1] < centre[body, 1] for k in (i, twin[i]))
+
+    # a fish: its tail is a sheet on edge, one or in two lobes, and what reaches the ground under it is
+    # far too small to stand on (a goldfish's fins carry a twentieth of what its body does, the shortest legs a tenth)
+    walks = any(on[i] == body and grounded(i) and min(share[i], share[t]) >= FIN_OF_BODY * share[body]
+                for i, t in pairs)  # fmt: skip
+    lobes = [i for i in range(n) if limb[i] > 0 and on[i] == body and i not in fan and f["front to back"][i] < rear
+             and thin[i] < 0.45 and sideways(i) >= 0.6
+             and share[i] >= (0.03 if twin[i] >= 0 and f["front to back"][twin[i]] < rear else 0.05)]  # fmt: skip
+    fish = not walks and bool(lobes)
     kind: dict[int, str] = {}
+    sheets = []  # flat pairs on the body that are not wings
     for i, t in pairs:
         both = (i, t)
-        if on[i] == head and head >= 0:
-            if limbs[limb[i]]["direct"] and all(
-                centre[k, 1] > centre[head, 1] + 0.15 * tall[head]
-                and abs(centre[k, 0] - centre[head, 0]) > 0.2 * width[head]
-                for k in both
-            ):
-                kind[i] = "ear"
-        elif on[i] == body:
-            flat = thin[i] + thin[t] < 0.9  # (wings and skirts measure 0.04 to 0.39, arms and legs 0.6 up)
-            high = all(centre[k, 1] > centre[body, 1] - 0.05 * size_y for k in both)
-            if flat and high and all(share[k] >= 0.05 for k in both):
-                kind[i] = "wing"
-            elif flat and says(i, t, "leg") < SKELETON_SURE:
-                continue  # fins, flippers, the panels of a skirt; but short legs are half shells and measure flat
-            elif all(f["lowest"][k] < 0.12 and centre[k, 1] < centre[body, 1] for k in both):
+        if on[i] != body:
+            continue
+        high = all(centre[k, 1] > centre[body, 1] - 0.05 * size_y for k in both)
+        # a wing starts on the upper back or rises above it; a fin or a tail fin does neither
+        up = all(sheet(root[k])[1] > centre[body, 1] or top[k] > top[body] for k in both)
+        # most wings are sheets; one that is not is far larger than an arm, and a single chain with no hand
+        great = all(share[k] >= ARM_SHARE and limbs[limb[k]]["tips"] == 1 for k in both)
+        if fish:
+            if flat(i):
+                sheets.append(i)
+        elif high and up and not blade(i) and (great or (flat(i) and all(share[k] >= 0.05 for k in both))):
+            kind[i] = "wing"
+        elif flat(i) and says(i, t, "leg") < SKELETON_SURE:
+            # fins, flippers, the panels of a skirt; but short legs are half shells and measure flat
+            sheets.append(i)
+        elif grounded(i):
+            if not all(limbs[limb[k]]["forks"] and limbs[limb[k]]["tips"] >= 3 for k in both):
+                # (fingers from its first joint on would be a hand resting on the ground, with no leg to it)
                 kind[i] = "leg"
-            elif all(f["lowest"][k] >= 0.12 for k in both):
-                kind[i] = "arm"
+        elif all(thin[k] >= 0.2 and long[k] < 10 and (f["lowest"][k] >= 0.12 or centre[k, 1] > centre[body, 1])
+                 and centre[k, 1] <= top[body] and share[k] <= share[body]
+                 and (limbs[limb[k]]["joints"] <= 6 if limbs[limb[k]]["tips"] == 1 else True)
+                 and (share[k] <= ARM_SHARE or limbs[limb[k]]["tips"] >= 3) for k in both):  # fmt: skip
+            # (not a card of fur, nor a whisker, nor a ribbon of many joints; not above the body, as ears
+            # and antennae on a body that is its own head are; and nothing that large without a hand)
+            kind[i] = "arm"
+    # three or more like pairs off one joint are feathers of a wing, or nothing with a name: not arms
+    sets: dict[int, list[int]] = {}
+    for i, _ in pairs:
+        if on[i] == body:
+            sets.setdefault(limbs[limb[i]]["hub"], []).append(i)
+    for members in sets.values():
+        members.sort(key=lambda i: total[i])
+        runs = [[members[0]]]
+        for i in members[1:]:
+            near = abs(limbs[limb[i]]["joints"] - limbs[limb[runs[-1][-1]]]["joints"]) <= 1
+            if total[i] <= FAN_ALIKE * total[runs[-1][-1]] and near:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        for run in runs:
+            if len(run) < 3 or all(kind.get(i) == "leg" for i in run):
+                continue
+            feathers = (not fish and float(np.median([thin[k] for i in run for k in (i, twin[i])])) < 0.55
+                        and all(f["lowest"][k] >= 0.12 for i in run for k in (i, twin[i])))  # fmt: skip
+            for i in run:
+                kind.pop(i, None)
+                if i in sheets:
+                    sheets.remove(i)
+                if feathers:
+                    kind[i] = "wing"
+    # a second pair like the wings, off the same joint, is wings
+    for w in [i for i in kind if kind[i] == "wing"]:
+        for i, _ in pairs:
+            if (on[i] == body and kind.get(i) != "wing" and limbs[limb[i]]["hub"] == limbs[limb[w]]["hub"]
+                    and abs(limbs[limb[i]]["joints"] - limbs[limb[w]]["joints"]) <= 1
+                    and long[w] / 1.3 <= long[i] <= 1.3 * long[w] and abs(thin[i] - thin[w]) <= 0.15
+                    and total[i] >= 0.25 * total[w]):  # fmt: skip
+                kind[i] = "wing"
+                if i in sheets:
+                    sheets.remove(i)
     legs = [i for i in kind if kind[i] == "leg"]
-    ears = [i for i in kind if kind[i] == "ear"]
-    for i in ears if len(ears) > 1 else ():
-        del kind[i]  # several pairs on a head are a crest
+    if len(legs) > 1:
+        most = max(total[i] for i in legs)
+        for i in [i for i in legs if total[i] < most / LEGS_ALIKE and limbs[limb[i]]["joints"] == 1]:
+            del kind[i]  # spikes beside the feet: one bone each, and far smaller than the legs
+            legs.remove(i)
     arms = sorted((i for i in kind if kind[i] == "arm"), key=lambda i: -total[i])
     for i in arms[1:]:
         del kind[i]  # one pair of arms: a second pair is shoulders, fins, anything
@@ -1455,13 +2143,92 @@ def skeleton_names(
     back = [(centre[k, 2] + centre[twin[k], 2]) / 2 for k in legs]
     if arms and legs and (centre[arms[0], 2] + centre[twin[arms[0]], 2]) / 2 < min(back) - 0.1 * depth:
         del kind[arms[0]]  # arms are not behind the legs: a second pair of flippers
+        arms = []
+    # no limbs at all: what looked like wings may as well be fins, so they get no name
+    if not legs and not arms:
+        for i in [i for i in kind if kind[i] == "wing"]:
+            del kind[i]
+            if flat(i):
+                sheets.append(i)
+    if fish:
+        for i in sheets:
+            if long[i] < 8 and long[twin[i]] < 8:
+                kind[i] = "fin"
+    single = [i for i in range(n) if limb[i] > 0 and on[i] == body and twin[i] < 0 and i != body and i not in fan]  # fmt: skip
+    eared = {on[i] for i in range(n) if twin[i] >= 0 and i not in fan}
+    # a head is no small thing on a large body, less still below it (a jaw, a lip), and nothing behind it;
+    # and without legs under the body it must show more than its place: something on it, or its size
+    heads = [i for i in single if share[i] >= 0.04 and limbs[limb[i]]["lump"] >= 0.3 and thin[i] >= 0.35
+             and (share[i] >= HEAD_OF_BODY * share[body] or all(centre[i, k] > centre[body, k] for k in (1, 2)))
+             and (centre[i, 1] > centre[body, 1] - 0.03 * size_y or share[i] >= 2 * HEAD_OF_BODY * share[body])
+             and centre[i, 2] > centre[body, 2] - 0.05 * depth
+             and (legs or i in eared or limbs[limb[i]]["joints"] >= 2 or share[i] >= 0.15)]  # fmt: skip
+    head = -1
+    if heads:
+        largest = max(heads, key=lambda i: total[i])
+
+        def headlike(i):
+            return (2 * (i in eared) + (i == largest) + (centre[i, 1] > centre[body, 1])
+                    + (centre[i, 2] > centre[body, 2]) - 2 * (long[i] > 2.5 and i not in eared))  # fmt: skip
+
+        best = max(heads, key=headlike)
+        if headlike(best) >= 2:
+            head = best
+            names[head] = "Head"
+    tails = [i for i in single if i != head and share[i] >= 0.01 and i not in eared
+             and not limbs[limb[i]]["forks"] and f["front to back"][i] < rear
+             and sheet(root[i])[1] <= top[body]  # (a vine from the top of the head starts above the body)
+             and (legs or limbs[limb[i]]["joints"] >= 2)]  # fmt: skip
+    if tails and "Tail" not in names:
+        names[min(tails, key=lambda i: centre[i, 2])] = "Tail"
+    for i, t in pairs:
+        if (
+            on[i] == head
+            and head >= 0
+            and limbs[limb[i]]["direct"]
+            and all(
+                centre[k, 1] > centre[head, 1] + 0.15 * tall[head]
+                and abs(centre[k, 0] - centre[head, 0]) > 0.2 * width[head]
+                and limbs[limb[k]]["joints"] <= 4  # (a long feather or an antenna has more)
+                for k in (i, t)
+            )
+        ):
+            kind[i] = "ear"
+    ears = [i for i in kind if kind[i] == "ear"]
+    for i in ears if len(ears) > 1 else ():
+        kind[i] = "crest"  # several pairs on a head are a crest
+    if not legs:  # a body in segments: a serpent, a chain of boulders. Its rear half is body, not a tail
+        chain = [i for i in single if i != head and thin[i] >= 0.5 and not limbs[limb[i]]["forks"]
+                 and share[i] >= max(SEGMENT_SHARE, 0.25 * share[body])
+                 and (not names[i] or (names[i] == "Tail" and share[i] > BODY_CHAIN * share[body]))]  # fmt: skip
+        most = max(chain, key=lambda i: share[i]) if chain else -1
+        # only where it shows: a chain far larger than what the skeleton calls the body, or two single lumps or more
+        lumps = sum(1 for i in chain if lump[i])
+        serpent = most >= 0 and (share[most] > BODY_CHAIN * share[body] or lumps >= 2)
+        for i in chain if serpent else ():
+            names[i] = "Body segment"
+        if serpent and share[most] > BODY_CHAIN * share[body]:
+            names[most], names[body] = "Body", "Body segment"
+            # what the skeleton hangs everything from is the head, where it is the top or the front end of
+            # the chain and nothing jointed lies beyond it
+            if (head < 0 and any(all(centre[body, k] > centre[i, k] for i in chain) for k in (1, 2))
+                    and not any(limbs[limb[i]]["joints"] >= 2 and centre[i, 2] > centre[body, 2]
+                                for i in single if i not in chain)):  # fmt: skip
+                names[body] = "Head"
+                for i in chain:
+                    if lump[i] and i != most:
+                        names[i] = ""  # (a jaw)
+                for i in [i for i in kind if kind[i] == "fin"]:
+                    del kind[i]
     for i, t in pairs:
         if i in kind:
             word = kind[i]
-            if word == "leg" and len(legs) == 2:
+            # (two pairs one above the other are legs and their feet, not front and back legs)
+            if word == "leg" and len(legs) == 2 and abs(back[0] - back[1]) > 0.15 * depth:
                 word = "front leg" if centre[i, 2] >= max(centre[k, 2] for k in legs) else "back leg"
             for k, other in ((i, t), (t, i)):
-                names[k] = ("Left " if centre[k, 0] > centre[other, 0] else "Right ") + word
+                side = "Left " if centre[k, 0] > centre[other, 0] else "Right "
+                names[k] = "Crest" if word == "crest" else side + word
     return names
 
 
@@ -1674,6 +2441,7 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
     info = {"triangles before": len(mesh.faces), "parts before": int(parts(mesh.faces).max()) + 1}
     # flat cards (feathers, wings, flames) are joined on afterwards, each whole: see lift_cards()
     mesh, cards, info["triangles turned round"] = lift_cards(mesh, SHEET_MIN_MM2 * mm * mm)
+    cards, info["pieces made of fans of cards"] = fan_cards(cards, mm)
     given, told = mesh.part, mesh.part_names  # told: the reader named the parts from the skeleton
     mesh = thicken(mesh, 2 * tol_mm * mm)  # wider than the weld below, narrower than the zip
     if given is None:
@@ -1722,11 +2490,13 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
         else:
             out.part_names = name_parts(mesh.verts, mesh.faces, shell)
         info["body parts"] = sorted(set(out.part_names[int(p)] for p in set(out.part.tolist())))
+        info["part names"] = list(out.part_names)  # by number, for whoever corrects them
     unit = mm / out.scale  # thin parts of the surface and the cards lifted out: sheets to fold over
-    out = seal_sheets(out, SHEET_MM * unit, SHEET_MIN_MM2 * unit * unit)
+    out = merge_sheets(seal_sheets(out, SHEET_MM * unit, SHEET_MIN_MM2 * unit * unit))
     info["thin parts made sheets"] = 0 if out.sheet is None else (int(out.sheet.max()) + 1) // 2
     out, info["cards made sheets"] = add_cards(out, cards, SHEET_MIN_MM2 * mm * mm)
-    out = sheet_roots(out)
+    out = sheet_slots(sheet_roots(out))
+    info["triangles with a slot where sheets cross"] = len(out.sheet_slot)
     info["triangles"] = len(out.faces)
     info["triangles as modelled"] = len(set(np.asarray(out.source).tolist()))
     info["parts"] = int(parts(out.faces).max()) + 1
@@ -1751,3 +2521,16 @@ def main():
 if __name__ == "__main__":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
     main()
+
+
+LONGEST_MM = 240.0  # a model is made no longer than this, however tall it was asked to be
+
+
+def fit_height(mesh, height_mm: float, longest_mm: float = LONGEST_MM) -> float:
+    """The height to make a model at: the one asked for, or less where it would be too long.
+
+    A model is sized by its height, which suits one that stands. One that lies along the ground
+    (Zigzagoon: 294 mm long at 170 mm tall, ten pages) is held to longest_mm on its longest side.
+    """
+    size = np.ptp(np.asarray(mesh.verts, float), axis=0)
+    return float(min(height_mm, longest_mm * size[1] / max(float(size.max()), 1e-9)))

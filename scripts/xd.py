@@ -963,11 +963,14 @@ def main():
             if a.blender:
                 import join_parts
 
-                mesh, info = join_parts.join(mesh, a.blender, height_mm=a.height_mm)
+                tall = join_parts.fit_height(mesh, a.height_mm)
+                mesh, info = join_parts.join(mesh, a.blender, height_mm=tall)
                 print("    joined:", info)
                 for typed in join_parts.apply_part_names(mesh, a.out_dir / label / "parts.json"):
                     print("    part name typed by hand:", typed)
-            mesh.scale = a.height_mm / float(np.ptp(mesh.verts[:, 1]))
+            import join_parts
+
+            mesh.scale = join_parts.fit_height(mesh, a.height_mm) / float(np.ptp(mesh.verts[:, 1]))
             called = title(name, dex_of(name, model.species))
             front = stadium.cover(called, "Pokémon XD", project_view.turnaround([mesh], 500))
             shiny = shiny_textures(disc, name, mesh)

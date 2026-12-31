@@ -50,6 +50,7 @@ is what is left.
 | `scripts/assemble.py`, `instructions.py`, `viewer.py` | Simulated build and build order; the instructions; the 3D viewer page |
 | `scripts/eval_unfold.py` | Net measures, the designers' rules as measures, automatic against designer |
 | `scripts/pdo.py` | Reads and writes Pepakura files |
+| `scripts/pdfpage.py` | The vector PDF pages `unfold.render` draws into |
 | `scripts/stadium.py`, `xd.py`, `gamecube.py` | Models and animations from Pokemon Stadium 2 and Pokemon XD |
 | `scripts/join_parts.py`, `blender_cut.py` | One surface from a game model's intersecting parts; limbs and names from the skeleton; thin sheets and cards (`lift_cards`, `add_cards`, `seal_sheets`) |
 | `scripts/pose_viewer.py` | A page that plays a model's animations, to pick a pose |

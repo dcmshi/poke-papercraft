@@ -39,7 +39,10 @@ textures (fit_seam_model.texture_colours) and not from its materials. "@slit=0.2
 or "@short=2" after a net unfolds it with that slit, branching or short-edge penalty instead of
 unfold.py's own (folds=FILE@slit=0.2@branch=1.0); "@wait=inf" and "@valley=2" set unfold()'s
 mirror_wait and valley_bias, and "@fold=FILE" (after folds=) gives it FILE's fold models as its
-fold_model, which chooses the edge to fold between two pieces being joined.
+fold_model, which chooses the edge to fold between two pieces being joined. "@tri=14" sets
+tri_per_piece (how many triangles a piece is aimed at), and "@pieces=current" makes the net again
+with other values of it until it has as many pieces as the "current" net of the same mesh (or as
+near as it gets), so that two rankings are compared at one number of pieces.
 --within FILE scores only meshes that FILE (a scores file) covers; --within pepakura only the
 meshes that have a Pepakura unfold. Progress goes to ROOT/out/research/NAME.log, results to NAME.json.
 """
@@ -340,7 +343,7 @@ def rank_by_given_scores() -> None:
 
 STATE: dict = {}
 STEERS = {"slit": "slit_penalty", "branch": "branch_penalty", "short": "short_penalty",
-          "wait": "mirror_wait", "valley": "valley_bias"}  # fmt: skip
+          "wait": "mirror_wait", "valley": "valley_bias", "tri": "tri_per_piece"}  # fmt: skip
 
 
 def spelled(net: str) -> tuple[str, str, bool, dict]:
@@ -348,10 +351,12 @@ def spelled(net: str) -> tuple[str, str, bool, dict]:
     base, *steers = net.split("@")
     kind, _, path = base.removesuffix("+tex").partition("=")
     given = [t.partition("=") for t in steers]
-    kw: dict = {STEERS[k]: float(x) for k, _, x in given if k != "fold"}
+    kw: dict = {STEERS[k]: float(x) for k, _, x in given if k not in ("fold", "pieces")}
     for k, _, x in given:
         if k == "fold":
             kw["fold_model"] = x  # a file here; make_net() reads the fold model for the mesh from it
+        elif k == "pieces":
+            kw["pieces"] = x  # the net to have as many pieces as; make_net() sees to it
     return kind, path, base.endswith("+tex"), kw
 
 
@@ -367,7 +372,7 @@ def start(root: str, nets: list[str]) -> None:
         kind, path, _, _ = spelled(net)
         if kind == "scores":
             with Path(path).open("rb") as f:
-                STATE["scores"][net] = pickle.load(f)
+                STATE["scores"][path] = pickle.load(f)
         elif kind == "folds":
             ev.fold_models(Path(path))  # read here so that a missing or stale file stops the run at once
         elif kind == "current":
@@ -382,9 +387,38 @@ def seam_model(path: Path) -> dict:
     return STATE["models"][path]
 
 
+def matched(make, want: int, tri: float, tries: int = 8):
+    """The net make(tri_per_piece) gives with `want` pieces, or the nearest to it found in a few tries."""
+    best, seen = None, {}
+    lo, hi = 0.0, math.inf  # tri_per_piece known to give too many / too few pieces
+    for _ in range(tries):
+        if round(tri, 3) in seen:
+            break
+        net = make(tri)
+        got = len(np.unique(net[1]))
+        seen[round(tri, 3)] = got
+        if best is None or abs(got - want) < abs(best[0] - want):
+            best = (got, net)
+        if got == want:
+            break
+        lo, hi = (max(lo, tri), hi) if got > want else (lo, min(hi, tri))
+        step = tri * got / want  # pieces go as 1 / tri_per_piece
+        tri = step if lo < step < hi else (lo + hi) / 2 if math.isfinite(hi) else tri * 1.15
+    assert best is not None
+    return best[1]
+
+
 def make_net(net: str, mesh: uf.Mesh, row: dict, area):
     """(pos, island, folded, edges) of one kind of net of a mesh, or None where that kind has none for it."""
     kind, path, tex, kw = spelled(net)
+    if kw.pop("pieces", None):
+        now = uf.unfold(mesh, area, uf.MAX_FACES, False, seam_model=ev.held_out_model(row["model_id"]))
+        rest = "@".join(t for t in net.split("@") if not t.startswith(("pieces=", "tri=")))
+        return matched(
+            lambda tri: make_net(f"{rest}@tri={tri}", mesh, row, area),
+            len(np.unique(now[1])),
+            kw.get("tri_per_piece", uf.TRI_PER_PIECE),
+        )
     mesh.colour = None
     if tex:
         fs.paint(mesh, STATE["colours"], row["mesh"])
@@ -408,7 +442,7 @@ def make_net(net: str, mesh: uf.Mesh, row: dict, area):
             kw["fold_model"] = ev.held_out_model(row["model_id"], Path(kw["fold_model"]))
         return uf.unfold(mesh, area, uf.MAX_FACES, False, seam_model=model, **kw)
     if kind == "scores":
-        given = STATE["scores"][net].get(row["mesh"])
+        given = STATE["scores"][path].get(row["mesh"])
         if given is None or len(given) != len(uf.find_edges(mesh)[0]):
             return None
         return uf.unfold(mesh, area, uf.MAX_FACES, False, seam_model={"given": given}, **kw)

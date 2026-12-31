@@ -792,8 +792,13 @@ def test_a_pepakura_file_carries_piece_numbers_part_names_and_our_tabs(tmp_path)
     net = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))
     model = pdo.parse((tmp_path / "cube.pdo").read_bytes())
     obj, parts, texts = model["objects"][0], model["unfold"]["parts"], model["unfold"]["texts"]
-    typed = [t["lines"][0] for t in texts]
     pieces = len(parts)
+    texts, notes = (
+        texts[: 2 * pieces],
+        texts[2 * pieces :],
+    )  # a number and a name a piece, then what else is said
+    assert all(" ".join(t["lines"]).endswith("goes here") for t in notes)
+    typed = [t["lines"][0] for t in texts]
     assert sorted(typed[::2], key=int) == [str(n + 1) for n in range(pieces)]  # every piece's number once
     assert typed[1::2] == net["piece_part"] and set(typed[1::2]) <= {"Body", "Head"}  # and its part under it
     for at, t in enumerate(texts):  # each is typed on its own piece
@@ -1742,3 +1747,629 @@ def test_a_pepakura_file_never_has_three_triangles_on_an_edge_or_two_facing_oppo
     whole = np.array([[0, 1, 2], [1, 0, 3]])  # nothing wrong: comes back as it was
     same_v, same_f, _ = pdo.two_faces_an_edge(v, whole, [edge], {(0, 1)}, np.array([0, 0]))
     assert same_v is v and same_f is whole
+
+
+def test_the_stadium_colour_shift_turns_hue_saturation_and_lightness_as_the_game_does():
+    import numpy as np
+
+    import stadium
+
+    red, grey = [1.0, 0.0, 0.0], [0.5, 0.5, 0.5]
+    out = stadium.shift_colours(np.array([red, grey]), 120 * 64, 0, 0, None)  # hue is in 64ths of a degree
+    assert np.allclose(out, [[0, 1, 0], grey], atol=1e-5)  # red a third of the way round is green
+    assert np.allclose(stadium.shift_colours(np.array([red]), -120 * 64, 0, 0, None), [[0, 0, 1]], atol=1e-5)
+    assert np.allclose(stadium.shift_colours(np.array([red]), 0, -8, 0, None), [grey], atol=1e-5)
+    pale = stadium.shift_colours(np.array([[0.5, 0.25, 0.25]]), 0, 4, 0, None)[0]
+    assert pale[0] > 0.5 and pale[1] < 0.25 and abs(pale[0] + pale[1] - 0.75) < 1e-5  # stronger, as light
+    every = np.array([[r, g, b] for r in range(32) for g in range(0, 32, 3) for b in range(0, 32, 5)]) / 31
+    back = stadium.shift_colours(every, 0, 0, 0, None)
+    assert np.array_equal((back * 31 + 0.5).astype(int), (every * 31 + 0.5).astype(int))  # no shift
+    curves = np.zeros((16, 256), ">u2")
+    curves[15] = 65535  # lightness step 8: everything as light as can be
+    curves[0] = np.arange(256) * 257  # step -8, here a curve that changes nothing
+    assert np.allclose(stadium.shift_colours(np.array([red]), 0, 0, 8, curves), [[1, 1, 1]], atol=1e-5)
+    assert np.allclose(stadium.shift_colours(np.array([red, grey]), 0, 0, -8, curves), [red, grey], atol=0.01)
+
+
+def _stadium_rom_with_shinies():
+    """A ROM image of zeros with a species table and a one-record-short archive of painted shinies."""
+    import stadium
+
+    rom = bytearray(stadium.SPECIES_TABLE + 16 * 253)
+
+    def rule(species, raw):
+        at = stadium.SPECIES_TABLE + 16 * (species - 1) + 4
+        rom[at : at + 4] = raw
+
+    rule(6, struct.pack(">hbb", 120 * 64, 0, 0))
+    rule(130, b"\xff\xff\xff\xff")
+    rule(201, struct.pack(">hbb", -64, 2, -3))
+    rule(25, struct.pack(">hbb", 640, 0, 1))
+    block = struct.pack(">16H", *([0x07C1] * 16))  # sixteen green texels
+    at = stadium.SHINY_ARCHIVE
+    rom[at : at + 16] = struct.pack(">IIII", 0xEF, 0, 0, 131)
+    rom[at + 16 + 16 * 130 : at + 24 + 16 * 130] = struct.pack(">II", 16 + 16 * 131, len(block))
+    rom[at + 16 + 16 * 131 : at + 16 + 16 * 131 + len(block)] = block
+    return bytes(rom), block
+
+
+def test_a_stadium_shiny_is_a_shift_or_a_painted_set_or_nothing():
+    import stadium
+
+    rom, _ = _stadium_rom_with_shinies()
+    assert stadium.shiny_rule(rom, 6) == (120 * 64, 0, 0)
+    assert stadium.shiny_rule(rom, 130) == "painted"
+    assert stadium.shiny_rule(rom, 7) is None  # all zero: the shiny looks the same
+    assert stadium.shiny_rule(rom, 260) == stadium.shiny_rule(rom, 201) == (-64, 2, -3)  # Unown's shapes
+    assert stadium.shiny_rule(rom, 279) == stadium.shiny_rule(rom, 25)
+    assert stadium.shiny_rule(rom, 0) is None and stadium.shiny_rule(rom, 300) is None
+
+
+def test_stadium_shiny_pictures_are_shifted_texel_by_texel_or_swapped_whole():
+    import stadium
+
+    rom, block = _stadium_rom_with_shinies()
+    model = stadium.Model.__new__(stadium.Model)
+    red, clear, ia = 0xF801, 0xF800, 0x80FF
+    model.d = bytes(0x40) + struct.pack(">16H", *([red, clear] * 8)) + struct.pack(">4H", ia, ia, red, clear)
+    model.tex_recs = [(0, 2, 4, 4, 0x40), (3, 2, 2, 1, 0x60)]  # an RGBA16 picture and a light-and-dark one
+    model.palettes = [(0x64, 2)]
+    model.species = 6
+    out = stadium.shiny_image(rom, 6, model)
+    assert out is not None and len(out) == len(model.d)
+    green = 0x07C1
+    assert struct.unpack_from(">16H", out, 0x40) == (green, clear) * 8  # see-through texels are left alone
+    assert struct.unpack_from(">4H", out, 0x60) == (ia, ia, green, clear)  # the palette turns, grey stays
+    model.species = 130
+    painted = stadium.shiny_image(rom, 130, model)
+    assert painted is not None and painted[0x40:0x60] == block  # the painted set, over the pictures
+    assert stadium.shiny_image(rom, 129, model) is None  # painted, but nothing in that record
+    model.species = 7
+    assert stadium.shiny_image(rom, 7, model) is None
+
+
+def _pdf(data: bytes) -> list[tuple[bytes, bytes | None]]:
+    """The objects of a PDF as pdfpage writes it, (dictionary, unpacked stream), in the order of
+    its table: fails where the table does not point at them."""
+    import re
+    import zlib
+
+    assert data[:5] == b"%PDF-" and data.rstrip().endswith(b"%%EOF")
+    start = re.search(rb"startxref\s+(\d+)", data)
+    assert start is not None
+    table = data[int(start.group(1)) :]
+    assert table[:4] == b"xref"
+    objects = []
+    for n, at in enumerate(re.findall(rb"(\d{10}) 00000 n ", table), 1):
+        head = b"%d 0 obj\n" % n
+        body = data[int(at) :]
+        assert body[: len(head)] == head
+        body = body[len(head) :]
+        cut = body.find(b"stream\n")
+        if 0 <= cut < body.index(b"endobj"):  # a dictionary and then its stream
+            length = re.search(rb"/Length (\d+)", body[:cut])
+            assert length is not None
+            raw = body[cut + 7 : cut + 7 + int(length.group(1))]
+            assert body[cut + 7 + len(raw) :].startswith(b"\nendstream")
+            objects.append((body[:cut], zlib.decompress(raw) if b"/FlateDecode" in body[:cut] else raw))
+        else:
+            objects.append((body[: body.index(b"\nendobj")], None))
+    return objects
+
+
+def _textured_tower():
+    import numpy as np
+    from PIL import Image
+
+    mesh = _tower()
+    rng = np.random.default_rng(3)
+    red = Image.fromarray(rng.integers(120, 255, (8, 8, 3)).astype(np.uint8))
+    blue = Image.fromarray(rng.integers(0, 120, (4, 16, 3)).astype(np.uint8))
+    mesh.textures, mesh.colors = [red, blue, red.copy()], [(200, 60, 60), (60, 60, 200), (200, 60, 60)]
+    mesh.mats = np.arange(len(mesh.faces)) % 3
+    mesh.uvs = rng.random((len(mesh.faces), 3, 2)) * 1.5  # some run over the texture's edge: it repeats
+    return mesh
+
+
+def test_a_vector_page_parses_carries_its_text_and_holds_each_texture_once(tmp_path):
+    import json
+    import re
+    from typing import Any
+
+    import numpy as np
+
+    import pdfpage
+    import unfold as uf
+
+    mesh = _textured_tower()
+    args = (mesh, tmp_path, "tower", uf.PAGES["a4"], uf.MARGIN_MM, 40, 5.0, 60, False)
+    kw: dict[str, Any] = {"tri_per_piece": 5.0, "weights": uf.HAND_WEIGHTS, "part_penalty": 9.0}
+    stats = uf.run(
+        *args, cover={"title": "Tower (test)", "by": "nobody"}, variants={"shiny": mesh.textures}, **kw
+    )
+    net = json.loads((tmp_path / "tower_unfold.json").read_text("utf-8"))
+    data = (tmp_path / "tower.pdf").read_bytes()
+    objects = _pdf(data)
+    heads = [h for h, _ in objects]
+    assert b"/Count %d " % (stats["pages"] + 1) in heads[1]  # a cover and the pages
+    pages = [h for h in heads if b"/Type /Page " in h]
+    assert len(pages) == stats["pages"] + 1 and all(b"/MediaBox [0 0 595.276 841.89]" in h for h in pages)
+    # each texture once however many materials and triangles show it, exactly as it is
+    pictures = [(h, s) for h, s in objects if b"/Subtype /Image" in h]
+    assert len(pictures) == 2 and sorted(s or b"" for _, s in pictures) == sorted(
+        t.tobytes() for t in mesh.textures[:2]
+    )
+    content = b"\n".join(
+        s for h, s in objects if s is not None and b"/Type" not in h and b"/Length1" not in h
+    )
+    assert content.count(b" Do Q") >= len(mesh.faces)  # every triangle shows its texture, through a clip
+    assert content.count(b" W n ") >= len(mesh.faces) and b" re f" not in content
+    # the words are text, each once to a reader: the white rim round a word is marked as no text of its own
+    shown = re.sub(rb"/Span <</ActualText \(\)>> BDC.*?EMC", b"", content, flags=re.S)
+    words = [w.decode("latin-1") for w in re.findall(rb"\((.*?)\) Tj", shown)]
+    assert "Tower \\(test\\)" in words and "nobody" in words
+    steps = [str(n + 1) for n in range(stats["pieces"])]
+    assert all(words.count(n) >= 1 for n in steps) and words.count("Head goes here") == len(net["goes_here"])
+    assert any(b"/FontFile2" in h or b"/BaseFont /Helvetica" in h for h in heads)
+    assert b" d\n" in content and b" c h" in content  # dashes are a dash pattern, a number's ring is curves
+    # without fold lines the pieces are named; the shiny pages are the same pages
+    bare = b"\n".join(s for _, s in _pdf((tmp_path / "tower_lineless.pdf").read_bytes()) if s is not None)
+    assert b"(Head) Tj" in bare and b"(Head) Tj" not in content
+    assert len(_pdf((tmp_path / "tower_shiny.pdf").read_bytes())) == len(objects)
+    first = (tmp_path / "tower_page1.png").read_bytes()
+    # as pictures, when asked: one image a page and no text, and the same first page as a picture
+    uf.run(*args, raster=True, **kw)
+    flat = (tmp_path / "tower.pdf").read_bytes()
+    assert (
+        flat[:4] == b"%PDF" and b"/Font" not in flat and (tmp_path / "tower_page1.png").read_bytes() == first
+    )
+    # the page is laid out by the same code either way: with a document the pictures are the same
+    pos, island, folded, edges = uf.unfold(mesh, (170, 257), 40, False, **kw)
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    place, count = uf.layout(pos, island, flaps, uf.PAGES["letter"], uf.MARGIN_MM)
+    draw = (mesh, pos, island, folded, edges, flaps, place, count, uf.PAGES["letter"], 60)
+    doc = pdfpage.Document(uf.PAGES["letter"], 60, "tower")
+    both = uf.render(*draw, doc=doc)
+    assert [im.tobytes() for im in both] == [im.tobytes() for im in uf.render(*draw)]
+    assert uf.render(*draw, doc=pdfpage.Document(uf.PAGES["letter"], 60), raster=False) == []
+    assert any(b"/MediaBox [0 0 612 792]" in h for h, _ in _pdf(doc.write()))
+    # a triangle that shows one point of its texture is that colour, with no image to place
+    flat_uv = pdfpage.Document((100, 100), 72)
+    sheet = flat_uv.canvas()
+    sheet.triangle(np.array([[10, 10], [60, 10], [10, 60.0]]), flat_uv.image(mesh.textures[0]), np.full((3, 2), 2.5),
+                   (0, 0, 0), (True, False, False), 1.2)  # fmt: skip
+    assert b" Do" not in sheet.content() and sheet.content().count(b" re f") == 2  # itself and its bleed
+
+
+def test_goes_here_and_seat_numbers_are_typed_into_the_pepakura_file(tmp_path):
+    import json
+
+    import join_parts as jp
+    import pdo
+    import unfold as uf
+
+    mesh = _tower()
+    page = uf.PAGES["a4"]
+    uf.run(mesh, tmp_path, "tower", page, uf.MARGIN_MM, 40, 5.0, 60, False, tri_per_piece=5.0,
+           weights=uf.HAND_WEIGHTS, part_penalty=9.0)  # fmt: skip
+    net = json.loads((tmp_path / "tower_unfold.json").read_text("utf-8"))
+    read = pdo.parse((tmp_path / "tower.pdo").read_bytes())
+    notes = [t for t in read["unfold"]["texts"] if t["font_size"] == pdo.NOTE_SIZE]
+    assert net["goes_here"] and all(m["printed"] for m in net["goes_here"])
+    assert [" ".join(t["lines"]) for t in notes] == ["Head goes here"] * len(net["goes_here"])
+    room = (page[0] - 2 * (uf.MARGIN_MM - 3), page[1] - 2 * (uf.MARGIN_MM - 3))  # a sheet's printable area
+    for t in notes:  # on its own sheet, three millimetres clear of the printable edge, on a piece
+        x, y, w, h = t["bbox"]
+        assert x % room[0] >= 3.0 - 1e-6 and x % room[0] + w <= room[0] - 3.0 + 1e-6
+        assert y % room[1] >= 3.0 - 1e-6 and y % room[1] + h <= room[1] - 3.0 + 1e-6
+        cx, cy = x + w / 2, y + h / 2
+        assert any(p["bbox"][0] < cx < p["bbox"][0] + p["bbox"][2] and p["bbox"][1] < cy < p["bbox"][1] + p["bbox"][3]
+                   for p in read["unfold"]["parts"])  # fmt: skip
+    # a note asked for over the edge of its sheet is moved in, on that sheet
+    pos, island, folded, edges = uf.unfold(
+        mesh, (170, 257), 40, False, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS
+    )
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    place, _ = uf.layout(pos, island, flaps, page, uf.MARGIN_MM)
+    asked = [
+        {"page": 1, "at": (209.0, 1.0), "lines": ["Left wing goes here"]},
+        {"page": 0, "at": (50, 50), "lines": []},
+    ]
+    again = pdo.parse(
+        pdo.write(mesh, pos, island, folded, edges, flaps, place, page, uf.MARGIN_MM, notes=asked)
+    )
+    (only,) = again["unfold"]["texts"]
+    assert only["lines"] == ["Left wing goes here"] and only["bbox"][1] == 3.0
+    assert only["bbox"][0] + only["bbox"][2] == 2 * room[0] - 3.0  # the second sheet is beside the first
+    # the number of the line a thin sheet is glued along, which a file cannot draw
+    fin = jp.sheet_roots(jp.seal_sheets(_body_with_fin(1.0)))
+    uf.run(fin, tmp_path, "fin", page, 15.0, 40, 5.0, 50, False, weights=uf.HAND_WEIGHTS)
+    seat = json.loads((tmp_path / "fin_unfold.json").read_text("utf-8"))["seats"][0]
+    typed = [t["lines"] for t in pdo.parse((tmp_path / "fin.pdo").read_bytes())["unfold"]["texts"]
+             if t["font_size"] == pdo.NOTE_SIZE]  # fmt: skip
+    assert seat["printed"] and typed == [[str(seat["id"])]]
+
+
+def test_the_instructions_say_marked_only_where_the_sheet_has_the_words(tmp_path):
+    import json
+    from typing import Any
+
+    import instructions
+    import unfold as uf
+
+    kw: dict[str, Any] = {"tri_per_piece": 5.0, "weights": uf.HAND_WEIGHTS, "part_penalty": 9.0}
+    uf.run(_tower(), tmp_path, "tower", uf.PAGES["a4"], uf.MARGIN_MM, 40, 5.0, 60, False, **kw)
+    text = (tmp_path / "tower_instructions.txt").read_text("utf-8")
+    assert '(marked "Head goes here").' in text and "not marked" not in text
+    net = json.loads((tmp_path / "tower_unfold.json").read_text("utf-8"))
+    net["goes_here"][0]["printed"] = False  # had the piece had no room for the words: where, in words
+    rows = instructions.build_steps(net)
+    text = instructions.instructions_text(net, "tower", rows)
+    row = next(r for r in rows if r["piece"] == net["goes_here"][0]["piece"])
+    ids = row["goes_here_how"]["Head"][1]
+    assert ids and f"numbered {instructions._spans(ids)} (not marked: the piece has no room" in text
+    cuts = {e["glue_id"] for e in net["edges"] if not e["folded"]}
+    assert set(ids) <= cuts  # the numbers are those of the tabs along the join
+    del net["goes_here"][0]["printed"]  # a net written before this was recorded says what it always said
+    assert "where the piece has room for the words" in instructions.instructions_text(
+        net, "tower", instructions.build_steps(net)
+    )
+    # a tower too small for the words: nothing is marked, and the instructions do not say it is
+    small = _tower(12.0)
+    small.part_names = ["Body", "Left wing"]
+    stats = uf.run(
+        small, tmp_path, "small", uf.PAGES["a4"], uf.MARGIN_MM, 40, 2.0, 60, False, small=(0.0, 0.0), **kw
+    )
+    net = json.loads((tmp_path / "small_unfold.json").read_text("utf-8"))
+    if net.get("goes_here"):  # so short a seam may not be marked at all
+        text = (tmp_path / "small_instructions.txt").read_text("utf-8")
+        assert all(not m["printed"] for m in net["goes_here"]) and '(marked "' not in text and stats["pieces"]
+        assert b"goes here" not in b"".join(s or b"" for _, s in _pdf((tmp_path / "small.pdf").read_bytes()))
+
+
+def test_a_slot_where_cards_cross_is_drawn_when_the_mesh_has_one():
+    import numpy as np
+
+    import pdfpage
+    import unfold as uf
+
+    mesh = _cube()
+    page = uf.PAGES["a4"]
+    pos, island, folded, edges = uf.unfold(mesh, (170, 257), 40, False, weights=uf.HAND_WEIGHTS)
+    place, count = uf.layout(pos, island, [], page, uf.MARGIN_MM)
+    draw = (mesh, pos, island, folded, edges, [], place, count, page, 100)
+    plain = uf.render(*draw)
+    corners = mesh.verts[mesh.faces[3]]
+    ends = (
+        corners.mean(0),
+        (corners[0] + corners[1]) / 2,
+    )  # from the middle of a face to the middle of a side
+    red = np.array(uf.SLOT_COLOUR)
+    for slots in ({3: [ends]}, [[ends] if i == 3 else [] for i in range(len(mesh.faces))]):
+        mesh.sheet_slot = slots
+        doc = pdfpage.Document(page, 100)
+        cut = uf.render(*draw, doc=doc)
+        mine = (np.abs(np.asarray(cut[place[int(island[3])][2]]).astype(int) - red).sum(2) < 30).sum()
+        there = (np.abs(np.asarray(plain[place[int(island[3])][2]]).astype(int) - red).sum(2) < 30).sum()
+        assert there == 0 and mine > 0.8 * np.linalg.norm(ends[1] - ends[0]) * 100 / 25.4
+        stroke = b"%s RG" % " ".join(pdfpage._f(c / 255) for c in red).encode()
+        assert sum(stroke in s for _, s in _pdf(doc.write()) if s is not None) == 1
+    mesh.sheet_slot = {}
+    assert [im.tobytes() for im in uf.render(*draw)] == [im.tobytes() for im in plain]
+
+
+def _feather(apex, axis, across, length=100.0, half=7.5, start=2.0):
+    """A feather drawn as a card of two triangles: from `start` to `length` along axis, `half` wide each way."""
+    import numpy as np
+
+    apex, axis, across = (np.asarray(x, float) for x in (apex, axis, across))
+    axis, across = axis / np.linalg.norm(axis), across / np.linalg.norm(across)
+    verts = np.array([apex + start * axis - half * across, apex + length * axis - half * across,
+                      apex + length * axis + half * across, apex + start * axis + half * across])  # fmt: skip
+    uvs = np.array([[[0, 0], [1, 0], [1, 1]], [[0, 0], [1, 1], [0, 1]]], float)
+    return {"verts": verts, "faces": np.array([[0, 1, 2], [0, 2, 3]]), "uvs": uvs, "back_uvs": uvs.copy(),
+            "mats": np.zeros(2, int), "back_mats": np.zeros(2, int), "part": None, "held": set()}  # fmt: skip
+
+
+def test_feathers_that_cross_at_one_spot_are_made_one_fan():
+    import numpy as np
+
+    import join_parts as jp
+
+    # four feathers from one spot, 20 degrees apart, turned 40 degrees about their own middle lines
+    # one way and the other in turn: every one passes through its neighbours near the root
+    cards = []
+    for n, deg in enumerate((-30, -10, 10, 30)):
+        axis = np.array([np.sin(np.radians(deg)), 0.0, np.cos(np.radians(deg))])
+        flat, tilt = np.cross([0.0, 1.0, 0.0], axis), np.radians(40) * (1 if n % 2 else -1)
+        cards.append(_feather((0, 0, 0), axis, np.cos(tilt) * flat + np.sin(tilt) * np.array([0, 1.0, 0])))
+    out, made = jp.fan_cards(cards, 1.0)
+    assert made == 1 and len(out) == 1
+    fan = out[0]
+    assert jp.parts(fan["faces"]).max() == 0  # one connected piece
+    users = jp.edge_users(fan["faces"])
+    assert max(len(u) for u in users.values()) == 2
+    for u in users.values():  # and one surface: the two triangles on an edge run along it opposite ways
+        if len(u) == 2:
+            (i, ki), (j, kj) = u
+            assert fan["faces"][i][ki] == fan["faces"][j][(kj + 1) % 3]
+    v, f = fan["verts"], fan["faces"]
+    area = np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1) / 2
+    assert (
+        area.min() > 1e-6 and 0.6 * 4 * 98 * 15 < area.sum() < 4 * 98 * 15
+    )  # each trimmed only near the root
+    assert abs(np.linalg.norm(v, axis=1).max() - np.hypot(100, 7.5)) < 1e-6  # every tip where it was
+    assert len(fan["held"]) == 1  # glued on by one edge of its narrow end
+    # flat, it opens as wide as the feathers stand apart: the angles at the apex side add up
+    assert len(fan["uvs"]) == len(f) == len(fan["back_uvs"]) == len(fan["mats"])
+    # feathers that do not cross, or too few of them, are left as they are
+    apart = [_feather((60.0 * k, 0, 0), (0, 0, 1), (1, 0, 0)) for k in range(4)]
+    assert jp.fan_cards(apart, 1.0)[1] == 0 and jp.fan_cards(cards[:2], 1.0)[1] == 0
+
+
+def test_corners_along_a_side_are_all_used_when_a_polygon_is_cut_into_triangles():
+    import numpy as np
+
+    import join_parts as jp
+
+    ring = np.array([[0, 0], [4, 0], [8, 0], [10, 0], [10, 10], [5, 10], [0, 10]], float)
+    tris = jp.ears(ring, 1e-9)
+    assert {i for t in tris for i in t} == set(range(len(ring))) and len(tris) == len(ring) - 2
+    area = sum(
+        (ring[b][0] - ring[a][0]) * (ring[c][1] - ring[a][1])
+        - (ring[b][1] - ring[a][1]) * (ring[c][0] - ring[a][0])
+        for a, b, c in tris
+    )
+    assert abs(area - 200) < 1e-9
+
+
+def _two_layers(quads, sheets, turned=()):
+    """Thin sheets as a front and a back 0.5 apart: quads = [(x0, x1)] strips 20 long in y at z = 0."""
+    import numpy as np
+
+    import unfold as uf
+
+    verts, faces, sheet = [], [], []
+    xs = sorted({x for q in quads for x in q})
+    for z in (0.0, -0.5):
+        verts += [(x, y, z) for x in xs for y in (0.0, 20.0)]
+    for n, (x0, x1) in enumerate(quads):
+        a, b = 2 * xs.index(x0), 2 * xs.index(x1)
+        front = [(a, b, b + 1), (a, b + 1, a + 1)]
+        back = [(c + 2 * len(xs), b_ + 2 * len(xs), a_ + 2 * len(xs)) for a_, b_, c in front]
+        if n in turned:
+            front, back = [t[::-1] for t in front], [t[::-1] for t in back]
+        faces += front + back
+        sheet += [2 * sheets[n]] * 2 + [2 * sheets[n] + 1] * 2
+    f = np.array(faces)
+    return uf.Mesh(np.array(verts, float), f, np.zeros((len(f), 3, 2)), np.zeros(len(f), int), [None],
+                   [(200, 30, 30)], sheet=np.array(sheet))  # fmt: skip
+
+
+def test_sheets_that_run_on_into_each_other_are_one_sheet():
+    import numpy as np
+
+    import join_parts as jp
+
+    # three boxes of one feather in a row, the middle one inside out, and a fourth standing apart
+    mesh = _two_layers([(0, 10), (10, 20), (20, 30), (50, 60)], [0, 1, 2, 3], turned=(1,))
+    out = jp.merge_sheets(mesh)
+    assert out.sheet is not None
+    assert sorted(np.unique(out.sheet).tolist()) == [0, 1, 2, 3]  # two sheets left
+    tri = out.verts[out.faces]
+    up = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])[:, 2] > 0
+    one = out.sheet // 2 == out.sheet[0] // 2
+    assert one.sum() == 12 and (~one).sum() == 4
+    front = one & (out.sheet % 2 == out.sheet[0] % 2)
+    assert front.sum() == 6 and up[front].all() and not up[one & ~front].any()  # all turned to face one way
+    assert np.allclose(tri[front][:, :, 2], 0)  # and the front is the layer that carries on from the first's
+    # nothing to merge: the mesh comes back as it was
+    alone = _two_layers([(0, 10), (50, 60)], [0, 1])
+    assert jp.merge_sheets(alone) is alone
+
+
+def test_two_sheets_that_cross_get_a_slot_each_from_opposite_ends():
+    import numpy as np
+
+    import join_parts as jp
+    import unfold as uf
+
+    # one card standing in the plane x = 0 up to y = 40, another lying in z = 0 from y = 20 on:
+    # they cross along x = z = 0 from y = 20 to 40
+    verts = [
+        (0, 0, -10),
+        (0, 0, 10),
+        (0, 40, 10),
+        (0, 40, -10),
+        (-10, 20, 0),
+        (10, 20, 0),
+        (10, 60, 0),
+        (-10, 60, 0),
+    ]
+    faces = [(0, 1, 2), (0, 2, 3), (2, 1, 0), (3, 2, 0), (4, 5, 6), (4, 6, 7), (6, 5, 4), (7, 6, 4)]
+    f = np.array(faces)
+    mesh = uf.Mesh(np.array(verts, float), f, np.zeros((8, 3, 2)), np.zeros(8, int), [None], [(200, 30, 30)],
+                   sheet=np.array([0, 0, 1, 1, 2, 2, 3, 3]))  # fmt: skip
+    out = jp.sheet_slots(mesh)
+    assert set(out.sheet_slot) <= {0, 1, 4, 5}  # marked on the fronts only
+    spans = {}
+    for face, segs in out.sheet_slot.items():
+        for a, b in segs:
+            assert abs(a[0]) < 1e-9 and abs(a[2]) < 1e-9 and abs(b[0]) < 1e-9 and abs(b[2]) < 1e-9
+            spans.setdefault(face // 4, []).extend([a[1], b[1]])
+    # each is cut from its own outline to the middle of the crossing, so that they slide together
+    assert abs(min(spans[0]) - 30) < 1e-6 and abs(max(spans[0]) - 40) < 1e-6
+    assert abs(min(spans[1]) - 20) < 1e-6 and abs(max(spans[1]) - 30) < 1e-6
+    # sheets that do not meet get none
+    apart = uf.Mesh(np.array(verts, float) + np.repeat([[0, 0, 0], [50, 0, 0]], 4, axis=0), f, mesh.uvs, mesh.mats,
+                    [None], [(200, 30, 30)], sheet=mesh.sheet)  # fmt: skip
+    assert jp.sheet_slots(apart).sheet_slot == {}
+
+
+def _said(boxes, parent):
+    """What each joint's surface is called, for boxes hung on a skeleton."""
+    import join_parts as jp
+
+    verts, faces, joint = _jointed(boxes)
+    part, names = jp.skeleton_parts(verts, faces, {"parent": parent, "joint": joint})
+    return {int(j): names[part[joint == j][0]] for j in sorted(set(joint.tolist()))}
+
+
+def test_the_points_of_a_star_are_points_and_it_has_no_head():
+    import math
+
+    # a disc with five points all round it, two joints each, and a gem on its front
+    parent = [-1, 0, 1]
+    boxes: list = [(1, (-3, -3, -1), (3, 3, 1)), (2, (-2.5, -2.5, 1), (2.5, 2.5, 2))]
+    for k in range(5):
+        a = math.radians(90 + 72 * k)
+        for step, half in ((4.5, 1.0), (6.5, 0.6)):
+            x, y = step * math.cos(a), step * math.sin(a)
+            parent.append(1 if half == 1.0 else len(parent) - 1)
+            boxes.append((len(parent) - 1, (x - half, y - half, -0.5), (x + half, y + half, 0.5)))
+    said = _said(boxes, parent)
+    assert said[1] == "Body" and said[2].startswith("Part at")
+    assert (
+        all(said[j].startswith("Point") for j in range(3, 13)) and len({said[j] for j in range(3, 13)}) == 5
+    )
+
+
+def test_a_turtle_with_limbs_all_round_is_no_star():
+    # arms, legs twice their size, cannons and a tail: as many branches off one joint as a star has
+    parent = [-1, 0, 1, 1, 1, 1, 1, 1, 1, 1]
+    boxes = [
+        (1, (-4, 3, -4), (4, 11, 4)),
+        (2, (-2.5, 11, -1), (2.5, 15, 4)),
+        (3, (4, 7, 0), (6, 8, 3)),
+        (4, (-6, 7, 0), (-4, 8, 3)),
+        (5, (1.5, 0, -1.5), (3.5, 3, 1.5)),
+        (6, (-3.5, 0, -1.5), (-1.5, 3, 1.5)),
+        (7, (3, 11, -3), (4.5, 12.5, 0)),
+        (8, (-4.5, 11, -3), (-3, 12.5, 0)),
+        (9, (-0.75, 3, -6.5), (0.75, 4.5, -4)),
+    ]
+    said = _said(boxes, parent)
+    assert (said[2], said[5], said[6], said[9]) == ("Head", "Left leg", "Right leg", "Tail")
+    assert not any(s.startswith("Point") for s in said.values())
+
+
+def test_nine_tails_are_tails_and_three_blades_of_a_flame_are_not_wings():
+    import math
+
+    # five tails fanned behind a biped, each two joints: none of them an arm, however much like pairs
+    parent = list(_BIPED[:10])
+    boxes: list = [b for b in _BIPED_BOXES if b[0] < 10]
+    for k in range(5):
+        a = math.radians(20 + 35 * k)
+        for reach, half in ((3.0, 0.7), (6.0, 0.6)):
+            x, y = reach * math.cos(a), 5 + reach * math.sin(a)
+            parent.append(1 if half == 0.7 else len(parent) - 1)
+            boxes.append(
+                (len(parent) - 1, (x - half, y - half, -4 - reach), (x + half, y + half, -2 - reach))
+            )
+    said = _said(boxes, parent)
+    assert (
+        all(said[j].startswith("Tail") for j in range(10, 20)) and len({said[j] for j in range(10, 20)}) == 5
+    )
+    assert (said[6], said[8], said[3]) == ("Left arm", "Left leg", "Head")
+    # wings: a flat pair off the chest that rises above it
+    wings = [(12, (3, 8, -3), (11, 16, -2.8)), (13, (-11, 8, -3), (-3, 16, -2.8))]
+    said = _said(_BIPED_BOXES + wings, [*_BIPED, 2, 2])
+    assert (said[12], said[13], said[6]) == ("Left wing", "Right wing", "Left arm")
+    # the same pair either side of a third blade like them, on a joint of its own behind the neck: a flame
+    flame = [
+        (12, (-2, 9, -3), (2, 19, -2.8)),
+        (13, (2, 9, -3), (9, 17, -2.8)),
+        (14, (-9, 9, -3), (-2, 17, -2.8)),
+    ]
+    said = _said(_BIPED_BOXES + flame, [*_BIPED, 2, 12, 12])
+    assert not any("wing" in s for s in said.values()) and said[6] == "Left arm"
+
+
+def test_a_serpent_is_body_from_end_to_end():
+    # the skeleton starts in the middle: a chain to the head one way, a longer one the other
+    parent = [-1, 0, 1, 2, 3, 4, 1, 6, 7, 8, 9, 10, 11]
+    boxes: list = [(1, (-1, 0, 0), (1, 2, 2))]
+    boxes += [(j, (-1, 0, 2 * (j - 1)), (1, 2, 2 * j)) for j in (2, 3)]
+    boxes += [(4, (-1.5, 0, 6), (1.5, 3, 9)), (5, (-1, 0, 9), (1, 1, 10.5))]  # a head, with a jaw
+    boxes += [(j, (-1, 0, -2 * (j - 5)), (1, 2, -2 * (j - 6))) for j in range(6, 13)]
+    said = _said(boxes, parent)
+    assert said[4] == said[5] == "Head"
+    assert (
+        said[6] == said[12] == "Body" and said[1] == "Body segment"
+    )  # the longer half is the body, not a tail
+    assert not any(s == "Tail" or "leg" in s or "arm" in s for s in said.values())
+
+
+def test_a_fish_has_fins_and_nothing_to_stand_on():
+    # a body, a tail fin on edge behind it (on a stalk), a flat fin either side and two small ones under it
+    parent = [-1, 0, 1, 1, 1, 1, 1, 2]
+    boxes = [
+        (1, (-2, 2, -4), (2, 8, 4)),
+        (2, (-0.3, 4, -6), (0.3, 6, -4)),
+        (7, (-0.1, 1, -10), (0.1, 9, -6)),
+        (3, (2, 4.9, -1), (5, 5.1, 2)),
+        (4, (-5, 4.9, -1), (-2, 5.1, 2)),
+        (5, (0.5, 0, -1), (0.7, 2, 1)),
+        (6, (-0.7, 0, -1), (-0.5, 2, 1)),
+    ]
+    said = _said(boxes, parent)
+    assert said == {
+        1: "Body",
+        2: "Tail",
+        3: "Left fin",
+        4: "Right fin",
+        5: "Left fin 2",
+        6: "Right fin 2",
+        7: "Tail",
+    }
+
+
+def test_a_chest_with_small_arms_and_a_head_on_it_is_body():
+    import numpy as np
+
+    import join_parts as jp
+
+    # hips 1 -> a large chest 2 -> small arms 3, 4 and a neck 5 -> head 6; legs 7, 8 and a tail 9 off the hips
+    parent = [-1, 0, 1, 2, 2, 2, 5, 1, 1, 1]
+    boxes = [
+        (1, (-3, 4, -3), (3, 7, 3)),
+        (2, (-4, 7, -3), (4, 13, 4)),
+        (3, (4, 9, 1), (5, 10, 3)),
+        (4, (-5, 9, 1), (-4, 10, 3)),
+        (5, (-2, 13, 0), (2, 15, 3)),
+        (6, (-2.5, 15, 0), (2.5, 18, 5)),
+        (7, (1, 0, -1), (3, 4, 1)),
+        (8, (-3, 0, -1), (-1, 4, 1)),
+        (9, (-1, 4, -8), (1, 6, -3)),
+    ]
+    verts, faces, joint = _jointed(boxes)
+    tri = verts[faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    limb = jp.skeleton_limbs(parent, joint, area, tri)["limb"]
+    assert limb[1] == limb[2] == 0 and limb[6] not in (0, limb[3], limb[4])
+    said = _said(boxes, parent)
+    assert (said[2], said[6], said[3], said[7], said[9]) == ("Body", "Head", "Left arm", "Left leg", "Tail")
+
+
+def test_legs_and_feet_on_chains_of_their_own_are_not_front_and_back_legs():
+    # a foot under each leg, hung on the hips beside it and not on the leg
+    boxes: list = [b for b in _BIPED_BOXES if b[0] not in (8, 9)]
+    boxes += [(8, (1, 1.5, -1), (2.5, 4, 1)), (9, (-2.5, 1.5, -1), (-1, 4, 1))]
+    boxes += [(12, (1, 0, -1), (2.5, 1.5, 1.5)), (13, (-2.5, 0, -1), (-1, 1.5, 1.5))]
+    said = _said(boxes, [*_BIPED, 1, 1])
+    assert said[12].startswith("Left leg") and said[13].startswith("Right leg")
+    assert not any("front" in s or "back" in s for s in said.values())
+
+
+def test_a_long_model_is_made_no_longer_than_the_longest_side_allowed():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import join_parts as jp
+
+    standing = SimpleNamespace(verts=np.array([[0, 0, 0], [50, 100, 40]], float))
+    lying = SimpleNamespace(verts=np.array([[0, 0, 0], [300, 100, 40]], float))
+    assert jp.fit_height(standing, 170.0) == 170.0  # 85 mm wide at 170 tall: as asked
+    assert abs(jp.fit_height(lying, 170.0) - 80.0) < 1e-9  # 240 mm long, so 80 tall

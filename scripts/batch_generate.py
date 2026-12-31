@@ -463,14 +463,15 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             shown = "as stored" if pose is None else f"{pose}, frame {frame or 0}"
             stadium.pose_sheet(rom, d).save(folder / sub / "poses.png")
             idle(root, [d], rom_path, None, [])
-        mesh, joined = join_parts.join(source, blender, height_mm=ROM_HEIGHT_MM)
+        tall = join_parts.fit_height(source, ROM_HEIGHT_MM)
+        mesh, joined = join_parts.join(source, blender, height_mm=tall)
         for typed in join_parts.apply_part_names(mesh, folder / sub / "parts.json"):
             print("    part name typed by hand:", typed)
-        mesh.scale = ROM_HEIGHT_MM / float(np.ptp(mesh.verts[:, 1]))
+        mesh.scale = tall / float(np.ptp(mesh.verts[:, 1]))
         pv.turnaround([mesh]).save(folder / sub / "sheet.png")
         page = uf.PAGES["a4"]
         front = stadium.cover(stadium.species_name(d), GAME_FOLDER[sub], pv.turnaround([mesh], 500))
-        shiny = xd.shiny_textures(disc, names[at] + ".fsys", mesh) if disc_path else None
+        shiny = xd.shiny_textures(disc, names[at] + ".fsys", mesh) if disc_path else stadium.shiny_textures(rom, d, mesh)  # fmt: skip
         variants = {"shiny": shiny} if shiny else None
         print(f"{d}: joined, {len(mesh.faces)} triangles; unfolding ...")
         stats = uf.run(mesh, folder / sub, "model", page, uf.MARGIN_MM, uf.MAX_FACES, 5.0, 150, False, cover=front,
@@ -769,5 +770,8 @@ def main():
 
 
 if __name__ == "__main__":
+    import faulthandler
+
+    faulthandler.enable()  # a native fault (an illegal instruction, say) leaves the Python stack in the log
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
     main()

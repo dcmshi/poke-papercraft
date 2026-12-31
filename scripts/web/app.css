@@ -352,7 +352,12 @@ a.step:hover { border-color: var(--ink); }
 .filerow:first-child .file.mini { background: var(--mat); border-color: var(--mat); color: var(--sheet); }
 .filerow:first-child .file.mini:hover { filter: brightness(1.1); }
 
-.parts { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--soft); }
+.parts { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--soft);
+  display: grid; grid-template-columns: minmax(0, 560px) minmax(300px, 1fr); gap: 8px 24px; align-items: start; }
+.parts .viewer { position: sticky; top: 12px; }
+.parts .viewer iframe { aspect-ratio: 1; min-height: 320px; max-height: 80vh; }
+.partnames tbody tr:hover, .partnames tbody tr:focus-within, .partnames tbody tr.hot { background: var(--soft); }
+.partnames tbody tr.hot th { color: var(--mat); }
 .parts h3 { font-size: 16px; margin-bottom: 4px; }
 .parts .hint { max-width: 640px; }
 .parts .tablewrap { max-width: 640px; margin-bottom: 10px; }
@@ -461,4 +466,8 @@ a.step:hover { border-color: var(--ink); }
   .jobs { width: 100vw; }
   dialog dl { grid-template-columns: 1fr; gap: 2px; }
   dialog dd { margin-bottom: 8px; }
+}
+@media (max-width: 900px) {
+  .parts { grid-template-columns: minmax(0, 1fr); }
+  .parts .viewer { position: static; order: -1; max-width: 480px; }
 }

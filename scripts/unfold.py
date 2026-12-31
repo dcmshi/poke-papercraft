@@ -22,11 +22,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script folder from the path
 import assemble  # noqa: E402
 import instructions  # noqa: E402
+import pdfpage  # noqa: E402
 import pdo as pdo_format  # noqa: E402
 import viewer  # noqa: E402
 
@@ -117,6 +118,9 @@ class Mesh:
     sheet_root: set = field(default_factory=set)  # edges (v1, v2) of a loose sheet where it meets the body
     # for each of those edges, where its two ends lie on the body: [(face, (three weights of its corners))] * 2
     sheet_seat: dict = field(default_factory=dict)
+    # slots to cut where two sheets pass through each other, so that they slide into one another:
+    # {front face of a sheet: [(end, end)]}, each end a point in space on that face, in the mesh's units
+    sheet_slot: dict = field(default_factory=dict)
 
 
 def mesh_from_pdo(model) -> Mesh:
@@ -1199,10 +1203,16 @@ def fill_triangle(img: np.ndarray, p: np.ndarray, tex: np.ndarray | None, t: np.
     view[inside] = tex[ty, tx]
 
 
-def dashed(draw: ImageDraw.ImageDraw, a, b, pattern, width, fill=(0, 0, 0)):
+def dashed(draw, a, b, pattern, width, fill=(0, 0, 0)):
+    """A dashed line on an ImageDraw or a pdfpage.Pen: one stroke with a dash pattern on a vector page."""
     length = math.dist(a, b)
     if length < 1e-6:
         return
+    if isinstance(draw, pdfpage.Pen):
+        draw.dash(a, b, pattern, width, fill)
+        draw = draw.d
+        if draw is None:
+            return
     ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
     s, i = 0.0, 0
     while s < length:
@@ -1232,12 +1242,20 @@ def render(
     marks: list | None = None,
     hide_fold_deg: float | None = None,
     seats: list | None = None,
+    written: list | None = None,
+    doc: pdfpage.Document | None = None,
+    raster: bool = True,
 ):
     """Page images. labels = {island id: build step}, drawn as a circled number on each piece;
     names = {island id: body part}, written under the number as the designers name their pieces;
     marks = limb_joins(): "Head goes here" where a limb joins a piece. A fold flatter than
     hide_fold_deg (HIDE_FOLD_DEG) gets no line. seats, a list, is given write_seats()'s rows: how
-    the number of each line a thin sheet is glued along was written."""
+    the number of each line a thin sheet is glued along was written; written, a list, is given
+    write_marks()'s rows: the "goes here" marks that had room.
+
+    doc: the pages are also added to this PDF as vectors (textured triangles under real lines and
+    text), laid out exactly as the pictures; with raster=False only that is done and no picture is
+    made (the list returned is empty). dpi is then only the unit the page is laid out in."""
     hide = math.radians(HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
     k = dpi / 25.4
     w_px, h_px = round(page[0] * k), round(page[1] * k)
@@ -1248,11 +1266,11 @@ def render(
         q[..., 1] = h_px - q[..., 1]  # y up on paper, so pieces are not mirrored
         return q
 
-    imgs = [np.full((h_px, w_px, 3), 255, np.uint8) for _ in range(pages)]
+    imgs = [np.full((h_px, w_px, 3), 255, np.uint8) for _ in range(pages if raster else 0)]
     # the pixels that were coloured, exactly: one counted as coloured that was not would run white outwards
-    inked = [np.zeros((h_px, w_px), np.uint8) for _ in range(pages)]
+    inked = [np.zeros((h_px, w_px), np.uint8) for _ in imgs]
     texs = [np.asarray(t) if t is not None else None for t in mesh.textures]
-    for i in range(len(mesh.faces)):
+    for i in range(len(mesh.faces) if raster else 0):
         isl = int(island[i])
         tex = texs[mesh.mats[i]] if mesh.mats[i] < len(texs) else None
         t = mesh.uvs[i] * (tex.shape[1], tex.shape[0]) if tex is not None else mesh.uvs[i]
@@ -1269,7 +1287,19 @@ def render(
                 done |= take
 
     out = [Image.fromarray(a) for a in imgs]
-    draws = [ImageDraw.Draw(im) for im in out]
+    sheets = [doc.canvas() for _ in range(pages)] if doc is not None else [None] * pages
+    if doc is not None:  # the same triangles as vectors: each texture once, shown through each triangle
+        pics = [doc.image(t) if t is not None else None for t in mesh.textures]
+        for i, tri in enumerate(mesh.faces):
+            isl = int(island[i])
+            pic = pics[mesh.mats[i]] if mesh.mats[i] < len(pics) else None
+            t = mesh.uvs[i] * (pic.width, pic.height) if pic is not None else mesh.uvs[i]
+            edge = [tuple(sorted((int(tri[j]), int(tri[(j + 1) % 3])))) not in folded for j in range(3)]
+            sheets[place[isl][2]].triangle(
+                to_px(isl, pos[i]), pic, t, mesh.colors[mesh.mats[i]], edge, BLEED_MM
+            )
+    # what draws the lines and words: on the picture, on the vector page, or on both
+    draws = [pdfpage.Pen(out[n] if raster else None, sheets[n]) for n in range(pages)]
     font = ImageFont.load_default(size=max(8, round(1.9 * k)))
     lw = max(1, round(0.18 * k))
     edge_of = {e.key: e for e in edges}
@@ -1307,15 +1337,18 @@ def render(
             left, top, right, bottom = font.getbbox(text, anchor="mm", stroke_width=1)
             if right - left > room:
                 continue
-            tile = Image.new("RGBA", (round(right - left) + 6, round(bottom - top) + 6), (255, 255, 255, 0))
-            ImageDraw.Draw(tile).text((tile.width / 2, tile.height / 2), text, fill=(*FOLD_OVER_COLOUR, 255), font=font,
-                                      anchor="mm", stroke_width=1, stroke_fill=(255, 255, 255, 255))  # fmt: skip
             turn = math.degrees(math.atan2(-(b[1] - a[1]), b[0] - a[0]))
             turn = turn - 180 if turn > 90 else turn + 180 if turn <= -90 else turn  # never upside down
-            tile = tile.rotate(turn, expand=True, resample=Image.Resampling.BICUBIC)
             c = (a + b) / 2 + inward * ((bottom - top) / 2 + 0.9 * k)
-            out[place[isl][2]].paste(
-                tile, (round(c[0] - tile.width / 2), round(c[1] - tile.height / 2)), tile
+            draws[place[isl][2]].words(
+                c,
+                text,
+                font,
+                FOLD_OVER_COLOUR,
+                1,
+                (round(right - left) + 6, round(bottom - top) + 6),
+                turn,
+                True,
             )
             break
     for fl in flaps:
@@ -1363,6 +1396,27 @@ def render(
                     dashed(d, tuple(mid), tuple(b), (0.8 * k, 0.6 * k), width, colour)
                 else:
                     d.line([tuple(a), tuple(b)], fill=colour, width=width)
+    # where another card passes through this one: a slit to cut, as mesh.sheet_slot gives them
+    # ({face: [(a, b)]}, or a list with one such list a face: the two ends of each slit as points
+    # in space on that face, in the mesh's units). Solid and red, white round it, on every kind of page.
+    slots = getattr(mesh, "sheet_slot", None)
+    if slots:
+        cut = []
+        for i, segs in slots.items() if isinstance(slots, dict) else enumerate(slots):
+            if not segs or not 0 <= int(i) < len(mesh.faces):
+                continue
+            i, isl = int(i), int(island[int(i)])
+            c = mesh.verts[mesh.faces[i]]
+            for a, b in segs:  # each end as weights of the face's corners, then on the sheet with them
+                w = np.linalg.lstsq(np.stack([c[0] - c[2], c[1] - c[2]], 1),
+                                    np.stack([np.asarray(a, float) - c[2], np.asarray(b, float) - c[2]], 1),
+                                    rcond=None)[0]  # fmt: skip
+                ends = to_px(isl, np.stack([w[0], w[1], 1 - w[0] - w[1]], 1) @ pos[i])
+                cut.append((isl, tuple(ends[0]), tuple(ends[1])))
+                taken.setdefault(isl, []).append((*(ends.min(0) - 0.5 * k), *(ends.max(0) + 0.5 * k)))
+        for colour, width in (((255, 255, 255), wide + 2 * rim), (SLOT_COLOUR, wide)):
+            for isl, a, b in cut:
+                draws[place[isl][2]].line([a, b], fill=colour, width=width)
     if labels:
         big = ImageFont.load_default(size=max(12, round(3.4 * k)))
         best: dict[int, tuple[float, np.ndarray]] = {}
@@ -1393,11 +1447,13 @@ def render(
                 half = d.textlength(names[isl], font=font) / 2
                 taken[isl].append((c[0] - half, c[1] + r + 0.4 * k, c[0] + half, c[1] + r + 2.8 * k))
     if strokes:
-        rows = write_seats(out, strokes, pos, island, to_px, place, taken, k)
+        rows = write_seats(draws, strokes, pos, island, to_px, place, taken, k)
         if seats is not None:
             seats.extend(rows)
     if marks:
-        write_marks(out, marks, pos, island, to_px, place, taken, k, drawn)
+        rows = write_marks(draws, marks, pos, island, to_px, place, taken, k, drawn)
+        if written is not None:
+            written.extend(rows)
     return out
 
 
@@ -1427,7 +1483,7 @@ def limb_joins(mesh: Mesh, pos, island, folded, edges, min_len: float = GOES_HER
             pa, pb = int(island[fa]), int(island[fb])
             on, limb = main[pa], main[pb]
             name = mesh.part_names[limb]
-            if pa == pb or on == limb or name == "Body" or name.startswith("Part at"):
+            if pa == pb or on == limb or name == "Body" or name.startswith(("Part at", "Body segment")):
                 continue
             if mesh.part_names[on] != "Body" and total[on] <= total[limb]:
                 continue
@@ -1444,6 +1500,7 @@ def limb_joins(mesh: Mesh, pos, island, folded, edges, min_len: float = GOES_HER
     ]
 
 
+SLOT_COLOUR = (215, 30, 30)  # a slit to cut where another card passes through (mesh.sheet_slot)
 GOES_HERE_FOLD_MM = 4.0  # "goes here" is written this much further from its seam to cross one fold line fewer
 
 
@@ -1472,8 +1529,10 @@ def write_marks(
     glue numbers and each other; where a piece has no such room it gets no mark. folds = {piece:
     [(a, b)]}, the fold lines drawn on each piece in pixels: the words keep off them where a spot
     not much further from the seam lets them. Returns the marks written: {piece, part, box (x0, y0,
-    x1, y1) in pixels, page}.
+    x1, y1) in pixels, page, turned (written up the page)}. out: the page pictures, or the
+    pdfpage.Pen of each page.
     """
+    out = [o if isinstance(o, pdfpage.Pen) else pdfpage.Pen(o) for o in out]
     font = ImageFont.load_default(size=max(8, round(GOES_HERE[0] * k)))
     halo = max(1, round(0.25 * k))
     faces_of: dict[int, list[int]] = {}
@@ -1533,14 +1592,12 @@ def write_marks(
                     best = (cost, i, turned, box)
         if best is not None:
             _, i, turned, box = best
-            tile = Image.new("RGBA", (round(2 * half[0]) + 4, round(2 * half[1]) + 4), (255, 255, 255, 0))
-            ImageDraw.Draw(tile).text((tile.width / 2, tile.height / 2), text, fill=(85, 85, 85, 255), font=font,
-                                      anchor="mm", stroke_width=halo, stroke_fill=(255, 255, 255, 255))  # fmt: skip
-            if turned:
-                tile = tile.rotate(90, expand=True)
-            im.paste(tile, (round(spots[i, 0] - tile.width / 2), round(spots[i, 1] - tile.height / 2)), tile)
+            im.words(spots[i], text, font, (85, 85, 85), halo, (round(2 * half[0]) + 4, round(2 * half[1]) + 4),
+                     90.0 if turned else 0.0)  # fmt: skip
             taken.setdefault(isl, []).append(box)
-            written.append({"piece": isl, "part": m["part"], "box": box, "page": place[isl][2]})
+            written.append(
+                {"piece": isl, "part": m["part"], "box": box, "page": place[isl][2], "turned": turned}
+            )
     return written
 
 
@@ -1666,8 +1723,10 @@ def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict
     one spot are ringed and share one list of numbers, led to the ring by a thin line; a single line
     left over has its number led to it. A number with no room anywhere on its piece is not written
     (the instructions then say so). The boxes written are added to taken. Returns, for each stroke,
-    {id, piece, sheet, how ("beside", "led", "grouped" or "none"), box in pixels or None}.
+    {id, piece, sheet, how ("beside", "led", "grouped" or "none"), box in pixels or None, text (the
+    lines written in that box)}. out: the page pictures, or the pdfpage.Pen of each page.
     """
+    out = [o if isinstance(o, pdfpage.Pen) else pdfpage.Pen(o) for o in out]
     font = ImageFont.load_default(size=max(8, round(1.9 * k)))
     halo, thin = max(1, round(0.25 * k)), max(1, round(0.2 * k))
     high = font.getbbox("0123456789", anchor="mm", stroke_width=halo)
@@ -1680,6 +1739,7 @@ def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict
     for s in sorted(strokes, key=lambda s: s["id"]):
         by_piece.setdefault(s["piece"], []).append(s)
     rows, leads, words = [], [], []
+    said: dict[tuple, list] = {}  # the lines written in each box
     for isl, some in by_piece.items():
         tri = to_px(isl, pos[faces_of[isl]])
         boxes = taken.setdefault(isl, [])
@@ -1715,6 +1775,7 @@ def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict
             box = (c[0] - half[0], c[1] - half[1], c[0] + half[0], c[1] + half[1])
             boxes.append(box)
             words.append((isl, lines, c))
+            said[box] = lines
             return box
 
         left = []
@@ -1824,10 +1885,9 @@ def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict
                         }
                         for n in g["ids"]
                     ]
-    draws = {}
     for colour, width in (((255, 255, 255), thin + 2 * halo), (FOLD_OVER_COLOUR, thin)):
         for isl, a, b, around in leads:
-            d = draws.setdefault(place[isl][2], ImageDraw.Draw(out[place[isl][2]]))
+            d = out[place[isl][2]]
             if float(np.linalg.norm(b - a)) > 0.5 * k:
                 d.line([tuple(a), tuple(b)], fill=colour, width=width)
             if around is not None:
@@ -1836,10 +1896,12 @@ def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict
                 r = width / 2 + 0.3 * k
                 d.ellipse([b[0] - r, b[1] - r, b[0] + r, b[1] + r], fill=colour)
     for isl, lines, c in words:
-        d = draws.setdefault(place[isl][2], ImageDraw.Draw(out[place[isl][2]]))
+        d = out[place[isl][2]]
         for i, text in enumerate(lines):
             d.text((c[0], c[1] + (i - (len(lines) - 1) / 2) * high), text, fill=FOLD_OVER_COLOUR, font=font,
                    anchor="mm", stroke_width=halo, stroke_fill=(255, 255, 255))  # fmt: skip
+    for r in rows:
+        r["text"] = said.get(r["box"]) if r["box"] else None
     return rows
 
 
@@ -1897,13 +1959,15 @@ def piece_parts(mesh: Mesh, pos, island) -> dict[int, str]:
 
 
 def cover_page(
-    page, dpi: int, title: str, by: str, picture: Image.Image | None, notes: list[str]
-) -> Image.Image:
-    """A first page as the designers' packs have: what the model is, who made it, and a picture of it built."""
+    page, dpi: int, title: str, by: str, picture: Image.Image | None, notes: list[str],
+    doc: pdfpage.Document | None = None,
+) -> Image.Image:  # fmt: skip
+    """A first page as the designers' packs have: what the model is, who made it, and a picture of it built.
+    doc: the page is also added to this PDF, its words as text and its picture as it is."""
     k = dpi / 25.4
     w, h = round(page[0] * k), round(page[1] * k)
     im = Image.new("RGB", (w, h), (255, 255, 255))
-    d = ImageDraw.Draw(im)
+    d = pdfpage.Pen(im, doc.canvas() if doc is not None else None)
     plain = str.maketrans("éèêáàíóúñü", "eeeaaiounu")  # the built-in font has no accented letters
     title, by = title.translate(plain), by.translate(plain)
     d.text(
@@ -1920,6 +1984,11 @@ def cover_page(
         scale = min(room[0] / picture.width, room[1] / picture.height)
         shown = picture.convert("RGB").resize((round(picture.width * scale), round(picture.height * scale)))
         im.paste(shown, (round((w - shown.width) / 2), round(y)))
+        if d.canvas is not None:  # the picture itself, not this page's smaller copy of it
+            left = round((w - shown.width) / 2)
+            d.canvas.picture(
+                picture.convert("RGB"), (left, round(y), left + shown.width, round(y) + shown.height)
+            )
         y += shown.height + 10 * k
     small = ImageFont.load_default(size=round(3.6 * k))
     for line in notes:
@@ -1930,10 +1999,13 @@ def cover_page(
 
 def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, flap, dpi, keep_seams, lines=True,
         tri_per_piece=TRI_PER_PIECE, cover: dict | None = None, variants: dict | None = None,
-        hide_fold_deg: float | None = None, **kw):  # fmt: skip
+        hide_fold_deg: float | None = None, raster: bool = False, **kw):  # fmt: skip
     """Unfold and write the pages. cover = {"title", "by", "picture"} adds a first page with them.
     variants = {"shiny": textures} also writes the pages with those textures in place of the mesh's own.
-    margin is in mm (the designers' is MARGIN_MM); folds flatter than hide_fold_deg get no line."""
+    margin is in mm (the designers' is MARGIN_MM); folds flatter than hide_fold_deg get no line.
+
+    The PDFs are vector pages (pdfpage.py): sharp at any zoom, their words real text. raster=True
+    writes each page as one picture of dpi dots an inch instead, as <name>_page1.png always is."""
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
     pos, island, folded, edges = unfold(mesh, area, max_faces, keep_seams, tri_per_piece, **kw)
     flaps = make_flaps(mesh, pos, island, folded, edges, flap)
@@ -1984,20 +2056,41 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
         seat_rows: list[dict] = []  # how each page set numbered the lines thin sheets are glued along
         (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
-        front = []
-        if cover:
-            notes = [f"{stats['pieces']} pieces on {pages} pages. Solid lines are cuts, dashed are mountain folds,",
-                     "dash-dot are valley folds. A tab and the edge it glues to carry the same number.",
-                     f"Build in the order of the circled numbers; {name}_instructions.txt says where each piece goes."]  # fmt: skip
-            front = [cover_page(page, dpi, cover["title"], cover.get("by", ""), cover.get("picture"), notes)]
-        imgs = front + render(
-            mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose,
-            marks=marks, hide_fold_deg=hide_fold_deg, seats=seat_rows,
-        )  # fmt: skip
-        buf = io.BytesIO()
-        imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
-        (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())
-        imgs[len(front)].save(out_dir / f"{name}_page1.png")
+        notes = [f"{stats['pieces']} pieces on {pages} pages. Solid lines are cuts, dashed are mountain folds,",
+                 "dash-dot are valley folds. A tab and the edge it glues to carry the same number.",
+                 f"Build in the order of the circled numbers; {name}_instructions.txt says where each piece goes."]  # fmt: skip
+        mark_rows: list[list] = []  # the "goes here" marks each page set had room for
+        seat_from: list[int] = []  # where each page set's rows start in seat_rows
+
+        def print_pages(m: Mesh, with_lines: bool, names: dict | None = None, pictures: bool = False):
+            """One set of pages: the PDF, and the pictures of its pages where they were made."""
+            got: list[dict] = []
+            mark_rows.append(got)
+            seat_from.append(len(seat_rows))
+            doc = None if raster else pdfpage.Document(page, dpi, name)
+            front = (
+                [cover_page(page, dpi, cover["title"], cover.get("by", ""), cover.get("picture"), notes, doc)]
+                if cover
+                else []
+            )
+            imgs = render(
+                m, pos, island, folded, edges, flaps, place, pages, page, dpi, with_lines, step_of, loose, names,
+                marks=marks, hide_fold_deg=hide_fold_deg, seats=seat_rows, written=got, doc=doc,
+                raster=raster or pictures,
+            )  # fmt: skip
+            if doc is not None:
+                return doc.write(), imgs
+            buf = io.BytesIO()
+            (front + imgs)[0].save(
+                buf, "PDF", save_all=True, append_images=(front + imgs)[1:], resolution=dpi
+            )
+            return buf.getvalue(), imgs
+
+        data, imgs = print_pages(mesh, lines, pictures=True)
+        (out_dir / f"{name}.pdf").write_bytes(data)
+        imgs[0].save(out_dir / f"{name}_page1.png")
+        if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
+            (out_dir / f"{name}_lineless.pdf").write_bytes(print_pages(mesh, False, named)[0])
         import pdo  # the net as a Pepakura file too, which the designers' packs use as 3D instructions
 
         typed = dict(named)  # a fold-over piece says so in the Pepakura file as well, beside its name
@@ -2005,45 +2098,40 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
             typed[isl] = (
                 typed.get(isl, "") + "\n" + FOLD_OVER_TEXT[2]
             ).strip()  # two short lines: a long one runs over its neighbours
+        # what the pages say beyond that, typed where the last set of pages (the one that names its
+        # pieces, as the file does) has it: "Head goes here", and the number of each line a thin
+        # sheet is glued along (a file cannot hold the line)
+        k = dpi / 25.4
+        said = {
+            (m["page"], m["box"]): [m["part"], "goes here"] if m["turned"] else [f"{m['part']} goes here"]
+            for m in mark_rows[-1]
+        }
+        for r in seat_rows[seat_from[-1] :]:
+            if r["box"] and r["text"]:
+                said[(place[r["piece"]][2], r["box"])] = list(r["text"])
+        typed_notes = [
+            {"page": n, "at": ((b[0] + b[2]) / 2 / k, (b[1] + b[3]) / 2 / k), "lines": text}
+            for (n, b), text in said.items()
+        ]
         (out_dir / f"{name}.pdo").write_bytes(
             pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap, labels=step_of, names=typed,
-                      hide_fold_deg=HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
+                      hide_fold_deg=HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg, notes=typed_notes)
         )  # fmt: skip
-        if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
-            bare = front + render(
-                mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose, named,
-                marks=marks, seats=seat_rows,
-            )  # fmt: skip
-            buf = io.BytesIO()
-            bare[0].save(buf, "PDF", save_all=True, append_images=bare[1:], resolution=dpi)
-            (out_dir / f"{name}_lineless.pdf").write_bytes(buf.getvalue())
         for label, textures in (variants or {}).items():  # the same net in other colours (a shiny)
             other = Mesh(mesh.verts, mesh.faces, mesh.uvs, mesh.mats, list(textures), mesh.colors,
                          scale=mesh.scale, sheet=mesh.sheet, sheet_seat=mesh.sheet_seat)  # fmt: skip
+            for extra in ("sheet_slot",):  # what a newer mesh may carry that the pages draw
+                if getattr(mesh, extra, None) is not None:
+                    setattr(other, extra, getattr(mesh, extra))
             for kind, with_lines in (("", True), ("_lineless", False)):
                 if with_lines and not lines:
                     continue
-                pgs = front + render(
-                    other,
-                    pos,
-                    island,
-                    folded,
-                    edges,
-                    flaps,
-                    place,
-                    pages,
-                    page,
-                    dpi,
-                    with_lines,
-                    step_of,
-                    loose,
-                    marks=marks,
-                    hide_fold_deg=hide_fold_deg,
-                    seats=seat_rows,
+                (out_dir / f"{name}_{label}{kind}.pdf").write_bytes(print_pages(other, with_lines)[0])
+        if marks:  # a mark counts as printed where every set of pages had room for it
+            for row, m in zip(net["goes_here"], marks, strict=True):
+                row["printed"] = all(
+                    any(w["piece"] == m["piece"] and w["part"] == m["part"] for w in got) for got in mark_rows
                 )
-                buf = io.BytesIO()
-                pgs[0].save(buf, "PDF", save_all=True, append_images=pgs[1:], resolution=dpi)
-                (out_dir / f"{name}_{label}{kind}.pdf").write_bytes(buf.getvalue())
         if seat_rows:  # which lines are on which piece, and the numbers some page had no room for
             at = {isl: n for n, isl in enumerate(ids)}
             shown: dict[tuple, bool] = {}
@@ -2078,7 +2166,9 @@ def main():
     ap.add_argument(
         "--tri-per-piece", type=float, default=TRI_PER_PIECE, help="aim for this many triangles a piece"
     )
-    ap.add_argument("--dpi", type=int, default=200)
+    ap.add_argument("--dpi", type=int, default=200, help="dots an inch of the page pictures")
+    ap.add_argument("--raster", action="store_true",
+                    help="write each PDF page as one picture, not as vector lines and text")  # fmt: skip
     ap.add_argument("--texture", type=Path, help="texture image for an OBJ")
     ap.add_argument("--keep-seams", action="store_true", help="PDO only: keep the designer's cuts")
     ap.add_argument("--lineless", action="store_true", help="write only the pages without fold lines")
@@ -2091,7 +2181,7 @@ def main():
         mesh.scale = (a.height_mm or 150.0) / float(np.ptp(mesh.verts[:, 1]))
     stats = run(mesh, a.out_dir, a.model.stem, PAGES[a.page], a.margin, a.max_faces, a.flap, a.dpi,
                 a.keep_seams, not a.lineless, a.tri_per_piece, hide_fold_deg=a.hide_fold_deg,
-                part_penalty=a.part_penalty)  # fmt: skip
+                raster=a.raster, part_penalty=a.part_penalty)  # fmt: skip
     for k, v in stats.items():
         if k != "build_warnings":
             print(f"{k:>30}: {v}")

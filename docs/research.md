@@ -358,9 +358,20 @@ followed by the lock setting, which was confirmed against their Mudkip file). Pe
 opens the result with every piece where it is on our pages, textured, with fold lines.
 
 **Shiny colours.** Pokemon XD keeps a second archive for 35 species with the same model and other
-pictures; the same net is printed with those. Stadium 2's model files hold no second set of
-pictures and no palettes (Gyarados's file is blue throughout), so that game recolours as it runs.
-Where it does so was not found.
+pictures; the same net is printed with those. Stadium 2 has one model per species and recolours
+it after loading. A table at 0x3FED000 (16 bytes a species) holds each shiny's shift at +4: a hue
+in 64ths of a degree and saturation and lightness in steps of -8 to 8. Every RGBA picture and
+palette of the model is put through it texel by texel (to hue, saturation and lightness, shifted,
+and back; lightness goes through sixteen curves at 0x95D20; see-through texels and the grey
+pictures a material tints are left alone). For eight species (Gyarados, Noctowl, and the Clefairy
+and Jigglypuff families) the table holds FFFFFFFF instead and the pictures are replaced whole
+from an archive at 0x3FD5000. The table was found by searching for the hue ranges a nickname
+picks from, which the community had measured; the arithmetic is in pret/pokestadium
+(`src/F420.c`, `src/19840.c`) and the Stadium 2 code, read in disassembly, is the same. 243
+species get a shift, 8 a painted set, and Unown none. Checked by eye: Gyarados red, Magikarp
+gold, Pikachu orange, Dragonite green with purple wings, Ho-Oh orange-gold with green. Charizard
+comes out grey-purple and Lugia's blue turns teal, which is what this game's shift gives and not
+what the Game Boy sprites show; this could not be confirmed against the running game.
 
 ## 10. A round on the open items (limbs, names, pieces)
 
@@ -616,6 +627,91 @@ sheet by its own size for a named page, which for Letter is 216 x 279 mm: steppe
 third row of sheets spilt (`pdo.PAGE_STEP`). On Pepakura's own pages a fold-over piece is two
 mirrored halves across a dashed fold with no tabs on its free outline; its label is now two short
 lines, since "fold over, glue back to back" ran across neighbouring feathers.
+
+## 13. Fans and slots, body plans, vector pages, Stadium 2's shinies
+
+**Fans, merged sheets, slots and curved sheets.** Ho-Oh's 25 tail feathers all start within 7 mm
+of one spot and cross in 178 pairs, too many to slot. They are now made as a paper modeller makes
+a tassel (`join_parts.fan_cards`): feathers whose middle lines stand far enough apart to clear
+each other beyond half their length are strung into chains no wider than 60 degrees, and each
+chain is one flat fan with the feathers as lobes, joined from the root to where they clear and
+trimmed along the line half-way between neighbours. The tail is 10 pieces (8 fans, 2 single
+feathers) where it was 25. The pieces still cross each other at the hub in 28 pairs; these and
+any other crossing sheets get slots (`sheet_slots`, `Mesh.sheet_slot`), each sheet cut from its
+own outline to the middle of the crossing, drawn in red. Pidgeot's long feathers are rows of thin
+boxes, some inside out; `merge_sheets` makes sheets that run flat into each other one sheet.
+Gardevoir's dress is two thin curved panels (flatness 0.70 and 0.74); with `SHEET_FLAT` lowered
+from 0.8 to 0.65 each is one fold-over piece whose two sides are cut to their own curve and glued
+rim to rim, not mirrored strips, because the join leaves the two sides with different triangles.
+
+| Model | Pieces | Fold-over | Pages | Plugs | Largest plug | Closure gap mm |
+|---|---|---|---|---|---|---|
+| Ho-Oh | 102 > 87 | 75 > 60 | 6 > 7 | 3 > 5 | 9 > 8 | 0.03 > 0.34 |
+| Pidgeot | 76 > 55 | 38 > 17 | 4 > 5 | 5 > 4 | 9 | 0.002 |
+| Gardevoir | 50 > 35 | 0 > 2 | 3 | 6 | 9 | 0.002 > 0.001 |
+
+Fourteen other game models are unchanged on every measure, and the archive figures are identical
+on both seeds. (In the rebuilt batch, with the mirror steer and the size cap below, Ho-Oh is 85
+pieces on 5 pages.) Not done: Ho-Oh's 50 wing feathers are still one piece each; the fan pieces
+interleave at the hub and their feathers are tapered toward the root; Chikorita's leaf is no
+better caught; open edges on Chikorita, Ho-Oh's left wing root and Zapdos are as they were. The
+thresholds were set on the models measured.
+
+**A long model is not sized by its height.** Zigzagoon's ten pages came from sizing: at 170 mm
+tall it is 294 mm long with 1729 cm2 of surface (Mudkip has 307). Sized to 240 mm on its longest
+side it is 7 pages, to 200 mm 5 pages, with cuts on edges under 10 mm rising from 28% to 41% and
+51%. `join_parts.fit_height` now holds a model to 240 mm on its longest side.
+
+**Part names, third round: body plans, and what the rules do on models they have not seen.**
+Truth was typed for 40 more game models in three batches (16, 12, 12), each before the code was
+run on it, making 78. The skeleton rules now tell body plans apart before naming limbs. Five or
+more like branches off one joint with one on the middle line are a fan: the points of a star
+where they stand all round, so many tails where they all lie behind the body. A legless model
+whose tail is a sheet on edge is a fish and its flat pairs are fins. A legless model with a chain
+of lumps is a serpent whose chain is "Body" and "Body segment n". A wing must start on the upper
+back or rise above it and needs legs or arms on the model. An arm is not a card, a whisker, a
+ribbon or larger than the body; a head is not a jaw under a large body.
+
+| Set (right / wrong / unnamed %) | Before | Scored unseen | After developing on it |
+|---|---|---|---|
+| 38 models of the earlier rounds | 6 to 11 wrong where held out | | 99/0/1, 93/0/7, 89/0/11 |
+| New (16) | 54 / 23 / 23 | 58 / 17 / 25 | 92 / 1 / 7 |
+| Check (12) | 67 / 20 / 14 | 68 / 24 / 8 | 77 / 3 / 20 |
+| Last unseen (12) | 56 / 21 / 23 | 59 / 17 / 24 | (not developed on) |
+
+So the rules fix what they are shown, and each fresh dozen of unusual body plans (cannons,
+tentacles, three heads, a crest read as ears) brings new mistakes at about one name in six; under
+5% wrong on unseen models was not reached. More part classes were tried three ways on the 713
+parts of these models: trees fitted on the game truth held out by model (58% right, 36% wrong
+with thirteen classes; fin, horn, hair and spike named right 19 to 42% of the time), a second fit
+that only refines what the rules left unnamed (1 to 3 points more right for 2 to 6 points more
+wrong), and the designers' labels with look-alike classes merged (47 to 49% wrong on game
+parts). None was built in. The web page's editor remains the way to correct a name.
+
+**Vector pages.** `scripts/pdfpage.py` writes the pages as PDF operators with no new dependency.
+`render()` draws through a pen that feeds the page picture, the PDF page, or both, so one layout
+serves both. Each texture is one image; a triangle shows it through a clipping path grown by
+0.1 mm, placed by the affine map of its three corners. The bleed is the strip inside each outline
+edge mirrored outwards, 1.2 mm everywhere; the picture's bleed grows in squares and reaches about
+1.7 mm on slanted edges. Text uses the TrueType font PIL draws with, embedded. Against the 150
+dpi pictures of Charmander and Ho-Oh: strict ink overlap 93.5 to 98.3% a page, the difference
+being the bleed on slanted edges; within one pixel 98.3 to 99.5% of the picture's ink is in the
+vector page. Sizes for four PDFs: Mudkip 2.10 MB to 0.60 MB, Ho-Oh 6.51 MB to 1.20 MB; a whole
+run 5.1 s to 3.1 s and 18.0 s to 9.2 s. Parsed without repair by PyMuPDF and strictly by pypdf,
+A4 and Letter. Textures are marked for interpolation, as Pepakura's prints are.
+
+**Notes in the Pepakura file.** `pdo.write(notes=...)` types each "goes here" mark and each
+seat-line number where the lineless pages have them, 6 pt, kept 3 mm inside the sheet's printable
+area. After the rebuild all 36 files (eighteen nets, A4 and Letter) open in Pepakura Designer 6
+and print the same number of sheets as ours. The instructions record whether each mark was
+printed and otherwise name the tab numbers along the join.
+
+**The crash.** One long batch died with an illegal instruction (0xC000001D) in the Python process
+while joining its twelfth species. Memory does not grow across species (about 200 MB), Windows
+kept no record because Git Bash suppresses the fault report, and the machine's System log shows
+recurring corrected machine-check errors on one core of its i9-13900KF, none at the time of the
+crash. Cause unproven. The batch and the server's builds now run with faulthandler, and the
+server puts a net back as it was when a build is cancelled or fails.
 
 ## What this adds up to
 

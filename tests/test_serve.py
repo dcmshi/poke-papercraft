@@ -1,6 +1,7 @@
 """scripts/serve.py against a small made-up tree: no archive, ROM or browser."""
 
 import json
+import os
 import sys
 import threading
 import time
@@ -351,6 +352,10 @@ def test_a_waiting_build_can_be_taken_out_and_a_failure_is_told(served, root: Pa
     post(base + "/api/build/cancel", {"id": slow["id"]})
     done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == fails["id"]])
     assert done[0]["state"] == "failed" and "code 3" in done[0]["note"]
+    server.builder.commands = lambda job, tools: [[sys.executable, "-c", "raise SystemExit(0xC000001D)"]]
+    crashed = post(base + "/api/build", {"dex": 258, "game": "xd"})[1]["job"]
+    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == crashed["id"]])
+    assert done[0]["state"] == "failed" and "crashed (Windows exception 0xC000001D)" in done[0]["note"]
     assert not (root / "out" / "research" / "build_008_stadium.log").exists()  # it never started
 
 
@@ -374,7 +379,7 @@ def test_no_build_without_the_game_and_blender(root: Path):
     found = serve.Builder(serve.Site(root), blender=sys.executable)  # the images where the README keeps them
     assert found.ready()["stadium"]["ok"] and found.ready()["xd"]["ok"]
     stadium, report = found.default_commands({"dex": 7, "game": "stadium", "letter": True}, found.tools())
-    assert stadium[1:] == ["-I", str(Path(serve.__file__).resolve().parent / "batch_generate.py"), "rom", str(root),
+    assert stadium[1:] == ["-I", "-X", "faulthandler", str(Path(serve.__file__).resolve().parent / "batch_generate.py"), "rom", str(root),
                            "--dex", "7", "--rom", str(root / "out" / "roms" / "stadium2.z64"),
                            "--blender", sys.executable, "--letter"]  # fmt: skip
     assert report[-2:] == ["report", str(root)]
@@ -423,6 +428,158 @@ def test_part_names_are_saved_beside_the_net(served, root: Path):
         post(url, {"dex": 258, "game": "xd", "names": {}})[0] == 200
         and json.loads(target.read_text("utf-8")) == {}
     )
+
+
+def test_names_wait_for_a_build_only_when_they_differ(served, root: Path):
+    base, _ = served
+    url = base + "/api/parts"
+    folder = root / "out" / "batch" / "007" / "rom"
+    data = json.loads((folder / "compare.json").read_text("utf-8"))
+    data["joined"]["body parts"] = ["Body", "Head", "Tail"]
+    (folder / "compare.json").write_text(json.dumps(data), "utf-8")
+
+    def waiting() -> bool:
+        return json.loads(fetch(base + "/api/species/7")[1])["nets"][0]["names_waiting"]
+
+    # saving what is there already (nothing) writes nothing and nothing waits
+    status, answer = post(url, {"dex": 7, "game": "stadium", "names": {"Head": "", "Tail": "Tail"}})
+    assert status == 200 and answer["unchanged"] and not (folder / "parts.json").exists() and not waiting()
+
+    status, answer = post(url, {"dex": 7, "game": "stadium", "names": {"Tail": "Shell"}})
+    assert status == 200 and not answer["unchanged"] and waiting()
+    assert json.loads((folder / "parts.built.json").read_text("utf-8")) == {}  # what the net was made with
+    at = (folder / "parts.json").stat().st_mtime_ns
+    assert post(url, {"dex": 7, "game": "stadium", "names": {"Tail": "Shell"}})[1]["unchanged"]
+    assert (folder / "parts.json").stat().st_mtime_ns == at and waiting()
+    rows = {r["key"]: r for r in json.loads(fetch(base + "/api/species/7")[1])["nets"][0]["parts"]["rows"]}
+    assert rows["Tail"]["typed"] == "Shell" and rows["Tail"]["on_model"] == "Tail"
+
+    # typed back to what the net was made with: newer than the net, and still nothing waits
+    assert post(url, {"dex": 7, "game": "stadium", "names": {}})[0] == 200 and not waiting()
+    post(url, {"dex": 7, "game": "stadium", "names": {"tail": "Shell"}})
+    assert waiting()
+    # a build with those names: they are on the sheets
+    (folder / "model_unfold.json").write_text(json.dumps({"piece_part": ["Body", "Shell", "Head"]}), "utf-8")
+    later = time.time() + 5
+    (folder / "compare.json").write_text(json.dumps(data), "utf-8")
+    os.utime(folder / "compare.json", (later, later))
+    assert not waiting()
+    rows = {r["key"]: r for r in json.loads(fetch(base + "/api/species/7")[1])["nets"][0]["parts"]["rows"]}
+    assert rows["Tail"]["on_model"] == "Shell" and rows["Tail"]["pieces"] == 1
+    # names saved by hand after the net was made, with no record of what it was made with: they wait
+    (folder / "parts.built.json").unlink()
+    os.utime(folder / "parts.json", (later + 5, later + 5))
+    assert waiting()
+
+
+def test_a_key_that_is_no_part_is_refused_when_saved(served, root: Path):
+    base, _ = served
+    url = base + "/api/parts"
+    folder = root / "out" / "batch" / "007" / "rom"
+    data = json.loads((folder / "compare.json").read_text("utf-8"))
+    data["joined"]["body parts"] = ["Body", "Head", "Left arm"]
+    (folder / "compare.json").write_text(json.dumps(data), "utf-8")
+    status, answer = post(url, {"dex": 7, "game": "stadium", "names": {"Head": "Face", "Wing": "Fin"}})
+    assert status == 400 and "'Wing'" in answer["error"] and "Body, Head, Left arm" in answer["error"]
+    assert post(url, {"dex": 7, "game": "stadium", "names": {"3": "Fin"}})[0] == 400  # numbers 0 to 2
+    assert not (folder / "parts.json").exists()  # nothing of a refused set is written
+    assert (
+        post(url, {"dex": 7, "game": "stadium", "names": {"Wing": ""}})[0] == 200
+    )  # an empty one is dropped
+    status, answer = post(url, {"dex": 7, "game": "stadium", "names": {"head": "Face", "2": "Fin"}})
+    assert status == 200 and answer["saved"] == {"head": "Face", "2": "Fin"}
+    # the reader's own list of parts, where the net has it, says which numbers there are
+    data["joined"]["part names"] = ["Body", "Head", "Left arm", "Right arm", "Head"]
+    (folder / "compare.json").write_text(json.dumps(data), "utf-8")
+    assert post(url, {"dex": 7, "game": "stadium", "names": {"4": "Crest", "Right arm": "Fin"}})[0] == 200
+    assert post(url, {"dex": 7, "game": "stadium", "names": {"5": "Crest"}})[0] == 400
+
+
+SCRIBBLE = (
+    "import sys, time, pathlib; f = pathlib.Path(sys.argv[1]); (f / 'letter').mkdir(exist_ok=True); "
+    "(f / 'model.pdf').write_bytes(b'half'); (f / 'model_viewer.html').unlink(); "
+    "(f / 'letter' / 'new.pdf').write_bytes(b'new'); print('working', flush=True); time.sleep(float(sys.argv[2]))"
+)
+
+
+def test_a_build_that_does_not_finish_leaves_the_net_as_it_was(served, root: Path):
+    base, server = served
+    folder = root / "out" / "batch" / "007" / "rom"
+    first = root / "out" / "batch" / "008" / "rom"
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()}
+
+    def commands(job: dict, tools: dict) -> list[list[str]]:
+        if job["dex"] == 8:  # a first build that fails
+            return [[sys.executable, "-c", "import sys, pathlib; f = pathlib.Path(sys.argv[1]); "
+                     "f.mkdir(parents=True); (f / 'sheet.png').write_bytes(b'x'); raise SystemExit(2)", str(first)]]  # fmt: skip
+        return [[sys.executable, "-c", SCRIBBLE, str(folder), "60" if job["letter"] else "0"]]
+
+    server.builder.commands = commands
+    job = post(base + "/api/build", {"dex": 7, "game": "stadium", "letter": True})[1]["job"]
+    wait_for(lambda: server.builder.state()["jobs"][0].get("last") == "working")
+    assert (folder / "model.pdf").read_bytes() == b"half" and not (folder / "model_viewer.html").exists()
+    backup = root / "out" / "serve_backup" / "007_rom"
+    assert (backup / "owner").read_text("utf-8") == str(os.getpid())
+    (folder / "parts.json").write_text('{"Head": "Face"}', "utf-8")  # names typed while it builds are kept
+    post(base + "/api/build/cancel", {"id": job["id"]})
+    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == job["id"]])
+    assert done[0]["state"] == "cancelled" and "back as it was" in done[0]["note"]
+    after = {
+        p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir() if p.name != "parts.json"
+    }
+    assert after == before and not backup.exists()
+    assert json.loads((folder / "parts.json").read_text("utf-8")) == {"Head": "Face"}
+    assert "back as it was" in (root / "out" / "research" / "build_007_stadium.log").read_text("utf-8")
+
+    # a build that finishes keeps what it wrote, and a first build that fails leaves no folder
+    job = post(base + "/api/build", {"dex": 7, "game": "stadium"})[1]["job"]
+    fails = post(base + "/api/build", {"dex": 8, "game": "stadium"})[1]["job"]
+    done = wait_for(lambda: [j for j in server.builder.state()["done"] if j["id"] == fails["id"]])
+    assert done[0]["state"] == "failed" and not first.exists()
+    assert (folder / "model.pdf").read_bytes() == b"half" and (folder / "letter" / "new.pdf").exists()
+    assert not backup.exists()
+
+
+def test_a_net_cut_off_by_a_killed_server_is_put_back(root: Path):
+    folder = root / "out" / "batch" / "007" / "rom"
+    backup = root / "out" / "serve_backup" / "007_rom"
+    serve.keep_net(folder, backup)
+    (folder / "model.pdf").write_bytes(b"half")
+    (folder / "extra.png").write_bytes(b"x")
+    other = root / "out" / "serve_backup" / "258_xd"
+    serve.keep_net(root / "out" / "batch" / "258" / "xd", other)
+    (other / "owner").unlink()  # a copy that was never finished
+    (backup / "owner").write_text(str(os.getpid()), "utf-8")  # a server that is running: not touched
+    held = serve.Builder(serve.Site(root), guess=False, own_pid=os.getpid() + 1)
+    assert held.restored == [] and (folder / "model.pdf").read_bytes() == b"half" and not other.exists()
+    held.close()
+    (backup / "owner").write_text("999999999", "utf-8")  # no such process any more
+    builder = serve.Builder(serve.Site(root), guess=False)
+    assert builder.restored == ["out/batch/007/rom"]
+    assert (folder / "model.pdf").read_bytes() == b"x" and not (folder / "extra.png").exists()
+    assert not backup.exists() and serve.alive(os.getpid()) and not serve.alive(999999999)
+    builder.close()
+
+
+def test_the_viewer_knows_the_parts():
+    import numpy as np
+
+    import viewer
+
+    class Mesh:
+        part: np.ndarray | None = np.array([0, 2, 2, 1])
+        part_names = ["Body", "Tail", "Head", "Unused"]
+
+    centres = np.array([[0.0, 0, 0], [1, 0, 0], [3, 0, 0], [0, 5, 0]])
+    face, parts = viewer.part_data(Mesh(), centres, np.array([1.0, 1, 3, 2]))
+    assert face == [0, 2, 2, 1] and [p["name"] for p in parts] == ["Body", "Tail", "Head"]
+    assert parts[2]["p"] == [2.5, 0, 0]  # the middle by area
+    Mesh.part_names = ["Body", "Tail", "Body"]  # two parts given one name are one
+    face, parts = viewer.part_data(Mesh(), centres, np.ones(4))
+    assert face == [0, 0, 0, 1] and [p["name"] for p in parts] == ["Body", "Tail"]
+    Mesh.part = None
+    assert viewer.part_data(Mesh(), centres, np.ones(4)) == ([], [])
+    assert "papercraft-page" in viewer.PAGE and "__DATA__" in viewer.PAGE
 
 
 def test_plain_names():

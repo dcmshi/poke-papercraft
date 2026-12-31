@@ -71,8 +71,12 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
         if a != b:
             glue[b][a].append(e["glue_id"])
     marked = defaultdict(dict)  # piece -> limb whose name is printed on it -> that limb's pieces, as steps
+    # piece -> limb -> whether the words are on the sheet (None: not recorded), and the glue numbers along the join
+    marked_how = defaultdict(dict)
     for m in net.get("goes_here", []):
         marked[m["piece"]][m["part"]] = sorted(step_of[q] for q in m["pieces"])
+        along = sorted({n for q in m["pieces"] for n in glue[m["piece"]].get(q, []) if n})
+        marked_how[m["piece"]][m["part"]] = (m.get("printed"), along)
     seats = defaultdict(list)  # piece -> (the thin piece glued onto it, as a step; its tabs' number; printed)
     seated = defaultdict(list)  # thin piece -> (the piece its line is on, as a step; the number; printed)
     for s in net.get("seats", []):
@@ -93,7 +97,7 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
             "plug": bool(built and others and all(q in built for q in others) and n_edges >= 3) and p not in flat,
             "fold_over": p in flat, "root": sorted(root[p]),
             "edges": n_edges,
-            "goes_here": marked.get(p, {}),
+            "goes_here": marked.get(p, {}), "goes_here_how": marked_how.get(p, {}),
             "seats": sorted(seats[p]), "seated": sorted(seated[p]),
         })  # fmt: skip
         built.add(p)
@@ -220,8 +224,19 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
                            f"{'their lines' if len(bare) > 1 else 'its line'} here: "
                            "the blue lines without a number.")  # fmt: skip
         for part, steps in r.get("goes_here", {}).items():
-            out.append(f"     The {part.lower()} goes on here: piece{'s' if len(steps) > 1 else ''} {_ids(steps)}"
-                       f' (marked "{part} goes here" where the piece has room for the words).')  # fmt: skip
+            printed, along = r.get("goes_here_how", {}).get(part, (None, []))
+            said = f"     The {part.lower()} goes on here: piece{'s' if len(steps) > 1 else ''} {_ids(steps)}"
+            if printed:
+                out.append(said + f' (marked "{part} goes here").')
+            elif printed is None:  # a net written before this was recorded
+                out.append(said + f' (marked "{part} goes here" where the piece has room for the words).')
+            else:  # say where, since the sheet does not
+                where_to = (
+                    f", along the edge{'s' if len(along) > 1 else ''} numbered {_spans(along)}"
+                    if along
+                    else ""
+                )
+                out.append(said + where_to + f' (not marked: the piece has no room for "{part} goes here").')
     if notes:
         out += ["", "Watch out:"] + [f"  - {n}" for n in notes]
     return "\n".join(out) + "\n"

@@ -348,6 +348,11 @@ A thin part (a feather, a fin, a flame) is printed as one piece with both sides 
 it out whole, fold it over along the blue dashed line, glue the halves back to back, and glue its
 tabs onto the blue line with the same number.
 
+The PDFs are vector pages: cut lines, fold lines, tabs and numbers stay sharp at any zoom, and the
+words on them are real text. `--raster` writes each page as one picture of `--dpi` dots an inch
+instead. A model is held to 240 mm on its longest side, however tall it was asked to be. Stadium 2
+models get shiny PDFs too: the game recolours one model, and `stadium.py` reads its table.
+
 ### Many species at once
 
     uv run python -I scripts/batch_generate.py prepare . --dex 1 4 7 --comfy-input <ComfyUI>/input/3d_trial
@@ -385,16 +390,20 @@ the newest logs under `out/research`. The pages follow the files, so a species t
 the page is open appears by itself. `?` lists the keys (`/` search, arrows between species, `J` jobs).
 
 **Building from the page.** A species page has a "Build the net" (or "Rebuild") button per game. It
-runs `batch_generate.py rom` and then `report` as a child of the server, one build at a time, the
-rest waiting in a queue shown in the jobs panel, with the output in
-`out/research/build_<dex>_<game>.log`. A build can be cancelled; stopping the server stops its build.
-It needs `--blender`, and a ROM or disc image of your own: `--rom FILE` / `--disc FILE`, or by
-default `out/roms/stadium2.z64` and the first image under `out/roms/xd/`. Without them the button
-is disabled and says what is missing.
+runs `batch_generate.py rom` and then `report` as a child of the server, one build at a time and
+each in a process of its own, the rest waiting in a queue shown in the jobs panel, with the output
+in `out/research/build_<dex>_<game>.log`. A build can be cancelled; stopping the server stops its
+build. A build writes over the net that is there, so the server first copies that net to
+`out/serve_backup/` and puts it back if the build is cancelled or fails. It needs `--blender`, and
+a ROM or disc image of your own: `--rom FILE` / `--disc FILE`, or by default
+`out/roms/stadium2.z64` and the first image under `out/roms/xd/`.
 
-**Part names.** The species page lists the model's parts; type a better name where the automatic
-one is wrong and save. That writes `out/batch/<dex>/<rom|xd>/parts.json`; the names go on the
-sheets at the next build, which the page offers.
+**Part names.** The 3D viewer has a Parts view (each part tinted, with a list of their names) and a
+Names switch that writes them on the model. The species page lists the model's parts beside the
+model: point at a row and its part lights up; type a better name where the automatic one is wrong
+and it shows on the model as pending. Saving writes `out/batch/<dex>/<rom|xd>/parts.json`; a name
+for something that is not a part of the model is refused with the list of parts. The names go on
+the sheets at the next build.
 
 It listens on 127.0.0.1 only, reads only from `out/`, `archive/images` and `site/sprites`, and
 writes only a build's output and `parts.json`. A request that changes anything must come from the

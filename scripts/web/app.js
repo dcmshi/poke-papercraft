@@ -470,19 +470,73 @@ function metricsTable(net, keys) {
       h("table", {}, h("thead", {}, head.cloneNode(true)), h("tbody", {}, rest.map(row)))) : null);
 }
 
+// What the 3D viewers inside this page say (scripts/viewer.py): each editor of part names
+// listens to the viewer beside it. Only a frame of this page, from this server, is heard.
+const viewerHeard = new WeakMap(); // an iframe -> what to do with its message
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (e.origin !== location.origin || !d || d.source !== "papercraft-viewer") return;
+  for (const frame of view.querySelectorAll("iframe")) {
+    if (frame.contentWindow === e.source) { viewerHeard.get(frame)?.(d); return; }
+  }
+});
+
 // The model's parts and the names typed for them. Saved as parts.json beside the net, which the
-// next build reads: the sheets on this page keep the old names until then.
+// next build reads: the sheets on this page keep the old names until then. Beside the table the
+// model is shown by part: the row pointed at or typed in is lit there, and a name typed and not
+// built yet is written on its part as pending.
 function partsEditor(sp, net) {
   const p = net.parts;
   if (!p || !GAMES.includes(net.source)) return null;
   const status = h("p", { class: "status", role: "status" });
   const box = h("section", { class: "parts" });
+  const onModel = (r) => r.on_model || r.key; // what the net on this page calls the part
+  const clean = (text) => text.trim().replace(/\s+/g, " ");
+  // ---- the model beside the table
+  const frame = net.files.viewer ? h("iframe", { src: net.files.viewer + "#parts", title: `${sp.name}'s parts in 3D`, loading: "lazy" }) : null;
+  const frameNote = h("span", {}, "Its parts, as this net names them. Point at a row, or at the model.");
+  let linked = false, hover = null, focus = null;
+  const pending = () => {
+    const out = [];
+    for (const r of p.rows) {
+      const input = box.querySelector(`input[data-row="${p.rows.indexOf(r)}"]`);
+      const want = (input ? clean(input.value) : r.typed) || r.key; // an empty field: the automatic name again
+      if (want.toLowerCase() !== onModel(r).toLowerCase()) out.push([onModel(r), want]);
+    }
+    return out;
+  };
+  const tellViewer = () => {
+    if (!frame || !linked || !frame.contentWindow) return;
+    const r = hover || focus;
+    frame.contentWindow.postMessage({ source: "papercraft-page", highlight: r ? [onModel(r), r.key, r.typed].filter(Boolean) : [], pending: pending() }, location.origin);
+  };
+  if (frame) {
+    viewerHeard.set(frame, (d) => {
+      if (d.ready) {
+        linked = true;
+        tellViewer();
+      } else if ("over" in d) {
+        const name = typeof d.over === "string" ? d.over.toLowerCase() : null;
+        p.rows.forEach((r, i) => box.querySelector(`tr[data-row="${i}"]`)?.classList.toggle("hot", name !== null && onModel(r).toLowerCase() === name));
+      }
+    });
+    // a viewer written before it showed parts says nothing
+    frame.addEventListener("load", () => setTimeout(() => {
+      if (!linked) frameNote.textContent = "This 3D view was made before it could show parts. Rebuild the net to see the names on the model.";
+    }, 2500));
+  }
+  const point = (r) => ({
+    onmouseenter: () => { hover = r; tellViewer(); },
+    onmouseleave: () => { if (hover === r) { hover = null; tellViewer(); } },
+    onfocusin: () => { focus = r; tellViewer(); },
+    onfocusout: () => { if (focus === r) { focus = null; tellViewer(); } },
+  });
   const field = (attrs) => h("input", { type: "text", maxlength: 40, spellcheck: "false", autocomplete: "off",
-    oninput: (e) => { box.classList.add("dirty"); e.target.removeAttribute("aria-invalid"); status.textContent = "Not saved yet."; status.className = "status"; }, ...attrs });
-  const rows = p.rows.map((r) => h("tr", { class: r.known ? "" : "unknown" },
+    oninput: (e) => { box.classList.add("dirty"); e.target.removeAttribute("aria-invalid"); status.textContent = "Not saved yet."; status.className = "status"; tellViewer(); }, ...attrs });
+  const rows = p.rows.map((r, i) => h("tr", { class: r.known ? "" : "unknown", "data-row": i, ...point(r) },
     h("th", { scope: "row" }, r.key, r.known ? null : h("small", {}, " not a part of this model")),
     h("td", { class: "n" }, r.pieces ? fmt(r.pieces) : "–"),
-    h("td", {}, field({ value: r.typed, placeholder: r.key, "data-key": r.key, "aria-label": `Name for ${r.key}` }))));
+    h("td", {}, field({ value: r.typed, placeholder: r.key, "data-key": r.key, "data-row": i, "aria-label": `Name for ${r.key}` }))));
   const otherKey = field({ placeholder: "Another part: name or number", class: "key", "aria-label": "Another part's automatic name or number" });
   const otherName = field({ placeholder: "Its name", "aria-label": "The name for that part" });
   const save = async () => {
@@ -492,11 +546,11 @@ function partsEditor(sp, net) {
       if ((value || !empty) && !NAME_OK.test(value)) { input.setAttribute("aria-invalid", "true"); bad = bad || input; }
     };
     for (const input of box.querySelectorAll("input[data-key]")) {
-      const value = input.value.trim().replace(/\s+/g, " ");
+      const value = clean(input.value);
       check(input, value, true);
       names[input.dataset.key] = value;
     }
-    const key = otherKey.value.trim().replace(/\s+/g, " "), name = otherName.value.trim().replace(/\s+/g, " ");
+    const key = clean(otherKey.value), name = clean(otherName.value);
     if (key || name) { check(otherKey, key, false); check(otherName, name, false); names[key] = name; }
     if (bad) {
       status.textContent = "A name is 1 to 40 letters, digits, spaces or - ' ( ), starting with a letter or digit.";
@@ -508,28 +562,31 @@ function partsEditor(sp, net) {
     try {
       const done = await postJSON("/api/parts", { dex: sp.dex, game: net.source, names });
       box.classList.remove("dirty");
-      status.textContent = `Saved to ${done.file}.`;
+      status.textContent = done.unchanged ? "These names are saved already; nothing changed." : `Saved to ${done.file}.`;
       status.className = "status good";
       await loadSpecies(sp.dex, true);
     } catch (e) {
       status.textContent = e.message;
       status.className = "status bad";
+      if (/^no part of this model/.test(e.message) && key) { otherKey.setAttribute("aria-invalid", "true"); otherKey.focus(); }
     }
     button.disabled = false;
   };
   const button = h("button", { type: "button", class: "btn", onclick: save }, "Save the names");
   box.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") save(); });
   put(box,
-    h("h3", {}, "Part names"),
-    h("p", { class: "hint" }, "The names printed on the sheets, in the instructions and on the “goes here” marks",
-      p.marks ? ` (${plural(p.marks, "mark")} on this net)` : "", ". Type a better one where the automatic name is wrong; give two parts the same name to make them one. ",
-      h("b", {}, "Names apply at the next build"), ": what is on this page keeps the old ones until then."),
-    h("div", { class: "tablewrap" }, h("table", { class: "partnames" },
-      h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Automatic name"), h("th", { scope: "col", class: "n" }, "Pieces"), h("th", { scope: "col" }, "Call it"))),
-      h("tbody", {}, rows, h("tr", { class: "other" }, h("th", { scope: "row", colspan: 2 }, otherKey), h("td", {}, otherName))))),
-    h("div", { class: "row" }, button, status),
-    net.names_waiting ? h("p", { class: "names-waiting" }, "Names saved after this net was made are waiting for a build. ",
-      h("button", { type: "button", class: "linklike", onclick: () => startBuild(sp.dex, net.source, wantLetter.get(`${sp.dex}:${net.source}`)) }, "Rebuild now")) : null);
+    h("div", { class: "names" },
+      h("h3", {}, "Part names"),
+      h("p", { class: "hint" }, "The names printed on the sheets, in the instructions and on the “goes here” marks",
+        p.marks ? ` (${plural(p.marks, "mark")} on this net)` : "", ". Type a better one where the automatic name is wrong; give two parts the same name to make them one. ",
+        h("b", {}, "Names apply at the next build"), ": until then the model beside shows a new one as pending."),
+      h("div", { class: "tablewrap" }, h("table", { class: "partnames" },
+        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Automatic name"), h("th", { scope: "col", class: "n" }, "Pieces"), h("th", { scope: "col" }, "Call it"))),
+        h("tbody", {}, rows, h("tr", { class: "other" }, h("th", { scope: "row", colspan: 2 }, otherKey), h("td", {}, otherName))))),
+      h("div", { class: "row" }, button, status),
+      net.names_waiting ? h("p", { class: "names-waiting" }, "Names saved after this net was made are waiting for a build. ",
+        h("button", { type: "button", class: "linklike", onclick: () => startBuild(sp.dex, net.source, wantLetter.get(`${sp.dex}:${net.source}`)) }, "Rebuild now")) : null),
+    frame ? h("div", { class: "viewer" }, frame, frameNote) : null);
   return box;
 }
 

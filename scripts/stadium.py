@@ -31,6 +31,13 @@ frame or Hermite keyframes, and a posed joint takes the clip's values in place o
 A flame the game draws at run time (Charmander's tail) is a callback on a joint with eight flame
 pictures; it is added as a flat two-sided shape cut to the first picture's outline.
 
+Shiny colours (--unfold also writes NAME_shiny.pdf): the game has one model per species and recolours
+it after loading. A table at 0x3FED000 (16 bytes a species) gives the shiny's shift: hue in 64ths of a
+degree, saturation and lightness in steps of -8..8 (lightness through curves at 0x95D20); every
+RGBA picture and palette goes through it texel by texel. Where the table holds FFFFFFFF instead
+(eight species), the pictures are replaced whole from the archive at 0x3FD5000. The arithmetic
+follows pret/pokestadium (src/F420.c, src/19840.c); the Stadium 2 code is the same.
+
 This is a Python port of the Stadium 2 parser in TooTallNate/switch-tools
 (packages/pokestadium, MIT licence), which in turn follows Deftones565's
 gen1recomp-mod-stadium2-importer and the pret/pokestadium decompilation. The animation reader
@@ -55,6 +62,9 @@ import unfold as uf  # noqa: E402
 MODEL_ARCHIVE = 0x27ED000  # Stadium 2 (USA)
 POSE_ARCHIVE = 0x2D7D000  # per species, a nested archive of animation clips
 MOVE_ARCHIVE = 0x1718000  # per species (record N-1), which clip plays for each move and situation
+SPECIES_TABLE = 0x3FED000  # 16 bytes a species: at +4 its shiny's colour shift, at +8 a nickname's hues
+SHINY_ARCHIVE = 0x3FD5000  # record N = species N: the painted pictures of a shiny that is not a shift
+LIGHTNESS_CURVES = 0x95D20  # sixteen curves of 256 u16: a shift's lightness steps -8..-1 and 1..8
 CLIPS = {
     "idle": 251,
     "entrance": 252,
@@ -383,6 +393,7 @@ class Model:
         self.base = root & 0xFFF00000
         self.tex_recs: list[tuple] = []
         self.tluts: list[int | None] = []
+        self.palettes: list[tuple[int, int]] = []  # (where, how many colours) of each palette as stored
         self.bones: list[dict] = []
         self.bone_by_id: dict[int, int] = {}
         self.future: dict[int, int] = {}
@@ -477,6 +488,8 @@ class Model:
                 for i in range(self.s16(o + 4) if t is not None else 0):
                     a = t + 12 * i
                     data, dl = self.ptr(a + 4), self.ptr(a + 8)
+                    if data is not None:
+                        self.palettes.append((data, self.u32(a)))
                     for _ in range(16 if dl is not None else 0):  # its loader list may name the real palette
                         op = self.u8(dl)
                         if op == 0xFD:
@@ -699,6 +712,130 @@ def load(rom: bytes, dex: int, pose: str | int | None = None, frame: int | None 
     )
 
 
+def shift_colours(rgb: np.ndarray, hue: int, sat: int, light: int, curves: np.ndarray | None) -> np.ndarray:
+    """Colours (n x 3, 0..1) under the game's colour shift, as the game works it out.
+
+    The game turns a colour into hue, saturation and lightness, moves the hue by hue/64 degrees,
+    the saturation an eighth of the way to full (or to none) per step of sat, puts the lightness
+    through curve number light (curves: 16 x 256 of u16, steps -8..-1 then 1..8), and turns it back.
+    """
+    f = np.float32
+    r, g, b = (rgb[:, k].astype(f) for k in range(3))
+    top, low = np.maximum(np.maximum(r, g), b), np.minimum(np.minimum(r, g), b)
+    span, both = top - low, top + low
+    grey = span == 0
+    safe = np.where(grey, f(1), span)
+    z = both - f(1)  # lightness, -1..1
+    s = np.where(grey, f(0), span / np.where(grey, f(1), np.where(z <= 0, both, f(2) - both)))
+    h = np.where(g <= r, (g - b) / safe, (b - r) / safe + f(2))  # from the strongest of red, green, blue
+    h = np.where(np.maximum(r, g) < b, (r - g) / safe + f(4), h)
+    h = np.where(grey, f(0), h * f(60))
+    h = np.where(h < 0, h + f(360), h) + f(hue / 64)
+    if sat > 0:
+        s = s + (f(1) - s) * f(sat / 8)
+    elif sat < 0:
+        s = s + s * f(sat / 8)
+    if light and curves is not None:
+        at = np.clip(((z + f(1)) * f(0.5) * f(255)).astype(int), 0, 255)
+        z = f(2) * (curves[light + 7 if light > 0 else light + 8][at].astype(f) / f(65535)) - f(1)
+    z, s = np.clip(z, -1, 1), np.clip(s, 0, 1)
+    t = z + f(1)
+    dark = t * f(0.5) * (f(1) - s)
+    lo = np.where(z <= 0, dark, t - (dark + s))
+    hi = t - lo
+
+    def channel(a):
+        a = np.where(a < 0, a + f(360), a % f(360))
+        up, down = (hi - lo) * a / f(60) + lo, lo + (hi - lo) * (f(240) - a) / f(60)
+        return np.where(a < 60, up, np.where(a < 180, hi, np.where(a < 240, down, lo)))
+
+    return np.stack([channel(h + f(120)), channel(h), channel(h - f(120))], -1)
+
+
+def shiny_rule(rom: bytes, species: int) -> tuple[int, int, int] | str | None:
+    """How the game colours a species' shiny: (hue, saturation, lightness) for shift_colours,
+    "painted" where it swaps in other pictures (SHINY_ARCHIVE), None where it has no shiny."""
+    if 1 <= species <= 253:
+        row = species
+    elif 254 <= species <= 278:  # the other shapes of Unown
+        row = 201
+    elif species == 279:  # the Pikachu that surfs
+        row = 25
+    else:
+        return None
+    at = SPECIES_TABLE + 16 * (row - 1) + 4
+    if rom[at : at + 4] == b"\xff\xff\xff\xff":
+        return "painted"
+    hue, sat, light = struct.unpack_from(">hbb", rom, at)
+    return (hue, sat, light) if (hue, sat, light) != (0, 0, 0) and -8 <= light <= 8 else None
+
+
+def shiny_image(rom: bytes, dex: int, model: Model) -> bytes | None:
+    """The model's module in memory with its pictures in the shiny's colours; None if it has no shiny.
+
+    As the game does after loading a model: every RGBA16 and RGBA32 picture and every palette is put
+    through the species' shift, texel by texel (see-through texels are left alone; pictures that are only
+    light and dark, which a material tints, are not touched). Eight species (Gyarados, the
+    Clefairy and Jigglypuff families, Noctowl) have their pictures replaced by a painted set.
+    """
+    rule = shiny_rule(rom, model.species)
+    recs = [r for r in model.tex_recs if r[4] is not None and r[2] > 0 and r[3] > 0]
+    if rule is None or not recs:
+        return None
+    d = bytearray(model.d)
+    if rule == "painted":
+        start = min(r[4] for r in recs)
+        try:
+            block = record(rom, dex, SHINY_ARCHIVE)
+        except (IndexError, ValueError):
+            return None
+        if len(block) < 32 or start + len(block) > len(d):  # an empty record is a few bytes
+            return None
+        d[start : start + len(block)] = block
+        return bytes(d)
+    assert isinstance(rule, tuple)
+    curves = np.frombuffer(rom, ">u2", 16 * 256, LIGHTNESS_CURVES).reshape(16, 256)
+    p = np.arange(1, 65536, 2)  # every solid RGBA16 texel
+    was = np.stack([(p >> 11) & 31, (p >> 6) & 31, (p >> 1) & 31], -1) / 31
+    now = np.minimum((shift_colours(was, *rule, curves) * np.float32(31) + np.float32(0.5)).astype(int), 31)
+    table = np.arange(65536)
+    table[1::2] = (now[:, 0] << 11) | (now[:, 1] << 6) | (now[:, 2] << 1) | 1
+    for fmt, siz, w, h, addr in recs:
+        if fmt != 0 or siz not in (2, 3):
+            continue
+        n = min(w * h, (len(d) - addr) // (2 if siz == 2 else 4))
+        if siz == 2:
+            texels = np.frombuffer(d, ">u2", n, addr)
+            d[addr : addr + 2 * n] = table[texels].astype(">u2").tobytes()
+        else:
+            texels = np.frombuffer(d, np.uint8, 4 * n, addr).reshape(-1, 4).copy()
+            solid = texels[:, 3] > 0
+            rgb = shift_colours(texels[solid, :3] / 255, *rule, curves)
+            texels[solid, :3] = np.minimum((rgb * np.float32(255) + np.float32(0.5)).astype(int), 255)
+            d[addr : addr + 4 * n] = texels.tobytes()
+    for addr, count in model.palettes:  # and every palette
+        n = min(count, (len(d) - addr) // 2)
+        d[addr : addr + 2 * n] = table[np.frombuffer(d, ">u2", n, addr)].astype(">u2").tobytes()
+    return bytes(d)
+
+
+def shiny_textures(rom: bytes, dex: int, mesh: uf.Mesh) -> list | None:
+    """The textures of the species' shiny, in the order of the mesh's own; None if the game has none
+    (or the mesh's pictures are not the model's own)."""
+    rom = to_z64(rom)
+    model = load(rom, dex)
+    image = shiny_image(rom, dex, model)
+    if image is None:
+        return None
+    model.d = image
+    other = model.mesh()
+    same = len(other.textures) == len(mesh.textures) and all(
+        (a is None) == (b is None) and (a is None or a.size == b.size)
+        for a, b in zip(other.textures, mesh.textures, strict=True)
+    )
+    return list(other.textures) if same else None
+
+
 def pose_sheet(
     rom: bytes, dex: int, pose: str | int = "idle", count: int = 6, size: int = 260
 ) -> Image.Image:
@@ -787,7 +924,8 @@ def main():
         if a.blender:
             import join_parts
 
-            mesh, info = join_parts.join(mesh, a.blender, height_mm=a.height_mm)
+            tall = join_parts.fit_height(mesh, a.height_mm)
+            mesh, info = join_parts.join(mesh, a.blender, height_mm=tall)
             print("    joined:", info)
             typed = join_parts.apply_part_names(mesh, a.out_dir / f"{d:03d}" / "parts.json")
             if typed:
@@ -802,10 +940,15 @@ def main():
         print(f"{d}: species {model.species}, {len(mesh.faces)} triangles, {len(model.bones)} joints, "
               f"{sum(t is not None for t in mesh.textures)} textures")  # fmt: skip
         if a.unfold:
-            mesh.scale = a.height_mm / float(np.ptp(mesh.verts[:, 1]))
+            import join_parts
+
+            mesh.scale = join_parts.fit_height(mesh, a.height_mm) / float(np.ptp(mesh.verts[:, 1]))
             front = cover(species_name(d), "Pokémon Stadium 2", project_view.turnaround([mesh], 500))
+            shiny = shiny_textures(rom, d, mesh)
             stats = uf.run(mesh, a.out_dir / name, name, uf.PAGES[a.page], uf.MARGIN_MM, uf.MAX_FACES, 5.0, 200, False,
-                           cover=front)  # fmt: skip
+                           cover=front, variants={"shiny": shiny} if shiny else None)  # fmt: skip
+            if shiny:
+                print("    also in its shiny colours")
             print("   ", {k: stats[k] for k in ("pieces", "pages", "tabs", "loose_tabs", "closure_gap_mm")})
 
 

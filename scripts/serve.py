@@ -19,9 +19,13 @@ a time, the others waiting in a queue, its output in ROOT/out/research/build_<de
 That needs --blender, and a ROM (--rom, or out/roms/stadium2.z64) or disc image (--disc, or one
 under out/roms/xd/) of your own. A build can be cancelled; only builds started here can.
 
+A build writes into the net's folder as it goes, so before one starts the net that is there is
+copied to ROOT/out/serve_backup/<dex>_<rom|xd>, and put back if the build is cancelled or fails:
+a net on the page is always one whole build's. Each build is a process of its own.
+
 It listens on 127.0.0.1 only and reads files only from ROOT/out, ROOT/archive/images and
-ROOT/site/sprites. It writes two things: a build's log and output (through batch_generate.py) and
-out/batch/<dex>/<rom|xd>/parts.json. A POST must come from this server's own pages (the Origin
+ROOT/site/sprites. It writes a build's log and output (through batch_generate.py), that copy, and
+out/batch/<dex>/<rom|xd>/parts.json with parts.built.json (the names the net there was made with). A POST must come from this server's own pages (the Origin
 header) with a JSON body, and nothing typed in a page reaches a command line: a build is given a
 species number and a choice of game. Standard library only; the pages are scripts/web/.
 """
@@ -62,6 +66,10 @@ STADIUM_LAST = 251  # Stadium 2 holds the first two generations
 POST_MOST = 16 * 1024  # bytes of a request's body
 QUEUE_MOST = 24  # builds waiting
 NAME_MOST = 40  # letters in a part's name
+TYPED = "parts.json"  # the names typed for a net's parts, read by the next build
+BUILT = "parts.built.json"  # the typed names the net in the folder was made with, kept when they change
+NAMES = (TYPED, BUILT)  # not a build's work: neither copied before a build nor put back after one
+BACKUP = "out/serve_backup"  # where a net waits while a build writes over it
 
 # the measures batch_generate.py's report puts in its table, in its order
 KEYS = [
@@ -138,6 +146,37 @@ def number(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return value if value == value and abs(value) != float("inf") else None
+
+
+def typed_names(data) -> dict[str, str] | None:
+    """What a parts.json says, with the case of its keys put aside (None: not such a file)."""
+    if not isinstance(data, dict):
+        return None
+    return {str(k).strip().lower(): str(v).strip() for k, v in data.items()}
+
+
+def alive(pid: int) -> bool:
+    """Whether a process of that number is running (asked without touching it)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def measures(table) -> dict[str, float | None]:
@@ -238,7 +277,6 @@ class Site:
         game = str(data.get("game") or "the ROM")
         at = stamp(folder / "compare.json")
         letter = self.files(folder / "letter")
-        typed = folder / "parts.json"
         return {
             "source": "xd" if folder.name == "xd" or "XD" in game else "stadium",
             "game": game,
@@ -246,8 +284,7 @@ class Site:
             "sub": folder.name,
             "archive": data.get("archive") if isinstance(data.get("archive"), str) else None,
             "letter": bool(letter.get("pdf")),
-            # names typed after this net was made are not on its sheets yet
-            "names_waiting": bool(at and (stamp(typed) or (0, 0))[0] > at[0]),
+            "names_waiting": self.names_waiting(folder),
             "triangles": number(data.get("triangles")),
             "pieces": number(m.get("pieces")),
             "pages": number(data.get("pages")),
@@ -400,6 +437,41 @@ class Site:
 
     # ---- the names of a model's parts
 
+    def names_built(self, folder: Path) -> dict[str, str] | None:
+        """The typed names the net in a folder was made with, or None when that is not known.
+        parts.json itself while it is older than the net; after that the copy save_parts() kept."""
+        made = stamp(folder / "compare.json")
+        if made is None:
+            return None
+        typed = stamp(folder / TYPED)
+        if typed is None or typed[0] <= made[0]:
+            return typed_names(self.read_json(folder / TYPED)) or {} if typed else {}
+        kept = stamp(folder / BUILT)
+        return typed_names(self.read_json(folder / BUILT)) if kept and kept[0] > made[0] else None
+
+    def names_waiting(self, folder: Path) -> bool:
+        """Whether names typed for a net differ from the ones on its sheets: by what the files
+        say, not by which is newer, so saving the same names again changes nothing."""
+        built = self.names_built(folder)
+        return built is None or built != (typed_names(self.read_json(folder / TYPED)) or {})
+
+    def part_keys(self, folder: Path) -> tuple[list[str], int] | None:
+        """(the automatic names of a net's parts, how many parts are numbered), which are the keys
+        parts.json may use; None when the net does not say (then nothing can be checked here)."""
+        data = self.read_json(folder / "compare.json")
+        joined = data.get("joined") if isinstance(data, dict) else None
+        joined = joined if isinstance(joined, dict) else {}
+        for key in ("part names", "body parts"):  # every part in its numbered order; the parts in use
+            names = joined.get(key)
+            if isinstance(names, list) and names and all(isinstance(n, str) for n in names):
+                return list(dict.fromkeys(names)), len(names)
+        unfold = self.read_json(folder / "model_unfold.json")
+        on_pieces = unfold.get("piece_part") if isinstance(unfold, dict) else None
+        names = [n for n in on_pieces if isinstance(n, str)] if isinstance(on_pieces, list) else []
+        saved = self.read_json(folder / TYPED)  # an older net: the names on its pieces, and what was typed
+        names = list(dict.fromkeys(names + [str(k) for k in (saved if isinstance(saved, dict) else {})]))
+        return (names, len(names)) if names else None
+
     def parts(self, folder: Path, joined: dict | None) -> dict | None:
         """The parts of the model a net was made from, with the names typed for them by hand
         (folder/parts.json, which join_parts.apply_part_names reads at the next build)."""
@@ -408,7 +480,7 @@ class Site:
         on_pieces = [str(n) for n in unfold.get("piece_part") or [] if isinstance(n, str)]
         automatic = (joined or {}).get("body parts")
         automatic = [n for n in automatic if isinstance(n, str)] if isinstance(automatic, list) else []
-        saved = self.read_json(folder / "parts.json")
+        saved = self.read_json(folder / TYPED)
         typed = {str(k): str(v) for k, v in saved.items()} if isinstance(saved, dict) else {}
         if not on_pieces and not automatic and not typed:
             return None
@@ -416,6 +488,7 @@ class Site:
         marks = [m for m in unfold.get("goes_here") or [] if isinstance(m, dict)]
         marked = Counter(str(m.get("part", "")).lower() for m in marks)
         by_key = {k.lower(): v for k, v in typed.items()}
+        built = self.names_built(folder)
         if automatic:
             names = list(automatic)
         else:  # an older net does not say what its parts were called before the typed names went on
@@ -426,9 +499,13 @@ class Site:
         rows = []
         for name in names:
             new = by_key.get(name.lower(), "")
-            shown = new.lower() if new and not count[name.lower()] else name.lower()
-            rows.append({"key": name, "typed": new, "pieces": count[shown], "marks": marked[shown],
-                         "known": name.isdigit() or name.lower() in known})  # fmt: skip
+            if built is not None:  # what this net calls the part
+                on_model = built.get(name.lower()) or name
+            else:  # not known what it was made with: by whether a piece still carries the automatic name
+                on_model = new if new and not count[name.lower()] else name
+            shown = on_model.lower()
+            rows.append({"key": name, "typed": new, "on_model": on_model, "pieces": count[shown],
+                         "marks": marked[shown], "known": name.isdigit() or name.lower() in known})  # fmt: skip
         return {"rows": rows, "saved": saved is not None, "marks": len(marks)}
 
     def species(self, dex: int) -> dict | None:
@@ -565,7 +642,11 @@ def plain_name(text) -> str | None:
 def save_parts(site: Site, dex, game, names) -> dict:
     """Writes out/batch/<dex>/<rom|xd>/parts.json in the form join_parts.apply_part_names reads:
     one object, a part's automatic name (or its number) -> the name it should have. An entry with
-    an empty name is left out. The folder must be there already: names are for a net that exists."""
+    an empty name is left out. The folder must be there already: names are for a net that exists.
+    A key that is no part of the model is refused here, with the parts there are, and not at the
+    next build. The same names as are saved already are not written again; before others replace
+    them, the names the net was made with are kept beside it (parts.built.json), so that the page
+    can tell names that wait for a build from names that are on the sheets."""
     number_ = whole(dex, 1, 9999)
     if number_ is None or not isinstance(game, str) or game not in GAMES:
         raise Refused(HTTPStatus.BAD_REQUEST, "give dex (a whole number) and game (stadium or xd)")
@@ -591,18 +672,42 @@ def save_parts(site: Site, dex, game, names) -> dict:
     folder = site.batch / f"{number_:03d}" / GAMES[game]
     if not folder.is_dir() or folder.resolve() != site.batch.resolve() / f"{number_:03d}" / GAMES[game]:
         raise Refused(HTTPStatus.NOT_FOUND, f"there is no {GAME_NAMES[game]} net of number {number_} to name")
-    target = folder / "parts.json"
-    if target.is_symlink() or (target.exists() and not target.is_file()):
-        raise Refused(HTTPStatus.CONFLICT, "parts.json there is not a plain file")
-    temporary = folder / f"parts.json.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        temporary.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", "utf-8")
-        os.replace(temporary, target)
-    except OSError as e:
-        with contextlib.suppress(OSError):
-            temporary.unlink()
-        raise Refused(HTTPStatus.INTERNAL_SERVER_ERROR, f"could not write parts.json ({e})") from e
-    return {"saved": out, "file": target.relative_to(site.root).as_posix()}
+    known = site.part_keys(folder)
+    if known is not None:
+        names_, numbered = known
+        lower = {n.lower() for n in names_}
+        for k in out:
+            if k.lower() not in lower and not (k.isdigit() and int(k) < numbered):
+                raise Refused(
+                    HTTPStatus.BAD_REQUEST,
+                    f"no part of this model is called {k!r}. Its parts are: {', '.join(names_)}"
+                    f" (or a part's number, 0 to {numbered - 1}).",
+                )
+    target = folder / TYPED
+    for path in (target, folder / BUILT):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise Refused(HTTPStatus.CONFLICT, f"{path.name} there is not a plain file")
+    file = target.relative_to(site.root).as_posix()
+    now = site.read_json(target)
+    if out == (now if isinstance(now, dict) else {}) and (now is not None or not target.exists()):
+        return {"saved": out, "file": file, "unchanged": True}  # nothing to write: the file keeps its time
+
+    def write(path: Path, value: dict):
+        temporary = folder / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            temporary.write_text(json.dumps(value, indent=1, ensure_ascii=False) + "\n", "utf-8")
+            os.replace(temporary, path)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise Refused(HTTPStatus.INTERNAL_SERVER_ERROR, f"could not write {path.name} ({e})") from e
+
+    made, kept, typed = stamp(folder / "compare.json"), stamp(folder / BUILT), stamp(target)
+    if made and not (kept and kept[0] > made[0]) and (typed is None or typed[0] <= made[0]):
+        # what is being replaced is what the net was made with: remember it
+        write(folder / BUILT, now if isinstance(now, dict) else {})
+    write(target, out)
+    return {"saved": out, "file": file, "unchanged": False}
 
 
 def find_images(root: Path) -> tuple[Path | None, Path | None]:
@@ -631,15 +736,97 @@ def stop_tree(process: subprocess.Popen):
         process.kill()
 
 
+def tree_files(folder: Path) -> dict[str, Path]:
+    """Every file under a folder by its path inside it, the typed names left out."""
+    found = {}
+    for path in folder.rglob("*"):
+        rel = path.relative_to(folder).as_posix()
+        if path.is_file() and rel not in NAMES:
+            found[rel] = path
+    return found
+
+
+def keep_net(folder: Path, backup: Path):
+    """Copies a net (all of its folder but the typed names) to backup, to be put back should the
+    build about to write over it not finish. backup/owner, written last, holds this server's
+    process number: a copy without it is not whole, and one whose owner still runs is in use."""
+    shutil.rmtree(backup, ignore_errors=True)
+    (backup / "net").mkdir(parents=True)
+    (backup / "where.txt").write_text(folder.as_posix(), "utf-8")
+    for rel, path in tree_files(folder).items():
+        target = backup / "net" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)  # with its time: the page tells by it what is newer than what
+    (backup / "owner").write_text(str(os.getpid()), "utf-8")
+
+
+def put_net_back(folder: Path, backup: Path, tries: int = 20):
+    """Makes folder what keep_net() copied: what a build added is taken out, the rest written
+    back with the times it had. The typed names stay as they are now. A file a stopped process
+    has not let go of yet is tried again for a few seconds."""
+    kept = tree_files(backup / "net")
+    for at in range(tries):
+        try:
+            for rel, path in tree_files(folder).items():
+                if rel not in kept:
+                    path.unlink()
+            for rel, path in kept.items():
+                target = folder / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+            break
+        except OSError:
+            if at == tries - 1:
+                raise
+            time.sleep(0.25)
+    for path in sorted((p for p in folder.rglob("*") if p.is_dir()), reverse=True):
+        with contextlib.suppress(OSError):
+            path.rmdir()  # a folder the build made and nothing is left in
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+def put_back_left_over(root: Path, own_pid: int | None = None) -> list[str]:
+    """Nets a server that was killed in the middle of a build left half written are put back
+    from the copies it made. A copy whose server still runs (another one over the same folder)
+    is left alone. Returns the folders put back."""
+    done = []
+    base = root / BACKUP
+    try:
+        backups = sorted(p for p in base.iterdir() if p.is_dir())
+    except OSError:
+        return done
+    for backup in backups:
+        m = re.fullmatch(r"(\d{3,4})_(rom|xd)", backup.name)
+        try:
+            owner = int((backup / "owner").read_text("utf-8"))
+        except (OSError, ValueError):
+            owner = None
+        if not m or (owner is not None and owner != (own_pid or os.getpid()) and alive(owner)):
+            continue
+        folder = root / "out" / "batch" / m.group(1) / m.group(2)
+        if owner is None:  # the copy was not finished, so the build had not started: the net is whole
+            shutil.rmtree(backup, ignore_errors=True)
+            continue
+        with contextlib.suppress(OSError):
+            put_net_back(folder, backup, tries=2)
+            done.append(folder.relative_to(root).as_posix())
+    return done
+
+
 class Builder:
     """Builds nets one at a time by running batch_generate.py as a child process.
+
+    A build writes into the net's folder file by file and compare.json last. So that a build
+    that is cancelled or fails does not leave half of a new net among the files of the old one,
+    the folder is copied aside first and put back unless the build finishes (keep_net).
 
     A job is a species number, a game and whether to add Letter pages: nothing else, so nothing a
     page sends is ever part of a command. commands(job, tools) can be replaced (the tests do).
     """
 
     def __init__(self, site: Site, rom: Path | None = None, disc: Path | None = None, blender: str | None = None,
-                 commands: Callable[[dict, dict], list[list[str]]] | None = None, guess: bool = True):  # fmt: skip
+                 commands: Callable[[dict, dict], list[list[str]]] | None = None, guess: bool = True,
+                 own_pid: int | None = None):  # fmt: skip
         self.site = site
         found = find_images(site.root) if guess else (None, None)
         self.rom = rom or found[0]
@@ -653,6 +840,7 @@ class Builder:
         self.ids = itertools.count(1)
         self.closed = False
         self.on_change: Callable[[], None] = lambda: None
+        self.restored = put_back_left_over(site.root, own_pid)  # from a server that was killed mid-build
         self.thread = threading.Thread(target=self.work, daemon=True, name="builder")
         self.thread.start()
 
@@ -687,9 +875,11 @@ class Builder:
         return out
 
     def default_commands(self, job: dict, tools: dict) -> list[list[str]]:
-        """The net, then the written report. The same interpreter this server runs in (uv's)."""
+        """The net, then the written report. The same interpreter this server runs in (uv's); a
+        process for each, so one species' build cannot run into what another left behind. Should
+        one die inside compiled code (numpy, Pillow), faulthandler writes where to the log."""
         script = str(Path(__file__).resolve().parent / "batch_generate.py")
-        base = [sys.executable, "-I", script]
+        base = [sys.executable, "-I", "-X", "faulthandler", script]
         image = ["--rom", str(tools["rom"])] if job["game"] == "stadium" else ["--disc", str(tools["disc"])]
         rom = [*base, "rom", str(self.site.root), "--dex", str(job["dex"]), *image, "--blender", str(tools["blender"])]  # fmt: skip
         return [rom + (["--letter"] if job["letter"] else []), [*base, "report", str(self.site.root)]]
@@ -796,9 +986,47 @@ class Builder:
             self.on_change()
 
     def run(self, job: dict) -> tuple[str, str]:
-        """Runs a job's commands, their output into its log. (how it ended, a sentence about it)"""
+        """A build from start to end: the net that is there is copied aside, the commands run,
+        and unless they all finished the net is put back as it was."""
+        folder = self.site.batch / f"{job['dex']:03d}" / GAMES[job["game"]]
+        backup = self.site.root / BACKUP / f"{job['dex']:03d}_{GAMES[job['game']]}"
         path = self.site.root / "out" / job["log"]
         path.parent.mkdir(parents=True, exist_ok=True)
+        was_there = folder.is_dir()
+        had_net = (folder / "compare.json").is_file()
+        if had_net:
+            try:
+                keep_net(folder, backup)
+            except OSError as e:
+                shutil.rmtree(backup, ignore_errors=True)
+                path.write_text(f"could not copy the net aside before building ({e})\n", "utf-8")
+                return "failed", f"could not copy the net aside before building: {e}"
+        state, note = self.make(job, path)
+        if state == "done":
+            shutil.rmtree(backup, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                backup.parent.rmdir()  # no copy is kept once nothing is being built
+            return state, note
+        said = ""
+        try:
+            if had_net:
+                put_net_back(folder, backup)
+                said = "the net that was there is back as it was"
+            elif not was_there and folder.is_dir():  # a first build: what it left is no net
+                shutil.rmtree(folder, ignore_errors=True)
+                said = "the files it had written were removed"
+        except OSError as e:
+            said = f"THE NET COULD NOT BE PUT BACK ({e}); it is in {backup.relative_to(self.site.root).as_posix()}/net"
+        if said:
+            with contextlib.suppress(OSError), path.open("ab") as log:
+                log.write(f"[{time.strftime('%H:%M:%S')}] {said}\n".encode())
+            note = f"{note}; {said}"
+        with contextlib.suppress(OSError):
+            backup.parent.rmdir()
+        return state, note
+
+    def make(self, job: dict, path: Path) -> tuple[str, str]:
+        """Runs a job's commands, their output into its log. (how it ended, a sentence about it)"""
         tools = self.tools()
         commands = self.commands(job, tools)
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
@@ -835,8 +1063,10 @@ class Builder:
                     say("cancelled")
                     return "cancelled", "stopped while making " + step
                 if code != 0:
-                    say(f"failed: {step} ended with code {code}")
-                    return "failed", f"{step} ended with code {code}; the log says why"
+                    # a process Windows stopped for a fault ends with the fault's number (0xC000001D: illegal instruction)
+                    how = f"crashed (Windows exception 0x{code & 0xFFFFFFFF:08X})" if code & 0xC0000000 == 0xC0000000 else f"ended with code {code}"  # fmt: skip
+                    say(f"failed: {step} {how}")
+                    return "failed", f"{step} {how}; the log says why"
             took = time.time() - (job["started"] or time.time())
             say(f"done in {took:.0f} s")
             return "done", f"took {took:.0f} s"
@@ -850,6 +1080,8 @@ class Builder:
             self.lock.notify_all()
         if process is not None:
             stop_tree(process)
+        if threading.current_thread() is not self.thread:
+            self.thread.join(20)  # the net a stopped build was writing over is being put back
 
 
 def byte_range(header: str, size: int) -> tuple[int, int] | str | None:
@@ -1221,6 +1453,8 @@ def main():
     print(
         f"{totals['species']} species, {totals['designer']} with a designer's model, {totals['ours']} with a net of ours"
     )
+    for folder in server.builder.restored:
+        print(f"{folder}: a build was cut off there; the net from before it is back")
     for game, ready in server.builder.ready().items():
         print(f"builds from {GAME_NAMES[game]}: {'ready' if ready['ok'] else 'off. ' + ready['why']}")
     print(f"http://127.0.0.1:{server.server_address[1]}/   (Ctrl+C to stop)", flush=True)

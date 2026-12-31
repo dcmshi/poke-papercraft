@@ -259,6 +259,8 @@ PAGE_STEP = {9: (216.0, 279.0)}
 
 TEXT_COLOUR = 0xFF8000  # the blue the designers type their part names in (blue, green, red bytes)
 TEXT_FONT = "Arial"
+NOTE_SIZE = 6  # points: "Head goes here" and the numbers of glue lines, about as large as the PDF has them
+NOTE_EDGE_MM = 3.0  # such a note stays this far inside its sheet's printable area
 
 
 def text_box(centre, lines: list[str], size: int = 10) -> dict:
@@ -384,7 +386,7 @@ def two_faces_an_edge(v, f, edges, folded, island):
 
 def write(
     mesh, pos, island, folded, edges, flaps, place, page, margin, flap_mm=5.0, author="poke-papercraft",
-    labels: dict | None = None, names: dict | None = None, hide_fold_deg: float = 4.0,
+    labels: dict | None = None, names: dict | None = None, hide_fold_deg: float = 4.0, notes: list | None = None,
 ) -> bytes:  # fmt: skip
     """A net as a Pepakura Designer file (the layout Designer 3 writes, which later versions open).
 
@@ -401,6 +403,12 @@ def write(
     on the side of its cut that the PDF has it on, as high and as tapered as there; a cut whose
     tab had no room (a loose strip in the PDF) gets a plain tab, since a file has no loose strips.
     Folds flatter than hide_fold_deg degrees are left undrawn, as on the pages.
+
+    notes = [{"page": which of our pages, "at": (x, y) in mm from that page's top left corner,
+    "lines": [...]}] are typed as they are, centred there: "Head goes here" where a limb joins a
+    piece and the number of each line a thin sheet is glued along (NOTE_SIZE points). Each is kept
+    NOTE_EDGE_MM inside the printable area of its own sheet, since Pepakura prints what reaches
+    over it on the next sheet.
 
     Follows the format notes in dpethes/pdo-tools and what the designers' own files hold.
     """
@@ -584,6 +592,17 @@ def write(
                 for axis in (0, 1):
                     most = first[axis] + room[axis] - 1.0 - t["bbox"][2 + axis]
                     t["bbox"][axis] = float(max(first[axis] + 1.0, min(t["bbox"][axis], most)))
+    for note in notes or []:
+        lines = [str(x) for x in note["lines"] if str(x)]
+        if not lines:
+            continue
+        first = sheet_origin(int(note["page"]))
+        at = np.asarray(note["at"], float) - inset + first
+        t = text_box(at, lines, NOTE_SIZE)
+        for axis in (0, 1):
+            most = first[axis] + room[axis] - NOTE_EDGE_MM - t["bbox"][2 + axis]
+            t["bbox"][axis] = float(max(first[axis] + NOTE_EDGE_MM, min(t["bbox"][axis], most)))
+        texts.append(t)
     w.u32(len(texts))
     for t in texts:
         w.f64(*t["bbox"], t["line_spacing"])
