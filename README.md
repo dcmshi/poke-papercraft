@@ -9,6 +9,16 @@ CrafterWong, Lyrin, Paperbuff, Pixel-Kakashi, Olber and others). This repository
 catalogue of what exists; it does not contain their download packs. Pokémon is a trademark of
 Nintendo / Creatures / GAME FREAK.
 
+| | | | | |
+|---|---|---|---|---|
+| ![Charmander](docs/img/idle_charmander.gif) | ![Gengar](docs/img/idle_gengar.gif) | ![Mudkip](docs/img/idle_mudkip.gif) | ![Torchic](docs/img/idle_torchic.gif) | ![Rayquaza](docs/img/idle_rayquaza.gif) |
+
+The games' own models playing their idle animations, as read by the tools here
+([Stadium 2](#starting-from-the-games-own-models), [XD](#gen-3-from-pokémon-xd)); any frame can be
+unfolded into a numbered net:
+
+![Mudkip tinted and numbered by piece, from four sides](docs/img/guide_mudkip.png)
+
 ## Archive
 
 Needs [uv](https://docs.astral.sh/uv/). `ROOT` is this folder.
@@ -153,8 +163,11 @@ designer's PDO as "3D instructions" and sometimes a short building-suggestions t
 - `model_lowpoly_instructions.txt`: the pieces in the order to build them (top down, as the
   designers' notes advise), where each sits, which earlier pieces it glues to along which numbered
   tabs, and which steps close a hole.
-- `model_lowpoly_guide.png`: the finished model from four sides, tinted and numbered by piece.
-- On the pages, each piece carries its step number in a circle.
+- `model_lowpoly_guide.png`: the finished model from four sides, tinted and numbered by piece
+  (the picture at the top of this page).
+- On the pages, each piece carries its step number in a circle:
+
+  <img src="docs/img/net_mudkip.png" alt="A page of Mudkip's net, each piece numbered" width="420">
 - `model_lowpoly_viewer.html`: the finished model in 3D, in its printed colours or tinted and
   numbered by piece. Drag to turn it, scroll to zoom. It is one file that opens offline in any
   browser.
@@ -220,8 +233,8 @@ Pokémon Stadium 2 (USA) ROM image **that you own** and unfolds them directly:
 
     uv run python -I scripts/stadium.py stadium2.z64 out/stadium --dex 1 4 7 25 94 --unfold --blender blender
 
-It needs no GPU and takes a few seconds a model. Nothing from the ROM is in this repository, and
-the output folder is not committed. The reader is a Python port of the Stadium 2 parser in
+It needs no GPU and takes a few seconds a model. No ROM data is in this repository (only the few
+pictures of results under `docs/img/`), and the output folder is not committed. The reader is a Python port of the Stadium 2 parser in
 TooTallNate/switch-tools (MIT), which follows Deftones565's importer and the pret/pokestadium
 decompilation; the animation reader follows the sampler in pret/pokestadium and the loader in
 team-hippodrome/pokestadiumgs. Not handled: run-time effects other than the flame (smoke, gas,
@@ -254,7 +267,11 @@ To choose a frame, play the animation first:
 
 `out/poses/NNN_poses.html` plays the species' animations while the model turns: pause, step with
 the arrow keys or drag the slider, and the command for unfolding the frame on show is under the
-model. The menu lists every animation with what the game plays it for (idle, hit, faint, and the
+model:
+
+<img src="docs/img/pose_player.png" alt="The pose player with Gardevoir's idle on show" width="520">
+
+The menu lists every animation with what the game plays it for (idle, hit, faint, and the
 numbers of the moves that use it): Gengar's tongue is out in the middle of animation 2, which Lick
 (move 122) plays. It reads only the model, so it takes a few seconds a species.
 
@@ -279,8 +296,16 @@ Archives are named in Japanese (`pkx_achamo` is Torchic), and some carry no spec
 stand in their animations, so a model is posed from frame 0 of its idle unless `--pose none` is
 given. `scripts/gamecube.py` lists and copies files from a disc image. The reader follows
 StarsMmd's Blender add-on for these files, PekanMmd's Pokemon-XD-Code, Ploaj's HSDLib and the
-doldecomp/melee decompilation of the model library the game shares with Melee. Nothing from the
-disc is in this repository.
+doldecomp/melee decompilation of the model library the game shares with Melee. No disc data is in
+this repository.
+
+Two things these models do that paper cannot, and what the reader does about them:
+
+- Eyes and markings are drawn as a second, mostly see-through face lying on another (Rayquaza's
+  eyes and chest lines). The marking is painted onto one layer and the face under it is dropped.
+- A sheet can have a different picture on each side (Gardevoir's dress, white outside and green
+  inside). Both faces are kept; the pictures and the pose player show whichever is turned to the
+  camera, and joining with `--blender` gives the sheet a thin back of its own.
 
 ### Many species at once
 
@@ -296,7 +321,10 @@ Fetches official artwork, and after generation reduces, colours and unfolds each
 compares it with the designer's own model of that species from the archive:
 `out/batch/report.html` has net measurements side by side, how close each one's colours are to the
 artwork, and both models turning next to each other. The `rom` step adds the game's own model of
-each species (see above) at the top of its section, with its idle animation playing. The `idle`
+each species (see above) at the top of its section, with its idle animation playing; a species done
+only from a game is measured against the designer's model the same way (Mudkip from XD: 37 pieces
+on 2 pages against the designer's 61 on 3, on nearly the same shape). XD numbers its species its
+own way, so with `--disc` give one archive `--name` per `--dex`. The `idle`
 step makes just those animations (`--dex` from the Stadium ROM, `--name` from the XD disc, which get
 a section of their own at the end of the report). `out/` is not committed.
 
