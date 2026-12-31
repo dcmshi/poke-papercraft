@@ -1,6 +1,7 @@
 """Research: does a model that sees the whole mesh predict the designers' cuts better than the seam model?
 
     uv run --group graph python -I scripts/fit_graph_model.py ROOT [--models 500] [--folds 3] [--epochs 300]
+                                                               [--target cuts|pieces] [--scores FILE] [--threads N]
 
 A graph network whose nodes are a mesh's edges (the 32 measurements of unfold.py plus where the
 edge is on the model), passing messages between edges that share a face or a corner, against
@@ -12,6 +13,12 @@ pass takes and the time the whole run should take come first, then a line every 
 the score on the held-out models, so a long run can be watched or stopped early. To give the
 machine to something else for a while, make a file ROOT/out/research/PAUSE: the run waits between
 passes until the file is deleted.
+
+--target pieces learns "these two faces are in different pieces of the designer's net" instead of
+"the designer cut this edge" (a slit inside a piece then counts as kept). --scores FILE keeps the
+last pass's score for every edge of every held-out mesh, as a pickled {mesh id: scores}, with the
+trees' scores for the same meshes in FILE_trees and the mean of the two in FILE_both;
+scripts/eval_pieces.py --nets scores=FILE unfolds with them and measures the nets.
 """
 
 import argparse
@@ -28,6 +35,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fit_seam_model as fs  # noqa: E402
 import unfold as uf  # noqa: E402
 
 LOG = None
@@ -77,8 +85,10 @@ def read_meshes(root: Path, most: int, seed: int = 5) -> list[dict]:
             of[e.g].append(i)
         data.append({
             "id": r["model_id"],
+            "mesh": r["mesh"],
             "x": np.hstack([uf.edge_features(mesh, edges), np.array(where)]).astype(np.float32),
             "y": np.array([e.key not in mesh.designer_fold for e in edges], np.float32),
+            "y pieces": fs.labels(mesh, edges, "pieces").astype(np.float32),
             "by face": np.array([(i, j) for g in of.values() for i in g for j in g if i != j], np.int64).T,
             "by corner": np.array([(i, j) for g in at.values() for i in g for j in g if i != j], np.int64).T,
         })  # fmt: skip
@@ -109,6 +119,9 @@ def main():
     ap.add_argument("--every", type=int, default=10, help="score the held-out meshes every this many passes")
     ap.add_argument("--width", type=int, default=96)
     ap.add_argument("--rounds", type=int, default=10, help="rounds of message passing")
+    ap.add_argument("--target", choices=("cuts", "pieces"), default="cuts", help="what to learn")
+    ap.add_argument("--scores", type=Path, help="keep the held-out meshes' scores in this file")
+    ap.add_argument("--threads", type=int, default=0, help="processor threads to use (0 = all)")
     a = ap.parse_args()
     out = a.root.resolve() / "out" / "research"
     out.mkdir(parents=True, exist_ok=True)
@@ -120,8 +133,10 @@ def main():
     nn = importlib.import_module("torch.nn")
     trees = importlib.import_module("sklearn.ensemble").HistGradientBoostingClassifier
     torch.sparse.check_sparse_tensor_invariants.disable()  # said outright, or torch warns on every graph
+    if a.threads:
+        torch.set_num_threads(a.threads)
 
-    cache = out / f"graph_meshes_{a.models}.pkl"
+    cache = out / f"graph_meshes_{a.models}_named.pkl"  # "_named": with each mesh's id and both targets
     if cache.exists():
         with cache.open("rb") as f:
             data = pickle.load(f)
@@ -129,6 +144,9 @@ def main():
         data = read_meshes(a.root.resolve(), a.models)
         with cache.open("wb") as f:
             pickle.dump(data, f)
+    if a.target == "pieces":
+        for d in data:
+            d["y"] = d["y pieces"]
     ids = sorted({d["id"] for d in data})
     random.Random(0).shuffle(ids)
     fold = {m: i % 5 for i, m in enumerate(ids)}
@@ -182,6 +200,7 @@ def main():
         return got
 
     results, began = [], time.time()
+    kept: dict[str, dict] = {"": {}, "_trees": {}, "_both": {}}
     for k in range(a.folds):
         train = [i for i in range(len(data)) if of_fold[i] != k]
         test = [i for i in range(len(data)) if of_fold[i] == k]
@@ -193,6 +212,10 @@ def main():
             )
             gb.fit(np.concatenate([data[i]["x"][:, :cols] for i in train]), ytrain)
             row[name] = shared(data, {i: gb.predict_proba(data[i]["x"][:, :cols])[:, 1] for i in test})
+            if cols:  # the trees the unfolder uses, as scores it can rank by
+                kept["_trees"].update(
+                    {data[i]["mesh"]: gb.decision_function(data[i]["x"][:, :cols]) for i in test}
+                )
             say(f"fold {k + 1}/{a.folds}: {name}: cuts shared {row[name][0]:.3f}, AUC {row[name][1]:.3f}")
         torch.manual_seed(0)
         x, y, face, corner = block(train)
@@ -202,6 +225,7 @@ def main():
         opt = torch.optim.AdamW(net.parameters(), 3e-3, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=a.epochs)
         t0 = time.time()
+        held: dict[int, np.ndarray] = {}
         for ep in range(a.epochs):
             if hold.exists():
                 say(f"paused: {hold} is there; delete it to go on")
@@ -223,9 +247,14 @@ def main():
             if (ep + 1) % a.every == 0 or ep == a.epochs - 1:
                 net.eval()
                 with torch.no_grad():
-                    row["graph network"] = shared(
-                        data, split(net((xt - mean) / std, facet, cornert).numpy(), test)
-                    )
+                    held = split(net((xt - mean) / std, facet, cornert).numpy(), test)
+                    row["graph network"] = shared(data, held)
+                    for i, got in held.items():  # kept at every scoring, so a run that is stopped leaves them
+                        kept[""][data[i]["mesh"]] = got.astype(float)
+                        kept["_both"][data[i]["mesh"]] = (got + kept["_trees"][data[i]["mesh"]]) / 2
+                    for tail, scores in kept.items() if a.scores else ():
+                        with a.scores.with_name(a.scores.stem + tail + a.scores.suffix).open("wb") as f:
+                            pickle.dump(scores, f)
                 g = row["graph network"]
                 say(f"fold {k + 1}/{a.folds} pass {ep + 1}/{a.epochs}: loss {loss.item():.3f}, held-out cuts shared {g[0]:.3f}, "
                     f"AUC {g[1]:.3f} ({(time.time() - began) / 60:.0f} min so far)")  # fmt: skip

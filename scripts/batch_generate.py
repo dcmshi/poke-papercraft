@@ -9,8 +9,9 @@
     uv run python -I scripts/batch_generate.py repaint ROOT --dex 1 4 7 --comfy-output DIR
     uv run python -I scripts/batch_generate.py rom ROOT --dex 1 4 7 --rom stadium2.z64 --blender EXE
     (the game's own model of each species instead: read from a ROM image you own, parts joined, unfolded)
-    uv run python -I scripts/batch_generate.py rom ROOT --dex 258 --disc XD.iso --name pkx_mizugorou --blender EXE
-    (the same from a Pokémon XD disc image: one archive name per Pokédex number)
+    uv run python -I scripts/batch_generate.py rom ROOT --dex 258 384 --disc XD.iso --blender EXE --letter
+    (the same from a Pokémon XD disc image, by national Pokédex number; --name pkx_deoxys_atk, one per
+     --dex, picks another archive of a species. --letter also lays the same pieces out on Letter paper)
     uv run python -I scripts/batch_generate.py idle ROOT --dex 1 4 7 --rom stadium2.z64 --disc XD.iso --name pkx_achamo
     (each species' idle animation as a picture that plays; --dex are read from the ROM, --name from the XD disc)
     uv run python -I scripts/batch_generate.py report ROOT
@@ -22,7 +23,17 @@ reduces it to the designer's triangle count, colours it from the artwork, unfold
 it against the designer's own model of that species: net properties side by side, and how close
 the colours are. report writes ROOT/out/batch/report.html with both models turning side by side.
 
-Everything lands under ROOT/out/batch/, which git ignores.
+Everything lands under ROOT/out/batch/, which git ignores:
+
+    <dex>/                 one folder per national Pokédex number, three digits
+      rom/                 the Pokémon Stadium 2 model: model.pdf, model_lineless.pdf, model.pdo, model_viewer.html,
+                           model_instructions.txt, model_unfold.json, sheet.png, idle.webp, poses.png, compare.json
+      xd/                  the Pokémon XD model, the same files (and model_shiny*.pdf where the disc has a shiny)
+      rom/letter/, xd/letter/   the same pieces laid out on Letter paper (--letter): the same files as an A4 pack
+      ours/, designer/, compare.json, artwork.png, ...   the generated-from-artwork route and the designer's model
+    xd/dex.json            national Pokédex number -> XD archive, read from the disc once
+    xd/<archive>/          an XD model's idle animation only (the idle step with --name)
+    report.html
 """
 
 import argparse
@@ -359,12 +370,52 @@ def repaint(root: Path, dex: list[int], comfy_output: Path):
 ROM_HEIGHT_MM = 170.0  # the designers build these species 150 to 200 mm tall; smaller leaves no room for tabs
 
 
+GAME_FOLDER = {
+    "rom": "Pokémon Stadium 2",
+    "xd": "Pokémon XD",
+}  # <dex>/rom and <dex>/xd: a species can have both
+
+
+def same_cuts_fit(pos, island, page, margin: float, flap: float) -> bool:
+    """Whether every piece of a net fits a page of another size, so the same cuts can be laid out on it."""
+    import unfold as uf
+
+    room = sorted((page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap))
+    for isl in np.unique(island):
+        w, h, _ = uf.min_box(np.asarray(pos)[island == isl].reshape(-1, 2))
+        if min(w, h) > room[0] + 1e-9 or max(w, h) > room[1] + 1e-9:
+            return False
+    return True
+
+
+def letter_pack(mesh, net, folder: Path, cover: dict | None, variants: dict | None) -> dict:
+    """The Letter pack beside an A4 one, in folder/letter: the same cuts laid out again, as the
+    designers' Letter packs are their A4 ones laid out again. Should a piece not fit the shorter
+    sheet, the model is unfolded afresh for it. Returns what compare.json keeps about it."""
+    import dataclasses
+
+    import unfold as uf
+
+    pos, island, folded, _ = net
+    page = uf.PAGES["letter"]
+    same = same_cuts_fit(pos, island, page, uf.MARGIN_MM, 5.0)
+    if same:  # the A4 folds, given as the folds to keep
+        again = dataclasses.replace(mesh, designer_fold=set(folded))
+        stats = uf.run(again, folder / "letter", "model", page, uf.MARGIN_MM, 10**9, 5.0, 150, True, cover=cover, variants=variants)  # fmt: skip
+        same = stats["pieces"] == len(np.unique(island)) and stats["fold_edges"] == len(folded)
+    if not same:
+        stats = uf.run(mesh, folder / "letter", "model", page, uf.MARGIN_MM, uf.MAX_FACES, 5.0, 150, False, cover=cover, variants=variants)  # fmt: skip
+    return {"pages": stats["pages"], "pieces": stats["pieces"], "same cuts as A4": bool(same)}
+
+
 def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, pose=None, frame=None,
-             disc_path: Path | None = None, names: tuple = ()):  # fmt: skip
+             disc_path: Path | None = None, names: tuple = (), letter: bool = False):  # fmt: skip
     """The game's own model of each species, unfolded and measured against the designer's.
 
-    Read from a Stadium 2 ROM image, or from an XD disc image: then names are the archives, one per
-    --dex in the same order (XD numbers its species its own way), posed from the idle unless told.
+    Read from a Stadium 2 ROM image into <dex>/rom, or from an XD disc image into <dex>/xd: there
+    --dex are national Pokédex numbers as well (xd.species_names finds each one's archive), unless
+    names gives the archives, one per --dex in the same order. An XD model is posed from its idle
+    unless told. letter: also write the same pieces on Letter paper, in a letter folder inside.
     """
     import eval_unfold as ev
     import join_parts
@@ -378,15 +429,27 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
         import xd
 
         disc = gamecube.Disc(disc_path)
-        if len(names) != len(dex):
-            raise SystemExit("with --disc, give one --name for each --dex")
+        if names and len(names) != len(dex):
+            raise SystemExit(
+                "with --disc, give no --name (the archives are found by number) or one for each --dex"
+            )
+        if not names:
+            table = xd.species_names(disc, root / "out" / "batch" / "xd")
+            missing = [d for d in dex if d not in table]
+            if missing:
+                raise SystemExit(
+                    f"the disc has no model of Pokédex number {missing} (these are national numbers)"
+                )
+            names = tuple(table[d].removesuffix(".fsys") for d in dex)
     else:
         if rom_path is None:
             raise SystemExit("give --rom or --disc")
         rom = rom_path.read_bytes()
+    sub = "xd" if disc_path else "rom"
     for at, d in enumerate(dex):
         folder = root / "out" / "batch" / f"{d:03d}"
-        (folder / "rom").mkdir(parents=True, exist_ok=True)
+        (folder / sub).mkdir(parents=True, exist_ok=True)
+        print(f"{d} {stadium.species_name(d)}: {at + 1} of {len(dex)}, reading and joining the parts ...")
         if disc_path:
             model = xd.load(disc, names[at] + ".fsys")
             clip = xd.pick_clip(model.clips(), "idle" if pose is None else pose)
@@ -394,23 +457,28 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             shown = f"{clip['number']}, frame {frame or 0}" if clip else "as stored"
             frames, ms = idle_frames(clip["frames"]) if clip else ([], 0)
             if clip and frames:
-                pv.animation([model.mesh(model.pose(clip, f)) for f in frames], folder / "rom" / "idle.webp", ms)  # fmt: skip
+                pv.animation([model.mesh(model.pose(clip, f)) for f in frames], folder / sub / "idle.webp", ms)  # fmt: skip
         else:
             source = stadium.load(rom, d, pose, frame).mesh()
             shown = "as stored" if pose is None else f"{pose}, frame {frame or 0}"
-            stadium.pose_sheet(rom, d).save(folder / "rom" / "poses.png")
+            stadium.pose_sheet(rom, d).save(folder / sub / "poses.png")
             idle(root, [d], rom_path, None, [])
         mesh, joined = join_parts.join(source, blender, height_mm=ROM_HEIGHT_MM)
+        for typed in join_parts.apply_part_names(mesh, folder / sub / "parts.json"):
+            print("    part name typed by hand:", typed)
         mesh.scale = ROM_HEIGHT_MM / float(np.ptp(mesh.verts[:, 1]))
-        pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
+        pv.turnaround([mesh]).save(folder / sub / "sheet.png")
         page = uf.PAGES["a4"]
-        front = stadium.cover(stadium.species_name(d), "Pokémon XD" if disc_path else "Pokémon Stadium 2",
-                              pv.turnaround([mesh], 500))  # fmt: skip
+        front = stadium.cover(stadium.species_name(d), GAME_FOLDER[sub], pv.turnaround([mesh], 500))
         shiny = xd.shiny_textures(disc, names[at] + ".fsys", mesh) if disc_path else None
-        stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False, cover=front,
-                       variants={"shiny": shiny} if shiny else None)  # fmt: skip
+        variants = {"shiny": shiny} if shiny else None
+        print(f"{d}: joined, {len(mesh.faces)} triangles; unfolding ...")
+        stats = uf.run(mesh, folder / sub, "model", page, uf.MARGIN_MM, uf.MAX_FACES, 5.0, 150, False, cover=front,
+                       variants=variants)  # fmt: skip
         net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
         result = {
+            "dex": d,
+            "name": stadium.species_name(d),
             "triangles": joined["triangles as modelled"],
             "joined": joined,
             "pose": shown,
@@ -418,6 +486,11 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             "pages": stats["pages"],
             "metrics": ev.net_metrics(mesh, *net, tabs=True),
         }
+        if disc_path:
+            result["archive"] = names[at]
+        if letter:
+            print(f"{d}: the same on Letter paper ...")
+            result["letter"] = letter_pack(mesh, net, folder / sub, front, variants)
         if d in rows:
             row = rows[d]
             dmesh = designer_mesh(root, row)
@@ -427,9 +500,9 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
             result["designer_model"] = {k: row[k] for k in ("title", "triangles", "pages")}
             if not (folder / "designer" / "model_viewer.html").exists():
                 uf.run(dmesh, folder / "designer", "model", dpage, 10.0, 10**9, 5.0, 100, True)
-        (folder / "rom" / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
-        print(d, "from the ROM:", len(mesh.faces), "triangles,", stats["pieces"], "pieces,", stats["pages"], "pages, gap",
-              stats["closure_gap_mm"])  # fmt: skip
+        (folder / sub / "compare.json").write_text(json.dumps(result, indent=1), "utf-8")
+        print(d, f"from {result['game']}:", len(mesh.faces), "triangles,", stats["pieces"], "pieces,", stats["pages"],
+              "pages, gap", stats["closure_gap_mm"], *(["; Letter:", result["letter"]] if letter else []))  # fmt: skip
 
 
 KEYS = ["pieces", "tri per piece (median)", "cuts closing a piece on itself %", "closure gap mm (simulated assembly)",
@@ -465,7 +538,7 @@ def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | No
 
         disc = gamecube.Disc(disc_path)
         (base / "xd").mkdir(parents=True, exist_ok=True)
-        table = xd.species_names(disc, base / "xd")
+        table = xd.species_names(disc, base / "xd")  # national Pokédex number -> archive
         for label, name in [(f"{d:03d}", table[d]) for d in dex if not rom_path] + [(n, n + ".fsys") for n in names]:  # fmt: skip
             model = xd.load(disc, name)
             clip = xd.pick_clip(model.clips(), "idle")
@@ -478,7 +551,8 @@ def idle(root: Path, dex: list[int], rom_path: Path | None, disc_path: Path | No
             pv.animation(meshes, base / "xd" / label / "idle.webp", ms)
             pv.turnaround([meshes[0]]).save(base / "xd" / label / "sheet.png")
             (base / "xd" / label / "model.json").write_text(json.dumps(
-                {"archive": name, "species": model.species, "triangles": len(meshes[0].faces), "frames": clip["frames"]}), "utf-8")  # fmt: skip
+                {"archive": name, "species": model.species, "dex": xd.dex_of(name, model.species),
+                 "triangles": len(meshes[0].faces), "frames": clip["frames"]}), "utf-8")  # fmt: skip
             print(label, "idle:", clip["frames"], "frames")
 
 
@@ -488,12 +562,13 @@ def poses_link(base: Path, folder: str, label: str) -> str:
     return f" <a href='../{folder}/{page.name}'>Every animation, frame by frame</a>." if page.exists() else ""
 
 
-def rom_block(base: Path, d: str) -> list[str]:
-    """The report's section for the game's own model of a species, if the rom step made one."""
-    if not (base / d / "rom" / "model_viewer.html").exists():
+def rom_block(base: Path, d: str, sub: str = "rom") -> list[str]:
+    """The report's section for a game's own model of a species (sub: rom for Stadium 2, xd), if the rom step made one."""
+    if not (base / d / sub / "model_viewer.html").exists():
         return []
-    rom = json.loads((base / d / "rom" / "compare.json").read_text("utf-8"))
+    rom = json.loads((base / d / sub / "compare.json").read_text("utf-8"))
     m = rom["metrics"]
+    lt = rom.get("letter") if (base / d / sub / "letter" / "model.pdf").exists() else None
     against = []
     if "designer" in rom and not (base / d / "compare.json").exists():  # else the generated section shows it
         dm = rom["designer_model"]
@@ -504,18 +579,18 @@ def rom_block(base: Path, d: str) -> list[str]:
                    f"<table><tr><th></th><th>designer</th><th>game model</th></tr><tr><th>triangles</th><td>{dm['triangles']}</td>"
                    f"<td>{rom['triangles']}</td></tr><tr><th>pages</th><td>{dm['pages']}</td><td>{rom['pages']}</td></tr>{rows}</table>"]  # fmt: skip
     return [
-        f"<h3>The game's own model, read from {rom.get('game', 'the ROM')}</h3><div><img src='{d}/rom/sheet.png' "
-        f"style='height:auto;max-width:900px'></div><iframe src='{d}/rom/model_viewer.html'></iframe>"
+        f"<h3>The game's own model, read from {rom.get('game', 'the ROM')}</h3><div><img src='{d}/{sub}/sheet.png' "
+        f"style='height:auto;max-width:900px'></div><iframe src='{d}/{sub}/model_viewer.html'></iframe>"
         + (
-            f"<div><img src='{d}/rom/idle.webp' style='height:300px'></div><p>its idle animation, as the game "
+            f"<div><img src='{d}/{sub}/idle.webp' style='height:300px'></div><p>its idle animation, as the game "
             f"plays it.{poses_link(base, 'poses', d)}</p>"
-            if (base / d / "rom" / "idle.webp").exists()
+            if (base / d / sub / "idle.webp").exists()
             else ""
         )
         + (
-            f"<div><img src='{d}/rom/poses.png' style='height:auto;max-width:900px'></div><p>frames of "
+            f"<div><img src='{d}/{sub}/poses.png' style='height:auto;max-width:900px'></div><p>frames of "
             f"its idle animation; the model above is posed: {rom.get('pose', 'as stored')}</p>"
-            if (base / d / "rom" / "poses.png").exists()
+            if (base / d / sub / "poses.png").exists()
             else ""
         )
         + f"<p>{rom['joined']['parts before']} parts joined into one surface ({rom['joined']['hidden triangles dropped']} "
@@ -523,24 +598,41 @@ def rom_block(base: Path, d: str) -> list[str]:
         f"{rom['triangles']} triangles, {m['pieces']} pieces on {rom['pages']} pages, closure gap "
         f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
         f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
-        f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_lineless.pdf'>without fold lines</a>, "
+        f"Net: <a href='{d}/{sub}/model.pdf'>model.pdf</a>, <a href='{d}/{sub}/model_lineless.pdf'>without fold lines</a>, "
         + (
-            f"<a href='{d}/rom/model_shiny.pdf'>shiny</a>, "
-            f"<a href='{d}/rom/model_shiny_lineless.pdf'>shiny without fold lines</a>, "
-            if (base / d / "rom" / "model_shiny.pdf").exists()
+            f"<a href='{d}/{sub}/model_shiny.pdf'>shiny</a>, "
+            f"<a href='{d}/{sub}/model_shiny_lineless.pdf'>shiny without fold lines</a>, "
+            if (base / d / sub / "model_shiny.pdf").exists()
             else ""
         )
         + (
-            f"<a href='{d}/rom/model.pdo'>Pepakura file</a>, "
-            if (base / d / "rom" / "model.pdo").exists()
+            f"<a href='{d}/{sub}/model.pdo'>Pepakura file</a>, "
+            if (base / d / sub / "model.pdo").exists()
             else ""
         )
-        + f"<a href='{d}/rom/model_instructions.txt'>instructions</a></p>",
+        + f"<a href='{d}/{sub}/model_instructions.txt'>instructions</a>"
+        + (
+            f". On Letter paper ({lt['pages']} pages, "
+            + ("the same pieces" if lt.get("same cuts as A4") else f"unfolded again: {lt['pieces']} pieces")
+            + f"): <a href='{d}/{sub}/letter/model.pdf'>model.pdf</a>, "
+            f"<a href='{d}/{sub}/letter/model_lineless.pdf'>without fold lines</a>, "
+            + (
+                f"<a href='{d}/{sub}/letter/model_shiny.pdf'>shiny</a>, "
+                if (base / d / sub / "letter" / "model_shiny.pdf").exists()
+                else ""
+            )
+            + f"<a href='{d}/{sub}/letter/model.pdo'>Pepakura file</a>"
+            if lt
+            else ""
+        )
+        + "</p>",
         *against,
     ]
 
 
 def report(root: Path):
+    import stadium
+
     base = root / "out" / "batch"
     every = [json.loads(p.read_text("utf-8")) for p in sorted(base.glob("*/compare.json"))]
     rows = [r for r in every if "failed" not in r]
@@ -576,7 +668,7 @@ def report(root: Path):
         if (base / d / "sheet.png").exists():
             html.append(f"<div><img src='{d}/sheet.png' style='height:auto;max-width:900px'></div>"
                         "<p>the generated model from four sides: its shape, and as painted</p>")  # fmt: skip
-        got = rom_block(base, d)
+        got = rom_block(base, d) + rom_block(base, d, "xd")
         html += got + (["<h3>Generated from the artwork</h3>"] if got else [])
         html.append(f"<iframe src='{d}/ours/model_viewer.html'></iframe>")
         if (base / d / "hunyuan" / "compare.png").exists():
@@ -607,20 +699,24 @@ def report(root: Path):
             d = f"{r['dex']:03d}"
             html.append(f"<h2>#{r['dex']} &mdash; {r.get('designer_model', {}).get('title', '')}: not generated</h2>"
                         f"<div><img src='{d}/artwork.png'></div><p>{r['failed']}</p>")  # fmt: skip
-    for folder in sorted(base.glob("*/rom")):  # species done from the ROM only
-        if not (folder.parent / "compare.json").exists():
+    for d in sorted(p.name for p in base.iterdir() if p.name.isdigit()):  # species done from the games only
+        blocks = rom_block(base, d) + rom_block(base, d, "xd")
+        if blocks and not (base / d / "compare.json").exists():
             html += [
-                f"<h2>#{int(folder.parent.name)} &mdash; from the ROM only</h2>",
-                *rom_block(base, folder.parent.name),
+                f"<h2>#{int(d)} {stadium.species_name(int(d))} &mdash; from the game's model only</h2>",
+                *blocks,
             ]
     found = sorted((base / "xd").glob("*/idle.webp"))
     if found:
+        from xd import dex_of as xd_dex
+
         html.append("<h2>Pokémon XD models</h2><p>Read from the disc and posed from the idle animation; "
                     "none of these is unfolded here.</p>")  # fmt: skip
     for p in found:
         label = p.parent.name
         m = json.loads((p.parent / "model.json").read_text("utf-8"))
-        html.append(f"<h3>{m['archive'][:-5]}" + (f" (species {m['species']})" if m["species"] else "") + "</h3>"
+        known = m.get("dex") or xd_dex(m["archive"], m["species"])
+        html.append(f"<h3>{m['archive'][:-5]}" + (f" (#{known} {stadium.species_name(known)})" if known else "") + "</h3>"
                     f"<div><img src='xd/{label}/idle.webp' style='height:300px'> <img src='xd/{label}/sheet.png' "
                     f"style='height:auto;max-width:900px'></div><p>{m['triangles']} triangles; the idle is "
                     f"{m['frames']} frames.{poses_link(base, 'poses_xd', label)}</p>")  # fmt: skip
@@ -634,7 +730,13 @@ def main():
     ap.add_argument("--rom", type=Path, help="a Pokémon Stadium 2 ROM image you own (for the rom step)")
     ap.add_argument("--disc", type=Path, help="a Pokémon XD disc image you own (rom and idle steps)")
     ap.add_argument(
-        "--name", nargs="+", default=[], help="XD archive names such as pkx_gangar (rom step: one per --dex)"
+        "--name",
+        nargs="+",
+        default=[],
+        help="XD archive names such as pkx_deoxys_atk (rom step: one per --dex, in place of the species' plain archive)",
+    )
+    ap.add_argument(
+        "--letter", action="store_true", help="rom step: also lay the same pieces out on Letter paper"
     )
     ap.add_argument("root", type=Path)
     ap.add_argument("--dex", type=int, nargs="+", default=[])
@@ -656,7 +758,7 @@ def main():
     elif a.step == "rom":
         from_rom(
             root, a.dex, a.rom, a.blender, int(a.pose) if a.pose and a.pose.isdigit() else a.pose, a.frame,
-            a.disc, tuple(a.name),
+            a.disc, tuple(a.name), a.letter,
         )  # fmt: skip
     elif a.step == "idle":
         idle(root, a.dex, a.rom, a.disc, a.name)

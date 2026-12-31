@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Net coverage</title>
+<script>
+  // before the first paint, so a chosen theme does not flash
+  try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="/" data-link>
+    <svg viewBox="0 0 34 26" aria-hidden="true"><path class="tab" d="M7 7 L11 1 H23 L27 7"/><path class="cut" d="M2 7 H32 V25 H2 Z"/><path class="fold" d="M2 16 H32"/></svg>
+    <span>Paper nets</span>
+  </a>
+  <nav id="crumbs" aria-label="Where you are"></nav>
+  <span class="grow"></span>
+  <span id="live" class="live" title="Whether this page is following the files">connecting</span>
+  <button id="jobs-toggle" type="button" aria-expanded="false" aria-controls="jobs" title="Show or hide the jobs (J)">Jobs</button>
+  <button id="theme" type="button" title="Switch between light and dark">Dark</button>
+</header>
+<div class="frame">
+  <main id="view" tabindex="-1"></main>
+  <aside id="jobs" class="jobs" hidden aria-label="Jobs">
+    <div class="jobs-head">
+      <h2>Jobs</h2>
+      <p>The newest logs under <code>out/research</code>, followed as they are written.</p>
+    </div>
+    <div id="jobs-list"></div>
+  </aside>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

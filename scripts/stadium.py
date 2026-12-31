@@ -791,6 +791,9 @@ def main():
 
             mesh, info = join_parts.join(mesh, a.blender, height_mm=a.height_mm)
             print("    joined:", info)
+            typed = join_parts.apply_part_names(mesh, a.out_dir / f"{d:03d}" / "parts.json")
+            if typed:
+                print("    part names typed by hand:", "; ".join(typed))
         name = f"{d:03d}"
         write_obj(mesh, a.out_dir / name, name)
         import project_view
@@ -803,7 +806,7 @@ def main():
         if a.unfold:
             mesh.scale = a.height_mm / float(np.ptp(mesh.verts[:, 1]))
             front = cover(species_name(d), "Pokémon Stadium 2", project_view.turnaround([mesh], 500))
-            stats = uf.run(mesh, a.out_dir / name, name, uf.PAGES[a.page], 10.0, uf.MAX_FACES, 5.0, 200, False,
+            stats = uf.run(mesh, a.out_dir / name, name, uf.PAGES[a.page], uf.MARGIN_MM, uf.MAX_FACES, 5.0, 200, False,
                            cover=front)  # fmt: skip
             print("   ", {k: stats[k] for k in ("pieces", "pages", "tabs", "loose_tabs", "closure_gap_mm")})
 

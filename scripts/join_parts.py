@@ -16,6 +16,7 @@ The unfolder then treats that line like any other edge: a fold, or a cut with a 
 
 import argparse
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -547,8 +548,104 @@ def spread_parts(faces: np.ndarray, part: np.ndarray, n_verts: int) -> np.ndarra
     return part
 
 
-def name_parts(verts: np.ndarray, faces: np.ndarray, shell: np.ndarray) -> list[str]:
+PART_NAMER = HERE / "part_namer.json"  # trees fitted on the designers' typed part names (part_names.py)
+PART_FEATURES = [
+    "off the middle", "height", "front to back", "share of surface", "width", "tallness", "depth",
+    "elongation", "flatness", "long axis across", "long axis up", "long axis forward", "lowest", "highest",
+    "rearmost", "foremost", "has a mirrored twin", "astride the middle", "model tall for its width",
+    "model deep for its height", "surface above it", "surface behind it",
+]  # fmt: skip
+
+
+def part_features(verts: np.ndarray, faces: np.ndarray, shell: np.ndarray) -> np.ndarray:
+    """A row of PART_FEATURES for each group of triangles 0..shell.max(): where it sits and how it is shaped.
+
+    Everything is a share of the model's own bounding box and surface, so size and units drop out,
+    and nothing depends on how the rest of the model is divided up. Triangles of no group (-1)
+    count towards the whole. The model stands y up, faces +z, and its left is +x. A group with no
+    triangles gets zeros.
+    """
+    n = int(shell.max()) + 1 if len(shell) else 0
+    tri = verts[faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    cent = tri.mean(1)
+    used = verts[np.unique(faces)] if len(faces) else np.zeros((1, 3))
+    lo, hi = used.min(0), used.max(0)
+    size = np.maximum(hi - lo, 1e-9)
+    mid = (lo[0] + hi[0]) / 2
+    whole = max(area.sum(), 1e-12)
+    total = np.array([area[shell == i].sum() for i in range(n)])
+    centre = np.zeros((n, 3))
+    for i in range(n):
+        if total[i] > 0:
+            centre[i] = (cent[shell == i] * area[shell == i, None]).sum(0) / total[i]
+    out = np.zeros((n, len(PART_FEATURES)))
+    for i in range(n):
+        sel = shell == i
+        if total[i] <= 0:
+            continue
+        pts = verts[np.unique(faces[sel])]
+        a, b = pts.min(0), pts.max(0)
+        d = cent[sel] - centre[i]
+        cov = (d * area[sel, None]).T @ d / total[i] + 1e-12 * np.eye(3)
+        w, v = np.linalg.eigh(cov)  # ascending
+        axis = np.abs(v[:, 2])
+        twin = any(
+            j != i and total[j] > 0
+            and max(total[i], total[j]) / min(total[i], total[j]) < 1.4
+            and abs(centre[i, 0] - mid) > 0.04 * size[0]
+            and abs(centre[i, 0] + centre[j, 0] - 2 * mid) < 0.08 * size[0]
+            and np.abs(centre[i, 1:] - centre[j, 1:]).max() < 0.08 * size[1:].max()
+            for j in range(n)
+        )  # fmt: skip
+        f = (centre[i] - lo) / size
+        out[i] = [
+            abs(centre[i, 0] - mid) / size[0], f[1], f[2], total[i] / whole,
+            (b[0] - a[0]) / size[0], (b[1] - a[1]) / size[1], (b[2] - a[2]) / size[2],
+            float(np.sqrt(w[2] / max(w[1], 1e-12))), float(np.sqrt(max(w[0], 0) / max(w[2], 1e-12))),
+            axis[0], axis[1], axis[2], (a[1] - lo[1]) / size[1], (b[1] - lo[1]) / size[1],
+            (a[2] - lo[2]) / size[2], (b[2] - lo[2]) / size[2], float(twin),
+            float(a[0] < mid < b[0]) * (1 - abs(centre[i, 0] - mid) / max(b[0] - a[0], 1e-9)),
+            size[1] / size[0], size[2] / size[1],
+            area[cent[:, 1] > centre[i, 1]].sum() / whole, area[cent[:, 2] < centre[i, 2]].sum() / whole,
+        ]  # fmt: skip
+    return out
+
+
+def namer_scores(model: dict, x: np.ndarray) -> np.ndarray:
+    """(rows, classes) how likely each row of part_features() is each of model["classes"], summing to 1."""
+    raw = np.column_stack([uf.tree_scores({**t, "baseline": b}, x)
+                           for t, b in zip(model["trees"], model["baseline"], strict=True)])  # fmt: skip
+    raw = np.exp(raw - raw.max(1, keepdims=True))
+    return raw / raw.sum(1, keepdims=True)
+
+
+def namer_classes(model: dict, x: np.ndarray) -> list[str]:
+    """The likeliest part class of each row of part_features()."""
+    return [model["classes"][i] for i in namer_scores(model, x).argmax(1)] if len(x) else []
+
+
+NAMER_SURE = 0.7  # how sure the fitted namer must be to overrule a name the hand rules gave
+NAMER_FILL = 0.4  # and to name a part the hand rules could not
+_namer: list = []  # the fitted namer once read (None where there is no file)
+
+
+def fitted_namer() -> dict | None:
+    """The trees in scripts/part_namer.json, or None where that file is missing."""
+    if not _namer:
+        _namer.append(json.loads(PART_NAMER.read_text("utf-8")) if PART_NAMER.exists() else None)
+    return _namer[0]
+
+
+def name_parts(
+    verts: np.ndarray, faces: np.ndarray, shell: np.ndarray, namer: dict | bool | None = True
+) -> list[str]:
     """A name for each shell of a game's model, from where it sits: Body, Head, Tail, Left arm, Right leg ...
+
+    namer: the trees fitted on the designers' typed names (True: scripts/part_namer.json, if it is
+    there; None: hand rules alone). The hand rules below name every part first. The namer then
+    overrules a name where it is NAMER_SURE of another, and names a part the rules left as "Part at
+    the ..." where it is NAMER_FILL sure. The largest part stays the Body either way.
 
     The games build a model from closed shells sunk into each other, one a body part. The largest
     is the body. A shell with a twin mirrored across the middle is one of a pair: ears above the
@@ -609,6 +706,55 @@ def name_parts(verts: np.ndarray, faces: np.ndarray, shell: np.ndarray) -> list[
             kind = "arm"
         for k in (i, pair[i]):
             names[k] = ("Left " if centre[k, 0] > mid else "Right ") + kind
+    model = fitted_namer() if namer is True else (namer or None)
+    if model is not None and n > 1:
+        score = namer_scores(model, part_features(verts, faces, shell))
+        for i, j in pair.items():  # twins are one kind of part
+            if i < j:
+                score[i] = score[j] = (score[i] + score[j]) / 2
+        zs = [centre[k, 2] for k in range(n) if names[k].endswith(("front leg", "back leg"))]
+        ruled = [bool(s) for s in names]
+        middle = float(
+            (centre[:, 0] * total).sum() / max(total.sum(), 1e-12)
+        )  # the bounding box's can be a tail's
+        order = sorted(range(n), key=lambda k: -score[k].max())
+        for i in [k for k in order if ruled[k]] + [
+            k for k in order if not ruled[k]
+        ]:  # overrule, then fill in
+            k = int(score[i].argmax())
+            kind, sure = model["classes"][k], score[i, k]
+            if (
+                i == body
+                or total[i] <= 0
+                or sure < (NAMER_SURE if ruled[i] or kind == "wing" else NAMER_FILL)
+            ):
+                continue  # (a wing is the class it gets right least often on the designers' models)
+            off = centre[i, 0] - middle
+            if kind == "mouth" and total[i] > 0.12 * total[body]:
+                kind = "head"  # too large for a mouth: a head carried low and forward
+            if kind in ("head", "tail"):
+                new = kind.capitalize()
+                if new in names:
+                    continue  # one head, one tail
+            elif kind == "mouth":
+                new = "Mouth"
+            elif kind in ("arm", "leg", "ear", "wing") and abs(off) > 0.04 * size[0]:
+                if names[i].endswith(kind):
+                    continue  # the rules said so already, and which leg
+                if kind == "leg" and zs:
+                    kind = "front leg" if centre[i, 2] >= np.median(zs) else "back leg"
+                new = ("Left " if off > 0 else "Right ") + kind
+            else:
+                continue  # the body is the largest part; an arm, leg, ear or wing is not on the middle line
+            names[i] = new
+        for side in ("Left leg", "Right leg"):  # two legs on one side are a front and a back one
+            two = [k for k in range(n) if names[k] == side]
+            if len(two) == 2:
+                two.sort(key=lambda k: centre[k, 2])
+                names[two[0]], names[two[1]] = (
+                    side.replace("leg", "back leg"),
+                    side.replace("leg", "front leg"),
+                )
     for i in range(n):
         if not names[i]:
             f = (centre[i] - lo) / size
@@ -624,6 +770,44 @@ def name_parts(verts: np.ndarray, faces: np.ndarray, shell: np.ndarray) -> list[
         if seen[name] > 1:
             names[i] = f"{name} {seen[name]}"
     return names
+
+
+def apply_part_names(mesh: uf.Mesh, path: Path | str | None) -> list[str]:
+    """Part names typed by hand, from a small JSON file, put over the automatic ones. Returns what changed.
+
+    The file is one object. A key is a part's automatic name ("Head", "Part at the bottom front";
+    case does not matter) or its number in mesh.part_names; the value is the name it should have:
+
+        {"Head": "Tail", "Part at the bottom front": "Head", "6": "Bulb"}
+
+    Every key is looked up among the automatic names, so two names can be swapped. A part given
+    the name of another becomes part of it (Gengar's "Part at the middle": "Body"). A missing file,
+    or a mesh that does not know its parts, changes nothing; a key that matches no part is an error.
+    """
+    if path is None or not Path(path).exists() or mesh.part is None or not mesh.part_names:
+        return []
+    typed = json.loads(Path(path).read_text("utf-8"))
+    was = list(mesh.part_names)
+    lower = [s.lower() for s in was]
+    names, changed = list(was), []
+    for key, new in typed.items():
+        key, new = str(key).strip(), str(new).strip()
+        if key.lower() in lower:
+            i = lower.index(key.lower())
+        elif key.isdigit() and int(key) < len(was):
+            i = int(key)
+        else:
+            raise ValueError(f"{path}: no part is called {key!r}; the parts are {was}")
+        if new and new != was[i]:
+            names[i] = new
+            changed.append(f"{was[i]} -> {new}")
+    part = np.asarray(mesh.part).copy()
+    for i, name in enumerate(names):  # a part given another's name joins it
+        first = names.index(name)
+        if first != i:
+            part[part == i] = first
+    mesh.part, mesh.part_names = part, names
+    return changed
 
 
 def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, height_mm: float = 170.0,

@@ -322,13 +322,14 @@ Pokémon XD: Gale of Darkness (GameCube) has battle models for Gen 1 to 3. Its G
 are the Stadium ones; the Gen 3 ones are new and about as light (700 to 1,100 triangles).
 `scripts/xd.py` reads them from a disc image **that you own** (`.iso`, `.gcm` or `.ciso`):
 
-    uv run python -I scripts/xd.py xd.iso out/xd --list                       # species number -> archive; the rest by name
-    uv run python -I scripts/xd.py xd.iso out/xd --dex 25 --name pkx_achamo   # OBJ + textures + a picture from four sides
+    uv run python -I scripts/xd.py xd.iso out/xd --list                       # Pokedex number, name and archive of every model
+    uv run python -I scripts/xd.py xd.iso out/xd --dex 258 384 --name pkx_deoxys_atk   # by national number, or an archive by name
     uv run python -I scripts/pose_viewer.py xd.iso out/poses_xd --name pkx_achamo pkx_absol
     uv run python -I scripts/xd.py xd.iso out/xd --name pkx_achamo --pose idle --frame 12 --unfold --blender blender
 
-Archives are named in Japanese (`pkx_achamo` is Torchic), and some carry no species number, so
-`--name` takes the archive name. Many Gen 3 models are stored lying down or folded up and only
+Archives are named in Japanese (`pkx_achamo` is Torchic). `--dex` takes national Pokedex numbers;
+`--name` reaches a species' other archives (shinies, Unown's letters, the forms of Deoxys and
+Castform) and the trainers. Many Gen 3 models are stored lying down or folded up and only
 stand in their animations, so a model is posed from frame 0 of its idle unless `--pose none` is
 given. `scripts/gamecube.py` lists and copies files from a disc image. The reader follows
 StarsMmd's Blender add-on for these files, PekanMmd's Pokemon-XD-Code, Ploaj's HSDLib and the
@@ -349,7 +350,7 @@ Two things these models do that paper cannot, and what the reader does about the
     # run each out/batch/<dex>/graph_api.json in ComfyUI
     uv run python -I scripts/batch_generate.py post . --dex 1 4 7 --comfy-output <ComfyUI>/output --blender blender
     uv run python -I scripts/batch_generate.py rom . --dex 1 4 7 --rom stadium2.z64 --blender blender   # optional
-    uv run python -I scripts/batch_generate.py rom . --dex 258 --disc XD.iso --name pkx_mizugorou --blender blender   # or from XD
+    uv run python -I scripts/batch_generate.py rom . --dex 258 384 --disc XD.iso --blender blender --letter   # or from XD
     uv run python -I scripts/batch_generate.py idle . --dex 1 4 7 --rom stadium2.z64 --disc XD.iso --name pkx_achamo   # optional
     uv run python -I scripts/batch_generate.py report .
 
@@ -359,10 +360,25 @@ compares it with the designer's own model of that species from the archive:
 artwork, and both models turning next to each other. The `rom` step adds the game's own model of
 each species (see above) at the top of its section, with its idle animation playing; a species done
 only from a game is measured against the designer's model the same way (Mudkip from XD: 37 pieces
-on 2 pages against the designer's 61 on 3, on nearly the same shape). XD numbers its species its
-own way, so with `--disc` give one archive `--name` per `--dex`. The `idle`
+on 2 pages against the designer's 61 on 3, on nearly the same shape). A Stadium 2 model goes to
+`out/batch/<dex>/rom/` and an XD model to `out/batch/<dex>/xd/`, so a species can have both;
+`--letter` adds a `letter/` folder with the same pieces laid out on Letter paper. A `parts.json`
+in a model's folder corrects its part names (`{"Head": "Tail"}`). The `idle`
 step makes just those animations (`--dex` from the Stadium ROM, `--name` from the XD disc, which get
 a section of their own at the end of the report). `out/` is not committed.
+
+### Watching it in the browser
+
+    uv run python -I scripts/serve.py .        # then open http://127.0.0.1:8765/
+
+A small local page over what is in `out/batch`: every species with whether the archive has a
+designer's pack of it and whether a net of ours has been made from Stadium 2 or XD, with each
+net's pieces, pages and build measures; a page per species with the model in 3D, the PDFs, the
+Pepakura file, the instructions, the idle animation and the designer's net beside ours; and a
+jobs panel that follows the newest logs under `out/research`. The pages follow the files, so a
+species that finishes while the page is open appears by itself. Search with `/`, step between
+species with the arrow keys. It listens on 127.0.0.1 only, reads only from `out/`,
+`archive/images` and `site/sprites`, and needs nothing beyond the standard library.
 
 ## Development
 

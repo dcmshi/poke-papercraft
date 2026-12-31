@@ -30,7 +30,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 ignore = ["E501"]  # the formatter keeps code within the limit; long strings are left alone
 
 [tool.ruff.lint.isort]
-known-first-party = ["archive", "assemble", "instructions", "eval_unfold", "join_parts", "gamecube", "pdo", "pose_viewer", "xd", "project_view", "stadium", "unfold", "viewer"]  # scripts/; also stops the archive/ data folder confusing it
+known-first-party = ["archive", "assemble", "instructions", "eval_unfold", "join_parts", "gamecube", "pdo", "pose_viewer", "xd", "project_view", "stadium", "unfold", "viewer", "eval_pieces", "fit_seam_model", "part_names", "serve"]  # scripts/; also stops the archive/ data folder confusing it
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

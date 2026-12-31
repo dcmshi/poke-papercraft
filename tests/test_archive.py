@@ -666,7 +666,8 @@ def test_a_net_written_as_a_pepakura_file_reads_back_the_same(tmp_path):
     model = pdo.parse(data)
     obj = model["objects"][0]
     assert model["version"] == 5 and len(obj["faces"]) == 12 and len(obj["edges"]) == 18
-    assert model["settings"]["page_size"] == (210, 297) and model["settings"]["margin_side"] == 10
+    # the margin is a millimetre less than ours, so that nothing on our margin line spills onto another sheet
+    assert model["settings"]["page_size"] == (210, 297) and model["settings"]["margin_side"] == 9
     back = uf.mesh_from_pdo(model)
     assert back.designer_fold == {
         tuple(sorted(e["v"])) for e in net["edges"] if e["folded"]
@@ -722,3 +723,449 @@ def test_joints_are_gathered_into_limbs_by_the_skeleton():
     assert len({limb[0], limb[3], limb[5], limb[7]}) == 4  # body, arm, leg and neck are four parts
     filled = jp.spread_parts(np.array([[0, 1, 2], [2, 3, 4]]), np.array([3, -1]), 5)
     assert filled.tolist() == [3, 3]  # an unknown triangle takes its neighbour's part
+
+
+def test_xd_species_numbers_become_national_ones():
+    import xd
+
+    assert sorted(xd.HOENN) == list(range(252, 387))  # every Hoenn species once
+    assert [xd.national(n) for n in (25, 250, 283, 394, 406, 413)] == [25, 250, 258, 282, 384, 438]
+    assert xd.national(0) is None and xd.national(260) is None  # no number; an empty slot
+    assert xd.dex_of("pkx_mizugorou.fsys", 283) == 258
+    assert xd.dex_of("pkx_gangar.fsys") == 94 and xd.dex_of("pkx_rare_lizardon.fsys") == 6  # by name
+    assert xd.dex_of("pkx_unknown_qu.fsys") == 201 and xd.dex_of("pkx_powalen_f.fsys") == 351  # forms
+    assert xd.dex_of("pkx_agent_m_a1.fsys") is None and xd.dex_of("pkx_egg.fsys") is None
+
+
+def test_xd_archives_are_found_by_national_number():
+    import xd
+
+    def fsys(species):  # an archive holding one battle model, stored as it is, with that species number
+        pkx = bytearray(0x40)
+        struct.pack_into(">H", pkx, 0x18, species)
+        d = bytearray(0x60)
+        d[:4] = b"FSYS"
+        struct.pack_into(">I", d, 0x0C, 1)
+        struct.pack_into(">I", d, 0x40, 0x44)
+        struct.pack_into(">I", d, 0x44, 0x48)
+        struct.pack_into(">IIII", d, 0x48, xd.PKX_TYPE << 8, 0x60, len(pkx), 0)
+        struct.pack_into(">I", d, 0x48 + 0x14, len(pkx))
+        return bytes(d + pkx)
+
+    class Disc:
+        files = dict.fromkeys(
+            ["pkx_mizugorou.fsys", "pkx_rare_mizugorou.fsys", "pkx_deoxys_atk.fsys", "pkx_deoxys.fsys",
+             "pkx_gangar.fsys", "pkx_rare_kamex.fsys", "pkx_kamex.fsys", "pkx_agent_m_a1.fsys", "other.fsys"]
+        )  # fmt: skip
+        numbers = {"pkx_mizugorou.fsys": 283, "pkx_rare_mizugorou.fsys": 283, "pkx_deoxys_atk.fsys": 410,
+                   "pkx_deoxys.fsys": 410}  # fmt: skip
+
+        def file(self, name):
+            return fsys(self.numbers.get(name, 0))
+
+    every = xd.archive_dex(Disc())  # ty: ignore[invalid-argument-type]
+    assert "other.fsys" not in every and every["pkx_agent_m_a1.fsys"] is None
+    assert every["pkx_rare_kamex.fsys"] == every["pkx_kamex.fsys"] == 9  # neither carries a number
+    table = xd.species_table(Disc())  # ty: ignore[invalid-argument-type]
+    assert table == {
+        258: "pkx_mizugorou.fsys",
+        386: "pkx_deoxys.fsys",
+        94: "pkx_gangar.fsys",
+        9: "pkx_kamex.fsys",
+    }
+
+
+def test_a_pepakura_file_carries_piece_numbers_part_names_and_our_tabs(tmp_path):
+    import json
+    import math
+
+    import numpy as np
+
+    import pdo
+    import unfold as uf
+
+    mesh = _cube()
+    mesh.part, mesh.part_names = np.arange(12) // 6, ["Body", "Head"]
+    uf.run(
+        mesh, tmp_path, "cube", (210.0, 297.0), 10.0, 4, 5.0, 40, False, tri_per_piece=4.0, weights=uf.HAND_WEIGHTS
+    )  # fmt: skip
+    net = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))
+    model = pdo.parse((tmp_path / "cube.pdo").read_bytes())
+    obj, parts, texts = model["objects"][0], model["unfold"]["parts"], model["unfold"]["texts"]
+    typed = [t["lines"][0] for t in texts]
+    pieces = len(parts)
+    assert sorted(typed[::2], key=int) == [str(n + 1) for n in range(pieces)]  # every piece's number once
+    assert typed[1::2] == net["piece_part"] and set(typed[1::2]) <= {"Body", "Head"}  # and its part under it
+    for at, t in enumerate(texts):  # each is typed on its own piece
+        x, y, w, h = parts[at // 2]["bbox"]
+        cx, cy = t["bbox"][0] + t["bbox"][2] / 2, t["bbox"][1] + t["bbox"][3] / 2 - (5.0 if at % 2 else 0.0)
+        assert x < cx < x + w and y < cy < y + h
+        assert t["font"] == pdo.TEXT_FONT and t["colour"] == pdo.TEXT_COLOUR
+    again = pdo.text_box((10.0, 20.0), ["Head goes", "here"], 10)
+    assert again["bbox"][0] + again["bbox"][2] / 2 == 10.0 and again["bbox"][3] == 2 * 4.7625
+    # the tab of every cut is on the face our pages draw it on, and on that face only
+    flap = {(i, tuple(sorted((f["verts"][k]["v"], f["verts"][(k + 1) % 3]["v"])))): f["verts"][k]["flap"]
+            for i, f in enumerate(obj["faces"]) for k in range(3)}  # fmt: skip
+    cuts = [e for e in net["edges"] if not e["folded"]]
+    assert cuts and all(e["tab"] for e in cuts)
+    for e in cuts:
+        other = e["g"] if e["tab_face"] == e["f"] else e["f"]
+        assert flap[(e["tab_face"], tuple(e["v"]))] is not None and flap[(other, tuple(e["v"]))] is None
+    # a tab keeps its height and its two angles, the angle at the far end of the edge first
+    high, far, near = pdo.tab_shape(
+        np.array([[0, 0], [10, 0], [9, -2], [2 / math.tan(math.radians(20)), -2]])
+    )
+    assert abs(high - 2) < 1e-9 and abs(math.degrees(near) - 20) < 1e-6
+    assert abs(math.degrees(far) - math.degrees(math.atan2(2, 1))) < 1e-6
+
+
+def test_a_letter_pack_is_the_same_cuts_laid_out_again(tmp_path):
+    import json
+
+    import batch_generate as bg
+    import numpy as np
+
+    import unfold as uf
+
+    mesh = _cube()
+    page = uf.PAGES["a4"]
+    net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), 4, False, 4.0, weights=uf.HAND_WEIGHTS)
+    kept = bg.letter_pack(mesh, net, tmp_path, None, None)
+    assert kept == {"pages": 1, "pieces": len(np.unique(net[1])), "same cuts as A4": True}
+    written = json.loads((tmp_path / "letter" / "model_unfold.json").read_text("utf-8"))
+    assert written["page_mm"] == [215.9, 279.4]
+    assert {tuple(e["v"]) for e in written["edges"] if e["folded"]} == set(net[2])
+    assert (tmp_path / "letter" / "model.pdf").exists() and (tmp_path / "letter" / "model.pdo").exists()
+    assert bg.same_cuts_fit(net[0], net[1], page, 10.0, 5.0)
+    long = np.array([[[0.0, 0.0], [260.0, 0.0], [260.0, 30.0]]])  # fits A4's 267 mm, not Letter's 249
+    assert bg.same_cuts_fit(long, np.array([0]), page, 10.0, 5.0)
+    assert not bg.same_cuts_fit(long, np.array([0]), uf.PAGES["letter"], 10.0, 5.0)
+
+
+def _tower(size: float = 30.0):
+    """A square tower of two storeys, the lower its Body and the upper its Head."""
+    import numpy as np
+
+    ring = [(0, 0), (1, 0), (1, 1), (0, 1)]
+    verts = [(x * size, y * size, z * size) for y in (0, 1, 2) for x, z in ring]
+    faces, part = [(0, 1, 2), (0, 2, 3), (8, 10, 9), (8, 11, 10)], [0, 0, 1, 1]
+    for storey in (0, 1):
+        for k in range(4):
+            a, b = 4 * storey + k, 4 * storey + (k + 1) % 4
+            faces += [(a, a + 4, b + 4), (a, b + 4, b)]
+            part += [storey, storey]
+    mesh = _mesh(verts, faces)
+    mesh.part, mesh.part_names = np.array(part), ["Body", "Head"]
+    return mesh
+
+
+def test_pieces_keep_to_one_body_part_where_the_mesh_knows_its_parts():
+    import eval_unfold as ev
+    import unfold as uf
+
+    mesh = _tower()
+    free = uf.unfold(
+        mesh, (180, 260), 40, False, part_penalty=0.0, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS
+    )
+    held = uf.unfold(
+        mesh, (180, 260), 40, False, part_penalty=9.0, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS
+    )
+    whole = "pieces within one body part %"
+    assert ev.designer_rules(mesh, *free)[whole] < 100  # the flat walls fold straight across the two storeys
+    assert ev.designer_rules(mesh, *held)[whole] == 100
+    mesh.part = None  # a mesh with no parts is unfolded as before, whatever the penalty
+    plain = uf.unfold(
+        mesh, (180, 260), 40, False, part_penalty=9.0, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS
+    )
+    assert (
+        plain[2]
+        == uf.unfold(
+            mesh, (180, 260), 40, False, part_penalty=0.0, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS
+        )[2]
+    )
+
+
+def test_a_limb_is_named_on_the_piece_it_joins_and_in_the_instructions(tmp_path):
+    import json
+
+    import numpy as np
+
+    import unfold as uf
+
+    mesh = _tower()
+    page = uf.PAGES["a4"]
+    pos, island, folded, edges = uf.unfold(
+        mesh, (180, 260), 40, False, tri_per_piece=5.0, weights=uf.HAND_WEIGHTS, part_penalty=9.0
+    )
+    marks = uf.limb_joins(mesh, pos, island, folded, edges)
+    assert {m["part"] for m in marks} == {"Head"}  # the head on the body, never the body on the head
+    for m in marks:
+        assert set(mesh.part[island == m["piece"]].tolist()) == {0}
+        assert all(set(mesh.part[island == p].tolist()) == {1} for p in m["pieces"])
+        assert all(island[f] == m["piece"] for f, _ in m["at"])
+    assert len({m["piece"] for m in marks}) == len(marks)  # once a limb on each piece
+    flaps = uf.make_flaps(mesh, pos, island, folded, edges, 5.0)
+    place, pages = uf.layout(pos, island, flaps, page, uf.MARGIN_MM)
+    steps = {int(i): n + 1 for n, i in enumerate(np.unique(island))}
+    args = (mesh, pos, island, folded, edges, flaps, place, pages, page, 100)
+    bare = uf.render(*args, False, steps)
+    marked = uf.render(*args, False, steps, marks=marks)
+    assert any(a.tobytes() != b.tobytes() for a, b in zip(bare, marked, strict=True))
+    # the words are inside the piece, clear of its number
+    taken = {int(i): [] for i in np.unique(island)}
+    k = 100 / 25.4
+
+    def to_px(isl, pts):
+        r, t, _ = place[isl]
+        q = (np.asarray(pts) @ r.T + t) * k
+        q[..., 1] = round(page[1] * k) - q[..., 1]
+        return q
+
+    blank = [im.copy() for im in bare]
+    written = uf.write_marks(blank, marks, pos, island, to_px, place, taken, k)
+    assert len(written) == len(marks)
+    for w in written:
+        corners = to_px(w["piece"], pos[island == w["piece"]]).reshape(-1, 2)
+        assert corners[:, 0].min() <= w["box"][0] and w["box"][2] <= corners[:, 0].max()
+        assert corners[:, 1].min() <= w["box"][1] and w["box"][3] <= corners[:, 1].max()
+    # a piece too small for the words gets none
+    small = _tower(3.0)
+    net = uf.unfold(
+        small,
+        (180, 260),
+        40,
+        False,
+        small=(0.0, 0.0),
+        tri_per_piece=5.0,
+        weights=uf.HAND_WEIGHTS,
+        part_penalty=9.0,
+    )
+    tiny = uf.limb_joins(small, *net, min_len=0.0)
+    flaps = uf.make_flaps(small, *net, 1.0)
+    place, pages = uf.layout(net[0], net[1], flaps, page, uf.MARGIN_MM)
+    args = (small, net[0], net[1], net[2], net[3], flaps, place, pages, page, 100)
+    assert tiny and all(
+        a.tobytes() == b.tobytes()
+        for a, b in zip(uf.render(*args, False), uf.render(*args, False, marks=tiny), strict=True)
+    )
+    assert not uf.limb_joins(small, *net)  # and so short a seam is not marked at all
+    stats = uf.run(
+        mesh,
+        tmp_path,
+        "tower",
+        page,
+        uf.MARGIN_MM,
+        40,
+        5.0,
+        40,
+        False,
+        tri_per_piece=5.0,
+        weights=uf.HAND_WEIGHTS,
+        part_penalty=9.0,
+    )
+    net = json.loads((tmp_path / "tower_unfold.json").read_text("utf-8"))
+    assert stats["pieces"] == len(set(net["piece"])) and len(net["goes_here"]) == len(marks)
+    assert "The head goes on here" in (tmp_path / "tower_instructions.txt").read_text("utf-8")
+
+
+def test_a_nearly_flat_fold_gets_no_line():
+    import numpy as np
+
+    import unfold as uf
+
+    mesh = _tower()
+    page = uf.PAGES["a4"]
+    pos, island, folded, edges = uf.unfold(mesh, (180, 260), 40, False, weights=uf.HAND_WEIGHTS)
+    assert any(e.key in folded and e.angle < 1e-6 for e in edges)  # a wall's diagonal is a flat fold
+    place, pages = uf.layout(pos, island, [], page, uf.MARGIN_MM)
+    args = (mesh, pos, island, folded, edges, [], place, pages, page, 100, True)
+    ink = [
+        int((np.asarray(uf.render(*args, hide_fold_deg=d)[0]) < 128).sum())
+        for d in (0.0, uf.HIDE_FOLD_DEG, 120.0)
+    ]
+    assert ink[0] > ink[1] > ink[2]  # every fold drawn; the flat ones left out; the square ones too
+
+
+def test_the_same_pieces_under_other_names_score_as_the_same():
+    import numpy as np
+
+    import eval_pieces as ep
+
+    a = np.array([0, 0, 0, 1, 1, 2, 2, 2])
+    b = np.array([7, 7, 7, 3, 3, 5, 5, 5])  # the same grouping, named differently
+    area = np.ones(len(a))
+    assert ep.adjusted_rand(a, b) == pytest.approx(1.0)
+    assert ep.variation_of_information(a, b, area) == pytest.approx(0.0)
+    assert ep.matched_overlap(a, b, area) == pytest.approx(1.0)
+    halves = np.array([0, 0, 0, 0, 1, 1, 1, 1])
+    stripes = np.array([0, 1, 0, 1, 0, 1, 0, 1])  # tells nothing about the halves
+    assert ep.adjusted_rand(halves, stripes) < 0.01
+    assert ep.variation_of_information(halves, stripes, area) == pytest.approx(2.0)  # a bit each way
+    # their two pieces of four against ours of four, three and one: 4/4 and 3/4 overlap, weighted alike
+    ours = np.array([0, 0, 0, 0, 1, 1, 1, 2])
+    assert ep.matched_overlap(halves, ours, area) == pytest.approx((1.0 + 0.75) / 2)
+
+
+def test_pieces_are_paired_for_the_most_overlap_in_all():
+    import numpy as np
+
+    import eval_pieces as ep
+
+    gain = np.array([[0.9, 0.8, 0.0], [0.85, 0.1, 0.0]])  # taking 0.9 first would leave 0.1
+    assert sorted(ep.best_pairs(gain)) == [(0, 1), (1, 0)]
+    assert sorted(ep.best_pairs(gain.T)) == [(0, 1), (1, 0)]
+
+
+def test_a_slit_is_a_cut_but_not_a_line_between_two_pieces():
+    import fit_seam_model as fs
+    import unfold as uf
+
+    mesh = _cube()
+    edges, _ = uf.find_edges(mesh)
+    slit = edges[0].key
+    mesh.designer_fold = {e.key for e in edges} - {slit}  # one piece, with one cut inside it
+    cuts, between = fs.labels(mesh, edges, "cuts"), fs.labels(mesh, edges, "pieces")
+    assert cuts.sum() == 1 and cuts[0] == 1
+    assert between.sum() == 0
+    assert len(set(fs.designer_pieces(mesh, edges).tolist())) == 1
+
+
+def test_typed_labels_are_reduced_to_a_part_a_side_and_a_site():
+    import part_names as pn
+
+    def read(text: str) -> dict:
+        said = pn.normalise(text)
+        assert said is not None, text
+        return said
+
+    arm = read("Left | Arm")
+    assert (arm["part"], arm["side"], arm["label"], arm["site"]) == ("arm", "left", "left arm", False)
+    assert read("R. Ear 2")["side"] == "right" and read("r ear")["part"] == "ear"
+    assert read("1. TAIL")["label"] == "tail"
+    assert read("Back of head")["part"] == "head" and read("Tail fin")["part"] == "fin"
+    legs = read("Back legs")
+    assert (legs["part"], legs["where"], legs["plural"]) == ("leg", "back", True)
+    assert read("Right") == {
+        "label": "right", "part": None, "side": "right", "where": None, "plural": False, "site": False
+    }  # fmt: skip
+    assert read("Hat")["part"] == "other"
+    goes = read("Tail goes here")
+    assert goes["site"] and goes["part"] == "tail"
+    assert read("left arm here")["site"] and read("Head | goes | here")["part"] == "head"
+    for junk in ("12", "B3", "LL4", "a", "L", "by Brandon", "Build by Luis", "www.pokemonpapercraft.com",
+                 "close here", "Glue the tumbs to the palms before gluing the fingers.", "cut wings", ""):  # fmt: skip
+        assert pn.normalise(junk) is None, junk
+    assert pn.normalise("Umbreon", title="UMBREON") is None  # the model's own name is not a part
+
+
+def _two_piece_sheet(second_at: float = 110.0):
+    """A dataset mesh of two triangles, each a piece of its own, side by side on the sheet."""
+    tri = [[0.0, 0.0], [20.0, 0.0], [0.0, 20.0]]
+    faces = [{"v": [0, 1, 2], "part": 0, "pos2d": tri}, {"v": [1, 2, 3], "part": 1, "pos2d": tri}]
+    verts = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
+    return {"objects": [{"vertices": verts, "faces": faces}],
+            "parts": [{"bbox": [10.0, 10.0, 20.0, 20.0]}, {"bbox": [second_at, 10.0, 20.0, 20.0]}]}  # fmt: skip
+
+
+def test_a_label_names_the_piece_under_it_or_the_nearest():
+    import part_names as pn
+
+    tris, piece = pn.piece_triangles(_two_piece_sheet())
+    assert pn.piece_at((15, 15), tris, piece) == (0, 0.0)
+    assert pn.piece_at((115, 15), tris, piece) == (1, 0.0)
+    p, off = pn.piece_at((108, 15), tris, piece)  # 2 mm left of the second piece
+    assert p == 1 and off == pytest.approx(2.0)
+    texts = [
+        {"bbox": [12, 12, 4, 4], "lines": ["Head"]},
+        {"bbox": [104, 12, 4, 4], "lines": ["Tail"]},  # ends 2 mm short of the second piece: counted as on it
+        {"bbox": [60, 12, 4, 4], "lines": ["Left"]},  # no part of its own, and no heading to take one from
+        {"bbox": [14, 20, 2, 2], "lines": ["7"]},
+        {"bbox": [140, 22, 4, 4], "lines": ["Head goes here"]},
+    ]
+    tied = pn.tie_labels(texts, tris, piece)
+    assert [(q["label"], q["piece"], q["on"], q["site"]) for q in tied] == [
+        ("head", 0, True, False), ("tail", 1, True, False), ("left", 0, False, False), ("head", 1, False, True),
+    ]  # fmt: skip
+
+
+def test_a_heading_names_its_pieces_that_hang_together_and_a_lone_side_takes_the_heading():
+    import part_names as pn
+
+    m = _two_piece_sheet(50.0)
+    tris, piece = pn.piece_triangles(m)
+    _, faces, per_face = pn.mesh_arrays(m)
+    beside = pn.piece_neighbours(faces, per_face)
+    assert beside[0] == {1} and beside[1] == {0}  # the two triangles share an edge on the model
+    legs = {"bbox": [36, 2, 8, 4], "lines": ["Legs"]}  # above the gap between the two, 7 mm from each
+    alone = pn.tie_labels([legs], tris, piece)
+    assert not alone[0]["on"] and alone[0]["piece"] == 0
+    group, claimed = pn.heading_groups(alone, tris, piece, beside)
+    assert group == {0: (0, "nearest"), 1: (0, "group")} and claimed == 2
+    group, _ = pn.heading_groups(alone, tris, piece, {})
+    assert group == {0: (0, "nearest")}  # with no glue path to it, the second piece is not the heading's
+    tied = pn.tie_labels([legs, {"bbox": [74, 14, 4, 4], "lines": ["Right"]}], tris, piece)
+    assert tied[1]["part"] == "leg" and tied[1]["label"] == "right legs" and tied[1]["from_heading"]
+    group, claimed = pn.heading_groups(tied, tris, piece, beside)
+    assert (
+        group == {0: (0, "nearest"), 1: (1, "nearest")} and claimed == 2
+    )  # "Right" is the nearer to the second
+
+
+def _bodied(extra_lo, extra_hi):
+    """A body box with a smaller box beside it, as name_parts takes them: (vertices, triangles, part)."""
+    import numpy as np
+
+    v0, f0 = _box((-10, 0, -10), (10, 20, 10))
+    v1, f1 = _box(extra_lo, extra_hi)
+    faces = np.array(f0 + [tuple(i + len(v0) for i in t) for t in f1])
+    return np.vstack([v0, v1]), faces, np.array([0] * len(f0) + [1] * len(f1))
+
+
+def test_the_fitted_namer_fills_in_and_overrules_only_where_it_is_sure():
+    import join_parts as jp
+
+    verts, faces, part = _bodied((-2, 4, 10), (2, 8, 16))  # a small box on the front
+    assert jp.name_parts(verts, faces, part, namer=None) == ["Body", "Part at the bottom front"]
+    x = jp.part_features(verts, faces, part)
+    assert x.shape == (2, len(jp.PART_FEATURES)) and x[0, 3] > x[1, 3] and x[1, 2] > x[0, 2]
+
+    def says(scores):  # a namer of no trees: the same answer for everything
+        return {"classes": ["mouth", "tail", "leg"], "baseline": scores,
+                "trees": [{"feature": [], "threshold": [], "left": [], "right": [], "value": []}] * 3}  # fmt: skip
+
+    assert jp.namer_classes(says([3.0, 0.0, 0.0]), x) == ["mouth", "mouth"]
+    assert jp.name_parts(verts, faces, part, namer=says([3.0, 0.0, 0.0])) == ["Body", "Mouth"]
+    assert jp.name_parts(verts, faces, part, namer=says([0.1, 0.0, 0.0]))[1] == "Part at the bottom front"
+    assert jp.name_parts(verts, faces, part, namer=says([0.0, 0.0, 3.0]))[1].startswith(
+        "Part"
+    )  # no leg on the middle
+    behind = _bodied((-2, 4, -16), (2, 8, -10))
+    assert jp.name_parts(*behind, namer=None) == ["Body", "Tail"]
+    assert jp.name_parts(*behind, namer=says([0.5, 0.0, 0.0]))[1] == "Tail"  # not sure enough to overrule
+    assert jp.name_parts(*behind, namer=says([3.0, 0.0, 0.0]))[1] == "Mouth"
+
+
+def test_part_names_typed_by_hand_go_over_the_automatic_ones(tmp_path):
+    import json
+
+    import numpy as np
+
+    import join_parts as jp
+
+    v, f = _box((0, 0, 0), (1, 1, 1))
+    mesh = _mesh(v, f)
+    mesh.part = np.array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3])
+    mesh.part_names = ["Body", "Head", "Part at the bottom front", "Tail"]
+    typed = tmp_path / "parts.json"
+    assert jp.apply_part_names(mesh, typed) == [] and mesh.part_names[1] == "Head"  # no file: nothing changes
+    typed.write_text(json.dumps({"head": "Tail", "Tail": "Head", "2": "Body"}), "utf-8")
+    assert jp.apply_part_names(mesh, typed) == [
+        "Head -> Tail",
+        "Tail -> Head",
+        "Part at the bottom front -> Body",
+    ]
+    assert mesh.part_names == ["Body", "Tail", "Body", "Head"]  # swapped, and the third named as the body
+    assert mesh.part.tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 3, 3]  # so it is part of the body now
+    typed.write_text(json.dumps({"Wing": "Fin"}), "utf-8")
+    with pytest.raises(ValueError, match="no part is called 'Wing'"):
+        jp.apply_part_names(mesh, typed)

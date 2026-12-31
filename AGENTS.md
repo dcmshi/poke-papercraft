@@ -35,7 +35,11 @@ is what is left.
 - Measure before and after. A change to the unfolder is judged by `scripts/eval_unfold.py . --n 60`
   (and a second seed the tuning never saw), not by how the code reads. Record the numbers in
   `docs/research.md`.
-- Tests live in `tests/test_archive.py` and need no archive, ROM or Blender.
+- Tests live in `tests/` and need no archive, ROM or Blender.
+- `scripts/seam_model.json` is the model in use; candidates go to `out/research/` and are scored
+  held out with `scripts/eval_pieces.py` before any replacement. The second seed is 23.
+- Several agents can share the tree if each owns distinct files; `out/batch/<dex>/rom/` is Stadium 2,
+  `out/batch/<dex>/xd/` is XD.
 
 ## Map
 
@@ -52,4 +56,7 @@ is what is left.
 | `scripts/batch_generate.py` | Many species at once and `out/batch/report.html` |
 | `scripts/project_view.py`, `blender_lowpoly.py`, `comfy/` | The generated-from-artwork route (on hold) |
 | `scripts/fit_graph_model.py` | Research: a whole-mesh model of the designers' cuts |
+| `scripts/eval_pieces.py` | Nets compared with the designers' as groupings of faces; scores candidate seam models held out |
+| `scripts/part_names.py`, `part_namer.json` | The designers' typed part labels, and the part-namer fitted from them |
+| `scripts/serve.py`, `scripts/web/` | Local web page: coverage, species pages, live logs (tests in `tests/test_serve.py`) |
 | `scripts/archive.py`, `build_site.py`, `extract_models.py`, `designer_stats.py` | The archive, its viewer, and the dataset made from it |

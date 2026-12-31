@@ -73,6 +73,19 @@ MAX_OUTLINE = (
 BRANCH_PENALTY = 0.7
 MIRROR = True
 SMALL_PIECE = (200.0, 8.0)
+# A fourth rule, the one designers state most: a piece is one logical part (a head, a limb). Where the
+# mesh knows its body parts (Mesh.part: models read from a game), a join across two parts waits as
+# if its edge scored this much higher.
+PART_PENALTY = 2.0
+# Where a limb joins a piece of another part, the limb's name is printed there ("Head goes here"), as
+# the designers do: letters this high (mm), no further than this from the seam (mm), and only for a
+# seam at least this long (mm).
+GOES_HERE = (2.2, 40.0, 15.0)
+# The designers' own page settings (read from their Pepakura files, docs/research.md): a 15 mm margin
+# on A4 and on Letter alike, and, in the files that hide near-flat folds at all, no fold line where
+# the fold is under 5 degrees.
+MARGIN_MM = 15.0
+HIDE_FOLD_DEG = 5.0
 BLEED_MM = 1.2  # how far colour runs past a piece's outline on the page
 MAX_PLUG = 9  # most edges a piece that closes a hole may have to glue (the designers' mean largest is 9)
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
@@ -424,7 +437,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
            short_penalty: float | None = None, slit_penalty: float | None = None,
            max_outline: int | None = None, max_plug: int | None = None, branch_penalty: float | None = None,
-           mirror: bool | None = None, small: tuple | None = None):  # fmt: skip
+           mirror: bool | None = None, small: tuple | None = None, part_penalty: float | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
@@ -439,6 +452,8 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     as if its edge scored slit_penalty * n higher). A piece's outline is also kept to max_outline
     edges glued to other pieces (0 = no limit): the longer it is, the more has to be lined up and
     glued at once, and how hard a net is to build depends on its pieces, not on its folds.
+    Where the mesh knows its body parts (mesh.part), a join across two of them waits as if its edge
+    scored part_penalty higher, so that pieces keep to one part where they can.
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
     if mesh.colour is None and not keep_seams and any(t is not None for t in mesh.textures):
@@ -493,8 +508,14 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     slit_penalty = SLIT_PENALTY if slit_penalty is None else slit_penalty
     max_outline = MAX_OUTLINE if max_outline is None else max_outline
 
+    part = None if keep_seams else mesh.part
+    part_penalty = (PART_PENALTY if part_penalty is None else part_penalty) if part is not None else 0.0
+
     def cost(e: Edge):
-        return rank(e) - short_penalty * max(0.0, 1.0 - e.length * mesh.scale / SHORT_EDGE_MM)
+        c = rank(e) - short_penalty * max(0.0, 1.0 - e.length * mesh.scale / SHORT_EDGE_MM)
+        if part_penalty and part is not None and part[e.f] != part[e.g]:
+            c += part_penalty
+        return c
 
     touching: dict[int, dict[int, int]] = {i: {} for i in range(len(f))}  # piece -> piece -> shared edges
     for e in edges:
@@ -977,9 +998,14 @@ def render(
     labels: dict | None = None,
     loose: dict | None = None,
     names: dict | None = None,
+    marks: list | None = None,
+    hide_fold_deg: float | None = None,
 ):
     """Page images. labels = {island id: build step}, drawn as a circled number on each piece;
-    names = {island id: body part}, written under the number as the designers name their pieces."""
+    names = {island id: body part}, written under the number as the designers name their pieces;
+    marks = limb_joins(): "Head goes here" where a limb joins a piece. A fold flatter than
+    hide_fold_deg (HIDE_FOLD_DEG) gets no line."""
+    hide = math.radians(HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
     k = dpi / 25.4
     w_px, h_px = round(page[0] * k), round(page[1] * k)
 
@@ -1024,9 +1050,10 @@ def render(
             a, b = tuple(p[j]), tuple(p[(j + 1) % 3])
             if key not in folded:
                 d.line([a, b], fill=(0, 0, 0), width=lw)
-            elif lines and edge_of[key].f == i and edge_of[key].angle > math.radians(4):
+            elif lines and edge_of[key].f == i and edge_of[key].angle >= hide:
                 pat = (2.0 * k, 1.0 * k) if edge_of[key].convex else (2.5 * k, 0.8 * k, 0.5 * k, 0.8 * k)
                 dashed(d, a, b, pat, lw)
+    taken: dict[int, list] = {}  # per piece: boxes (x0, y0, x1, y1) of what is already written on it
     for fl in flaps:
         isl = int(island[fl["face"]])
         d = draws[place[isl][2]]
@@ -1037,6 +1064,7 @@ def render(
             c = q.mean(0)
         else:
             c = to_px(isl, pos[fl["face"]]).mean(0)
+            taken.setdefault(isl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
         d.text(tuple(c), label, fill=(60, 60, 60), font=font, anchor="mm")
         mf, mk = fl["mate"]
         misl = int(island[mf])
@@ -1045,6 +1073,8 @@ def render(
         inward = mp[(mk + 2) % 3] - mid
         inward = inward / max(np.linalg.norm(inward), 1e-9) * min(2.2 * k, np.linalg.norm(inward) * 0.4)
         draws[place[misl][2]].text(tuple(mid + inward), label, fill=(60, 60, 60), font=font, anchor="mm")
+        c = mid + inward
+        taken.setdefault(misl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
     for key, rect in (loose or {}).items():  # backing strips for the cuts that have no tab
         d = draws[place[key][2]]
         q = to_px(key, rect)
@@ -1076,9 +1106,134 @@ def render(
             d.text(
                 tuple(c), str(labels[isl]), fill=(0, 0, 0), font=small if r < 2.4 * k else big, anchor="mm"
             )
+            taken.setdefault(isl, []).append((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
             if names and names.get(isl):
                 d.text((c[0], c[1] + r + 1.6 * k), names[isl], fill=(20, 110, 220), font=font, anchor="mm")
+                half = d.textlength(names[isl], font=font) / 2
+                taken[isl].append((c[0] - half, c[1] + r + 0.4 * k, c[0] + half, c[1] + r + 2.8 * k))
+    if marks:
+        write_marks(out, marks, pos, island, to_px, place, taken, k)
     return out
+
+
+def limb_joins(mesh: Mesh, pos, island, folded, edges, min_len: float = GOES_HERE[2]) -> list[dict]:
+    """Where a limb joins a piece of another body part: [{piece, part, pieces, at}].
+
+    piece is the island the mark goes on, part the limb's name, pieces the islands of that limb
+    glued to it and at the (face, corner) of each of its edges along the seam. A piece counts as the
+    part most of it belongs to. Only a named limb is marked (not the body, not a part nobody could
+    name), on the body or on a part larger than itself, and only along a seam of min_len mm or more.
+    """
+    if mesh.part is None or not mesh.part_names:
+        return []
+    a, b, c = pos[:, 0], pos[:, 1], pos[:, 2]
+    area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    n = len(mesh.part_names)
+    total = np.bincount(mesh.part, weights=area, minlength=n)
+    main = {}
+    for isl in np.unique(island):
+        idx = np.nonzero(island == isl)[0]
+        main[int(isl)] = int(np.argmax(np.bincount(mesh.part[idx], weights=area[idx], minlength=n)))
+    found: dict[tuple, dict] = {}
+    for e in edges:
+        if e.key in folded:
+            continue
+        for fa, ka, fb in ((e.f, e.kf, e.g), (e.g, e.kg, e.f)):
+            pa, pb = int(island[fa]), int(island[fb])
+            on, limb = main[pa], main[pb]
+            name = mesh.part_names[limb]
+            if pa == pb or on == limb or name == "Body" or name.startswith("Part at"):
+                continue
+            if mesh.part_names[on] != "Body" and total[on] <= total[limb]:
+                continue
+            row = found.setdefault(
+                (pa, limb), {"piece": pa, "part": name, "pieces": set(), "at": [], "mm": 0.0}
+            )
+            row["pieces"].add(pb)
+            row["at"].append((fa, ka))
+            row["mm"] += e.length * mesh.scale
+    return [
+        {"piece": r["piece"], "part": r["part"], "pieces": sorted(r["pieces"]), "at": r["at"]}
+        for r in found.values()
+        if r["mm"] >= min_len
+    ]
+
+
+def write_marks(out: list, marks: list, pos, island, to_px, place, taken: dict, k: float) -> list[dict]:
+    """Write "<limb> goes here" on each marked piece, as near the seam as there is room for it.
+
+    The words go along the page or up it, wholly inside the piece, clear of the piece's number, the
+    glue numbers and each other; where a piece has no such room it gets no mark. Returns the marks
+    written: {piece, part, box (x0, y0, x1, y1) in pixels, page}.
+    """
+    font = ImageFont.load_default(size=max(8, round(GOES_HERE[0] * k)))
+    halo = max(1, round(0.25 * k))
+    faces_of: dict[int, list[int]] = {}
+    for i, isl in enumerate(island):
+        faces_of.setdefault(int(isl), []).append(i)
+    grid = np.stack(np.meshgrid(np.linspace(-1, 1, 9), np.linspace(-1, 1, 3)), -1).reshape(-1, 2)
+    written = []
+    for m in marks:
+        isl, text = m["piece"], f"{m['part']} goes here"
+        im = out[place[isl][2]]
+        tri = to_px(isl, pos[faces_of[isl]])
+        seam = np.array([to_px(isl, (pos[f, j] + pos[f, (j + 1) % 3]) / 2) for f, j in m["at"]])
+        side = np.linalg.norm(tri[:, [1, 2, 0]] - tri[:, [2, 0, 1]], axis=2)  # the side facing each corner
+        spots = np.concatenate([
+            (tri * side[..., None]).sum(1) / np.maximum(side.sum(1), 1e-9)[:, None],  # the middle of each triangle
+            ((tri + tri[:, [1, 2, 0]]) / 2).reshape(-1, 2),  # of each edge
+            tri.reshape(-1, 2),  # and each corner, where triangles fan out
+        ])  # fmt: skip
+        far = np.linalg.norm(spots[:, None] - seam[None], axis=2).min(1)
+        left, top, right, bottom = font.getbbox(text, anchor="mm", stroke_width=halo)
+        half = np.array([(right - left) / 2 + 0.3 * k, (bottom - top) / 2 + 0.3 * k])
+        d0 = (tri[:, 1, 1] - tri[:, 2, 1]) * (tri[:, 0, 0] - tri[:, 2, 0]) + (tri[:, 2, 0] - tri[:, 1, 0]) * (
+            tri[:, 0, 1] - tri[:, 2, 1]
+        )
+        ok = np.abs(d0) > 1e-9
+        tri, d0 = tri[ok], d0[ok]
+
+        def inside(pts, tri=tri, d0=d0):
+            x, y = pts[:, None, 0], pts[:, None, 1]
+            l0 = (
+                (tri[:, 1, 1] - tri[:, 2, 1]) * (x - tri[:, 2, 0])
+                + (tri[:, 2, 0] - tri[:, 1, 0]) * (y - tri[:, 2, 1])
+            ) / d0
+            l1 = (
+                (tri[:, 2, 1] - tri[:, 0, 1]) * (x - tri[:, 2, 0])
+                + (tri[:, 0, 0] - tri[:, 2, 0]) * (y - tri[:, 2, 1])
+            ) / d0
+            return bool(((l0 >= -1e-6) & (l1 >= -1e-6) & (l0 + l1 <= 1 + 1e-6)).any(1).all())  # fmt: skip
+
+        done = False
+        for i in np.argsort(far):
+            if far[i] > GOES_HERE[1] * k:
+                break
+            for turned in (False, True):
+                h = half[::-1] if turned else half
+                box = (spots[i, 0] - h[0], spots[i, 1] - h[1], spots[i, 0] + h[0], spots[i, 1] + h[1])
+                if any(
+                    box[0] < t[2] and t[0] < box[2] and box[1] < t[3] and t[1] < box[3]
+                    for t in taken.get(isl, [])
+                ):
+                    continue
+                if not inside(spots[i] + (grid[:, ::-1] if turned else grid) * h):
+                    continue
+                tile = Image.new("RGBA", (round(2 * half[0]) + 4, round(2 * half[1]) + 4), (255, 255, 255, 0))
+                ImageDraw.Draw(tile).text((tile.width / 2, tile.height / 2), text, fill=(85, 85, 85, 255), font=font,
+                                          anchor="mm", stroke_width=halo, stroke_fill=(255, 255, 255, 255))  # fmt: skip
+                if turned:
+                    tile = tile.rotate(90, expand=True)
+                im.paste(
+                    tile, (round(spots[i, 0] - tile.width / 2), round(spots[i, 1] - tile.height / 2)), tile
+                )
+                taken.setdefault(isl, []).append(box)
+                written.append({"piece": isl, "part": m["part"], "box": box, "page": place[isl][2]})
+                done = True
+                break
+            if done:
+                break
+    return written
 
 
 def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
@@ -1155,9 +1310,11 @@ def cover_page(
 
 
 def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, flap, dpi, keep_seams, lines=True,
-        tri_per_piece=TRI_PER_PIECE, cover: dict | None = None, variants: dict | None = None, **kw):  # fmt: skip
+        tri_per_piece=TRI_PER_PIECE, cover: dict | None = None, variants: dict | None = None,
+        hide_fold_deg: float | None = None, **kw):  # fmt: skip
     """Unfold and write the pages. cover = {"title", "by", "picture"} adds a first page with them.
-    variants = {"shiny": textures} also writes the pages with those textures in place of the mesh's own."""
+    variants = {"shiny": textures} also writes the pages with those textures in place of the mesh's own.
+    margin is in mm (the designers' is MARGIN_MM); folds flatter than hide_fold_deg get no line."""
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
     pos, island, folded, edges = unfold(mesh, area, max_faces, keep_seams, tri_per_piece, **kw)
     flaps = make_flaps(mesh, pos, island, folded, edges, flap)
@@ -1195,6 +1352,13 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         named = piece_parts(mesh, pos, island)
         if named:
             net["piece_part"] = [named[isl] for isl in ids]
+        marks = [] if keep_seams else limb_joins(mesh, pos, island, folded, edges)
+        if marks:  # which limb is marked on which piece, for the instructions
+            at = {isl: n for n, isl in enumerate(ids)}
+            net["goes_here"] = [
+                {"piece": at[m["piece"]], "part": m["part"], "pieces": [at[p] for p in m["pieces"]]}
+                for m in marks
+            ]
         steps = instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
         (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
@@ -1205,8 +1369,9 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
                      f"Build in the order of the circled numbers; {name}_instructions.txt says where each piece goes."]  # fmt: skip
             front = [cover_page(page, dpi, cover["title"], cover.get("by", ""), cover.get("picture"), notes)]
         imgs = front + render(
-            mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose
-        )
+            mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose,
+            marks=marks, hide_fold_deg=hide_fold_deg,
+        )  # fmt: skip
         buf = io.BytesIO()
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())
@@ -1214,12 +1379,14 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         import pdo  # the net as a Pepakura file too, which the designers' packs use as 3D instructions
 
         (out_dir / f"{name}.pdo").write_bytes(
-            pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap)
-        )
+            pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap, labels=step_of, names=named,
+                      hide_fold_deg=HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
+        )  # fmt: skip
         if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
             bare = front + render(
-                mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose, named
-            )
+                mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose, named,
+                marks=marks,
+            )  # fmt: skip
             buf = io.BytesIO()
             bare[0].save(buf, "PDF", save_all=True, append_images=bare[1:], resolution=dpi)
             (out_dir / f"{name}_lineless.pdf").write_bytes(buf.getvalue())
@@ -1244,6 +1411,8 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
                     with_lines,
                     step_of,
                     loose,
+                    marks=marks,
+                    hide_fold_deg=hide_fold_deg,
                 )
                 buf = io.BytesIO()
                 pgs[0].save(buf, "PDF", save_all=True, append_images=pgs[1:], resolution=dpi)
@@ -1259,7 +1428,13 @@ def main():
     ap.add_argument("model", type=Path)
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--page", choices=PAGES, default="a4")
-    ap.add_argument("--margin", type=float, default=10.0, help="page margin in mm")
+    ap.add_argument(
+        "--margin", type=float, default=MARGIN_MM, help="page margin in mm (the designers use 15)"
+    )
+    ap.add_argument("--hide-fold-deg", type=float, default=HIDE_FOLD_DEG,
+                    help="draw no fold line where the fold is flatter than this many degrees")  # fmt: skip
+    ap.add_argument("--part-penalty", type=float, default=PART_PENALTY,
+                    help="how strongly pieces keep to one body part, where the model knows its parts")  # fmt: skip
     ap.add_argument("--height-mm", type=float, help="height of the built model (default: designer's scale)")
     ap.add_argument("--max-faces", type=int, default=MAX_FACES, help="most triangles in one piece")
     ap.add_argument("--flap", type=float, default=5.0, help="glue tab width in mm")
@@ -1278,7 +1453,8 @@ def main():
     if a.height_mm or mesh.scale == 1.0:
         mesh.scale = (a.height_mm or 150.0) / float(np.ptp(mesh.verts[:, 1]))
     stats = run(mesh, a.out_dir, a.model.stem, PAGES[a.page], a.margin, a.max_faces, a.flap, a.dpi,
-                a.keep_seams, not a.lineless, a.tri_per_piece)  # fmt: skip
+                a.keep_seams, not a.lineless, a.tri_per_piece, hide_fold_deg=a.hide_fold_deg,
+                part_penalty=a.part_penalty)  # fmt: skip
     for k, v in stats.items():
         if k != "build_warnings":
             print(f"{k:>30}: {v}")

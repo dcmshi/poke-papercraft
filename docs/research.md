@@ -350,7 +350,7 @@ the tail. The name is printed under each piece's number and in the instructions.
 The limbs are found well; the names are guesses from position and are wrong where a body plan is
 unusual (a head carried low, a tail held high). Where a model has no skeleton to go by, its
 separate shells are used as the parts instead, which is coarser. The designers' typed labels
-(above) are the evidence to check and improve the naming against, and have not been used yet.
+(above) are the evidence to check and improve the naming against; section 10 uses them.
 
 **Writing the Pepakura file.** `pdo.write` follows the format notes in dpethes/pdo-tools and the
 values in the designers' own files (including the header key, the MD5 of the edge and face counts
@@ -361,6 +361,125 @@ opens the result with every piece where it is on our pages, textured, with fold 
 pictures; the same net is printed with those. Stadium 2's model files hold no second set of
 pictures and no palettes (Gyarados's file is blue throughout), so that game recolours as it runs.
 Where it does so was not found.
+
+## 10. A round on the open items (limbs, names, pieces)
+
+**Cuts that follow the limbs, and the limb's name where it joins.** "Pieces are logical parts" was
+the one stated rule nothing steered. Where a mesh knows its body parts (`Mesh.part`, models read
+from a game), a join across two parts now waits as if its edge scored 2.0 higher (`PART_PENALTY`),
+the same way a branching join waits. Means at 170 mm:
+
+| | Nine models tuned on | | Nine never seen | |
+|---|---|---|---|---|
+| | before | after | before | after |
+| Pieces within one body part | 81.4% | 91.8% | 90.2% | 96.5% |
+| Triangles in a piece of another part | 6.3% | 1.7% | 3.2% | 1.1% |
+| Pieces | 49.2 | 48.3 | 45.3 | 44.9 |
+| Plugs | 6.4 | 6.4 | 6.6 | 6.2 |
+| Largest plug (edges) | 9.2 | 9.4 | 7.7 | 7.7 |
+| Cuts on edges under 10 mm | 29.8% | 29.6% | 33.2% | 33.1% |
+| Mirror edges cut alike | 97.6% | 97.1% | 97.7% | 97.9% |
+| Cuts closing a piece on itself | 21.3% | 22.8% | 23.5% | 24.1% |
+
+Stronger settings gained little (92.6% at 4.0) and cost more symmetry. Archive meshes carry no
+parts and their 60-mesh output is byte-identical on both seeds. Where a named limb joins a piece
+of the body (or of a larger part) along 15 mm or more of seam, the sheet says so in small grey
+letters near the seam ("Head goes here"), once per limb per piece and only where the words fit
+inside the piece clear of its numbers; about 83% of such joins have room. The instructions list
+the same joins. The designers themselves do this rarely (see below), so it is an addition.
+
+**Two page settings from the designers' files.** A 15 mm margin (115 of 154 files sampled, A4 and
+Letter alike) is now the default; over 18 game models it costs 0.17 pages a model on A4 (4.44 to
+4.61) and 0.28 on Letter with the same pieces. No fold line is drawn under 5 degrees
+(`HIDE_FOLD_DEG`): 56% of 869 designer files hide no folds at all, and of those that do the
+commonest setting is 5 degrees (125 files; 8 degrees in 11). That leaves out 27% of a game
+model's fold lines (36% at 8 degrees).
+
+**The designers' typed names, used.** `scripts/part_names.py` reads the text boxes of 839
+designer files and reduces each to a part class, a side and whether it marks where another part
+goes. 94% of files have words but only 64% name a part; the rest is credits, edge codes and
+instructions. Of 4,261 part labels only 20% lie on a piece: the others are headings beside a
+group of pieces. A piece is given to the nearest label within 30 mm and kept if it reaches that
+label's own piece on the model through the label's other pieces (72% do), which names 6,145
+pieces in 484 files. Of the 830 pieces with a label lying on them, 829 carry one part class:
+consistent with pieces staying within one part, but weak, since a designer writes one name on a
+piece either way. A named part is a median of one piece, so the labels are closer to piece names
+than part names. "Goes here" marks are in 62 files (7.4%), 32 of the 109 marks being one phrase
+in one family of files.
+
+Gradient-boosted trees on 22 measures of where a group of faces sits and how it is shaped, fitted
+on 2,435 groups and scored 5-fold over whole models, name 59% of held-out groups right over eight
+classes (leg 75%, head 60%, tail 56%, arm 55%, ear 54%, body 53%, mouth 45%, wing 30%) against
+18% for the hand rules given the same groups, 59% again on a second seed, and 81% where the trees
+are at least 0.7 sure. The comparison is hard on the rules, which expect whole limbs.
+`name_parts` now runs the rules first, lets the trees (`scripts/part_namer.json`) overrule a name
+at 0.7 and fill an unnamed part at 0.4, and keeps the largest part as the Body.
+
+| Model | Before | After |
+|---|---|---|
+| Pikachu | tail called "Head" | "Tail" |
+| Bulbasaur | head unnamed | "Head"; the bulb's tip is still "Tail" |
+| Gengar | three unnamed parts | two are "Mouth", one still unnamed |
+| Squirtle | all right | unchanged |
+| Charmander | legs counted with the body, jaw unnamed | unchanged (finding limbs, not naming) |
+| Mudkip | gills "front leg 2", head fin "Head" | gills "arm"; no better |
+
+The two thresholds were chosen looking at these six, so they are not an independent test. Across
+84 Stadium 2 species 151 of 727 names changed, 118 of them parts that had no name; those were not
+checked by eye and some are plainly wrong (Magneton "Right leg"). Names can be typed by hand: a
+`parts.json` beside the model (`join_parts.apply_part_names`) renames, swaps or merges parts.
+
+**XD's species numbers.** A battle model carries the game's own species number: 1-251 are
+national numbers, 252-276 are empty, 277-411 are the Hoenn species in the order they were made
+(Mudkip is 283), and 413 is Bonsly. In 63 of the disc's 459 Pokemon archives the field is left at
+0, so those are known only by the archive's name. `xd.py` holds both tables; all 459 archives
+resolve to a national number and a name, covering every number from 1 to 386 and 438.
+
+**Letter packs and the Pepakura file, opened and printed.** `batch_generate.py rom --letter` lays
+the A4 cuts out again on Letter, as the designers' Letter packs do. The Pepakura file now carries
+each piece's build number and part name as text boxes and each tab with its own height and angles
+(Pepakura keeps the angle at the far end of the edge first). Pepakura puts anything over the
+margin line on a neighbouring sheet, so a file with our margin printed 6 sheets for our 3; the
+file's margin is written a millimetre narrower. Printed from Pepakura Designer 6 through
+pepakura-cli, Mudkip and Rayquaza on A4 and Letter each give 3 sheets for our 3, with 83 to 91%
+of the ink in the same place.
+
+**A refit changes nothing.** Refitted with the current measurements the seam model is the one in
+use, tree for tree: archive meshes carry no pictures in `dataset/`, so reading colour from
+textures never reached the fit. Refitted with each face's colour read from the designer's own
+texture (`fit_seam_model.py --colours`), held-out AUC is 0.879 against 0.879 and nothing in the
+nets moves. The steering rules act on the scores after the fit. The model was left as it is.
+
+**The agreement figures were flattered by two points.** `eval_unfold.py` scores meshes the seam
+model was fitted on. With every mesh ranked by a model that never saw it, cuts shared is 71% on
+the usual 60 (seed 7) and 74% on the other 60 (seed 23), not 73% and 76%; over all 777 meshes the
+difference is 2.4 +/- 0.2 points. The build measures are the same either way.
+
+**A measure of pieces.** `scripts/eval_pieces.py` compares our pieces with the designer's as
+groupings of faces. Means over 60 meshes, seed 7 / seed 23:
+
+| | Unfolder | Hand rules | Flattest first | Edges ranked at random |
+|---|---|---|---|---|
+| Adjusted Rand index (1 = same pieces) | 0.60 / 0.61 | 0.49 / 0.49 | 0.41 / 0.40 | 0.40 / 0.39 |
+| Variation of information, bits (0 = same) | 1.44 / 1.34 | 2.15 / 2.08 | 2.91 / 2.82 | 2.81 / 2.84 |
+| Matched piece overlap | 0.54 / 0.58 | 0.40 / 0.42 | 0.34 / 0.36 | 0.33 / 0.33 |
+| Outlines on a designer piece outline | 61% / 65% | 48% / 51% | 30% / 34% | 28% / 29% |
+
+Random ranking through the same merger is the floor: compact pieces of the right size already
+score 0.4. The unfolder sits a third of the way from there to the designer. On the thirteen
+meshes unfolded by Pepakura, its default scores 0.33 on the adjusted Rand index against the
+unfolder's 0.55 and random's 0.38: no nearer the designer's pieces than random ones.
+
+**Learning the pieces.** The same trees fitted to "this edge lies between two of the designer's
+pieces" (a slit counts as kept), used as the ranking with slit penalty 0.15 and branch penalty
+1.0, against the cut model over 777 held-out meshes: adjusted Rand index +0.020 +/- 0.002, overlap
++0.028, plugs -0.31 +/- 0.06, largest plug -0.52 +/- 0.09 edges, most edges glued in one step
+-0.36, cuts shared -2.6 points, mirror edges cut alike 98.4% to 97.3%, and the valley-to-ridge
+ratio up to 2.2 (designers 1.8). A small gain in what the builder feels, paid for in symmetry;
+not switched in (`out/research/seam_model_pieces.json`). The graph network trained to the same
+target (CPU, 60 passes, 17 minutes, about 10 GB) reaches 0.64 on one held-out fifth (trees on
+pieces 0.62, cut model 0.60) with 2.8 more pieces a model and no build gain beyond that; it stays
+an experiment.
 
 ## What this adds up to
 
@@ -375,14 +494,21 @@ Where it does so was not found.
 - Measured by what designers say a good template does, the automatic nets now sit at the
   designers' own figures on archive meshes. Game models still cut more short edges than the
   designers (37% against 30%).
-- Next (see TODO.md): better part names, checked against the designers' typed labels; cuts that
-  follow the limbs; and a net built on paper, since every measure here comes from a simulation.
+- Pieces can be measured directly: the unfolder is at 0.6 on a scale where random is 0.4 and the
+  designer 1, and aiming the learning at pieces moves that by 0.02 (trees) to 0.04 (graph network).
+- Next (see TODO.md): fold-over pieces for thin sheets, the piece-aimed ranking with symmetry
+  retuned, and a net built on paper, since every measure here comes from a simulation.
 
 ## Reproducing
 
     uv run python -I scripts/eval_unfold.py . --n 60                  # automatic against designer, 60 meshes
     uv run --group fit python -I scripts/fit_seam_model.py .          # cross-validated ranking scores
     uv run --group graph python -I scripts/fit_graph_model.py . --models 300 --folds 2 --epochs 120   # section 4
+    uv run python -I scripts/eval_pieces.py . --n 60 --seed 7 --nets current,hand,flat,random      # section 10
+    uv run python -I scripts/eval_pieces.py . --within pepakura --nets current,random,pepakura
+    uv run --group fit python -I scripts/fit_seam_model.py . --nets 0 --target pieces --out out/research/seam_model_pieces.json
+    uv run python -I scripts/eval_pieces.py . --seed 23 --nets "folds=out/research/seam_model_pieces.json@slit=0.15@branch=1.0"
+    uv run --group fit python -I scripts/part_names.py .                                           # the designers' labels
 
 The oracle, stacking, Pepakura read-back and outline-cap experiments were one-off scripts and are
 not in the repository.

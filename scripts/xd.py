@@ -1,11 +1,13 @@
 """Read the 3D Pokémon models out of a Pokémon XD: Gale of Darkness (GameCube) disc image you own.
 
-    uv run python -I scripts/xd.py DISC OUT_DIR --list                    # species number -> model archive
+    uv run python -I scripts/xd.py DISC OUT_DIR --list                    # Pokédex number -> model archive
     uv run python -I scripts/xd.py DISC OUT_DIR --dex 25 94 258           # OBJ + MTL + PNG, and a picture from four sides
     uv run python -I scripts/xd.py DISC OUT_DIR --name pkx_achamo --pose idle --frame 12 --unfold --blender EXE
 
 A model is posed from its idle animation unless told otherwise (--pose none for the pose it is
 stored in, which for many is not a standing one). Its Gen 1 and 2 models are the Stadium ones.
+--dex takes national Pokédex numbers (258 is Mudkip): the game numbers its Gen 3 species its own
+way and leaves the number out of some archives, and dex_table() sorts both out.
 
 Nothing from the disc is stored in this repository: give your own image (.iso, .gcm or .ciso) and
 an output folder (out/ is ignored by git).
@@ -110,32 +112,103 @@ def pkx_from_fsys(d: bytes, limit: int | None = None) -> bytes | None:
     return None
 
 
-def species_table(disc: gamecube.Disc) -> dict[int, str]:
-    """Pokédex number -> archive name, from the species number each battle model carries."""
-    out: dict[int, str] = {}
-    for name in disc.files:
+# The Gen 3 games number their species their own way: 1-251 are the national Pokédex numbers,
+# 252-276 are empty slots, and 277-411 are the Hoenn species in the order they were made. This is
+# the national number of each of those, from 277 (Treecko, 252) to 411 (Chimecho, 358).
+HOENN = [
+    252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
+    272, 273, 274, 275, 290, 291, 292, 276, 277, 285, 286, 327, 278, 279, 283, 284, 320, 321, 300, 301,
+    352, 343, 344, 299, 324, 302, 339, 340, 370, 341, 342, 349, 350, 318, 319, 328, 329, 330, 296, 297,
+    309, 310, 322, 323, 363, 364, 365, 331, 332, 361, 362, 337, 338, 298, 325, 326, 311, 312, 303, 307,
+    308, 333, 334, 360, 355, 356, 315, 287, 288, 289, 316, 317, 357, 293, 294, 295, 366, 367, 368, 359,
+    353, 354, 336, 335, 369, 304, 305, 306, 351, 313, 314, 345, 346, 347, 348, 280, 281, 282, 371, 372,
+    373, 374, 375, 376, 377, 378, 379, 382, 383, 384, 380, 381, 385, 386, 358,
+]  # fmt: skip
+FIRST_HOENN = 277
+BONSLY = (413, 438)  # the one Gen 4 species in XD: the game's number, the national one
+
+# Archives whose battle model carries no species number (the field is left at 0 in 63 Pokémon
+# archives, Gen 1 to 3 alike): national number by the archive's name, which is the species'
+# Japanese name. A name's first word is enough for the forms (pkx_unknown_a ... _z, pkx_powalen_f).
+UNNUMBERED = {
+    "hitokage": 4, "lizardo": 5, "lizardon": 6, "kameil": 8, "kamex": 9, "raichu": 26, "sandpan": 28,
+    "nidoking": 34, "nyarth": 52, "golduck": 55, "mankey": 56, "nyorobon": 62, "wanriky": 66, "kairiky": 68,
+    "utsubot": 71, "ghos": 92, "gangar": 94, "dogars": 109, "lucky": 113, "garura": 115, "hitodeman": 120,
+    "thunders": 135, "kabutops": 141, "thunder": 145, "py": 173, "naty": 177, "kireihana": 182, "marilli": 184,
+    "upah": 194, "unknown": 201, "haganeil": 208, "urimoo": 220, "buby": 240, "darklugia": 249, "kemusso": 265,
+    "agehunt": 267, "dokucale": 269, "taneboh": 273, "kirlia": 281, "amemoth": 284, "bossgodora": 306,
+    "asanan": 307, "gokulin": 316, "whaloh": 321, "boopig": 326, "powalen": 351, "lovecus": 370, "dumbber": 374,
+    "regirock": 377,
+}  # fmt: skip
+
+
+def national(species: int) -> int | None:
+    """The national Pokédex number for the species number a battle model carries (None if it has none)."""
+    if 1 <= species <= 251:
+        return species
+    if FIRST_HOENN <= species < FIRST_HOENN + len(HOENN):
+        return HOENN[species - FIRST_HOENN]
+    return BONSLY[1] if species == BONSLY[0] else None
+
+
+def dex_of(name: str, species: int = 0) -> int | None:
+    """The national Pokédex number of a battle model archive, from the species number in it or, where
+    that is 0, from its name. None for what is not a Pokémon (trainers, the egg, the substitute doll)."""
+    stem = name.removesuffix(".fsys").removeprefix("pkx_").removeprefix("rare_")
+    return national(species) or UNNUMBERED.get(stem) or UNNUMBERED.get(stem.split("_")[0])
+
+
+def archive_dex(disc: gamecube.Disc) -> dict[str, int | None]:
+    """Every battle model archive on the disc -> its national Pokédex number (None: not a Pokémon)."""
+    out: dict[str, int | None] = {}
+    known: dict[str, int] = {}
+    for name in sorted(disc.files):
         if not name.startswith("pkx_") or not name.endswith(".fsys"):
             continue
         try:
             head = pkx_from_fsys(disc.file(name), 0x20)
         except (ValueError, struct.error, IndexError):
             continue
-        if head and len(head) >= 0x1A:
-            species = struct.unpack_from(">H", head, 0x18)[0]
-            if species and species not in out:
-                out[species] = name
+        if head is None or len(head) < 0x1A:
+            continue
+        dex = out[name] = dex_of(name, struct.unpack_from(">H", head, 0x18)[0])
+        if dex:
+            known[name] = dex
+    for name in out:  # a shiny (pkx_rare_...) with no number of its own is the species of its plain archive
+        plain = name.replace("pkx_rare_", "pkx_", 1)
+        if out[name] is None and plain in known:
+            out[name] = known[plain]
+    return out
+
+
+def species_table(disc: gamecube.Disc) -> dict[int, str]:
+    """National Pokédex number -> archive name. Of a species' several archives (its shiny, Unown's
+    letters, the forms of Deoxys and Castform, the shadow Lugia) this is the plain one: the
+    shortest name, then the first in the alphabet."""
+    out: dict[int, str] = {}
+    for name, dex in archive_dex(disc).items():
+        if dex and (dex not in out or (len(name), name) < (len(out[dex]), out[dex])):
+            out[dex] = name
     return out
 
 
 def species_names(disc: gamecube.Disc, folder: Path) -> dict[int, str]:
-    """species_table, kept in folder/species.json so the disc is only searched once."""
-    cache = folder / "species.json"
+    """species_table, kept in folder/dex.json so the disc is only searched once. (species.json, which
+    older versions wrote, is keyed by the game's own numbers and is no longer read.)"""
+    cache = folder / "dex.json"
     if cache.exists():
         return {int(k): v for k, v in json.loads(cache.read_text("utf-8")).items()}
     table = species_table(disc)
     folder.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(table, indent=1), "utf-8")
     return table
+
+
+def title(name: str, dex: int | None = None) -> str:
+    """What to call an archive's model on a cover: the species' name where it is known, else the archive's."""
+    dex = dex or dex_of(name)
+    known = stadium.species_name(dex) if dex else ""
+    return known if known and not known.startswith("#") else name.removesuffix(".fsys").removeprefix("pkx_").replace("_", " ").title()  # fmt: skip
 
 
 def model_in_pkx(pkx: bytes) -> bytes:
@@ -838,8 +911,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("disc", type=Path)
     ap.add_argument("out_dir", type=Path)
-    ap.add_argument("--list", action="store_true", help="write and print the species table")
-    ap.add_argument("--dex", type=int, nargs="+", default=[], help="Pokédex numbers")
+    ap.add_argument("--list", action="store_true", help="write and print the Pokédex number of every archive")
+    ap.add_argument("--dex", type=int, nargs="+", default=[], help="national Pokédex numbers")
     ap.add_argument("--name", nargs="+", default=[], help="archive names instead, such as pkx_gangar")
     ap.add_argument(
         "--pose",
@@ -863,13 +936,18 @@ def main():
     a.out_dir.mkdir(parents=True, exist_ok=True)
     table = species_names(disc, a.out_dir)
     if a.list:
+        every = archive_dex(disc)
         for k in sorted(table):
-            print(k, table[k])
-        named = set(table.values())
-        print("no species number (use --name):",
-              " ".join(n[:-5] for n in disc.files if n.startswith("pkx_") and n.endswith(".fsys") and n not in named))  # fmt: skip
+            also = [n[:-5] for n, d in every.items() if d == k and n != table[k]]
+            print(
+                k, stadium.species_name(k), table[k][:-5], *(["(also by --name:", *also, ")"] if also else [])
+            )
+        print("not Pokémon (by --name):", " ".join(n[:-5] for n, d in every.items() if d is None))
     import project_view
 
+    missing = [d for d in a.dex if d not in table]
+    if missing:
+        raise SystemExit(f"the disc has no model of Pokédex number {missing} (national numbers; see --list)")
     for label, name in [(f"{d:03d}", table[d]) for d in a.dex] + [(n, n + ".fsys") for n in a.name]:
         model = load(disc, name)
         clips = model.clips()
@@ -889,18 +967,18 @@ def main():
 
                 mesh, info = join_parts.join(mesh, a.blender, height_mm=a.height_mm)
                 print("    joined:", info)
+                for typed in join_parts.apply_part_names(mesh, a.out_dir / label / "parts.json"):
+                    print("    part name typed by hand:", typed)
             mesh.scale = a.height_mm / float(np.ptp(mesh.verts[:, 1]))
-            title = (
-                name[:-5].removeprefix("pkx_").replace("_", " ").title()
-            )  # the archive's own name: XD numbers differ
-            front = stadium.cover(title, "Pokémon XD", project_view.turnaround([mesh], 500))
+            called = title(name, dex_of(name, model.species))
+            front = stadium.cover(called, "Pokémon XD", project_view.turnaround([mesh], 500))
             shiny = shiny_textures(disc, name, mesh)
             stats = uf.run(
                 mesh,
                 a.out_dir / label,
                 label,
                 uf.PAGES[a.page],
-                10.0,
+                uf.MARGIN_MM,
                 uf.MAX_FACES,
                 5.0,
                 200,

@@ -178,11 +178,17 @@ def parse(data, textures=True):
             r.u32()
         ):  # text boxes: what the designer wrote on the sheets ("Left Gill", "Head goes here")
             box = r.bbox()
-            r.f64()
-            r.u32()
-            r.u32()
-            r.string()
-            texts.append({"bbox": box, "lines": [r.string() for _ in range(r.u32())]})
+            spacing, colour, size, font = r.f64(), r.u32(), r.u32(), r.string()
+            texts.append(
+                {
+                    "bbox": box,
+                    "lines": [r.string() for _ in range(r.u32())],
+                    "line_spacing": spacing,
+                    "colour": colour,
+                    "font_size": size,
+                    "font": font,
+                }
+            )
         for _ in range(2):  # two image lists
             for _ in range(r.u32()):
                 r.bbox()
@@ -248,16 +254,65 @@ class W:
 PAGE_TYPE = {(210.0, 297.0): 0, (215.9, 279.4): 9}  # the two this project lays out on
 
 
+TEXT_COLOUR = 0xFF8000  # the blue the designers type their part names in (blue, green, red bytes)
+TEXT_FONT = "Arial"
+
+
+def text_box(centre, lines: list[str], size: int = 10) -> dict:
+    """A text box as parse() gives them, centred on a point of the sheet (mm, y down)."""
+    high = size * 0.47625  # a line of 10-point text is 4.7625 mm high in the designers' files
+    wide = max(len(line) for line in lines) * size * 0.19
+    return {
+        "bbox": [
+            float(centre[0]) - wide / 2,
+            float(centre[1]) - high * len(lines) / 2,
+            wide,
+            high * len(lines),
+        ],
+        "lines": lines,
+        "line_spacing": 1.0,
+        "colour": TEXT_COLOUR,
+        "font_size": size,
+        "font": TEXT_FONT,
+    }
+
+
+def tab_shape(poly) -> tuple[float, float, float]:
+    """(height, angle at the edge's second corner, angle at its first) of a glue tab (p0, p1, t1, t0).
+
+    That is the order a file keeps them in: Pepakura Designer 6 draws the first angle at the far
+    end of the edge (seen by opening a file whose tabs were all 20 degrees at one end and 70 at
+    the other and printing it)."""
+    p0, p1, t1, t0 = ((float(q[0]), float(q[1])) for q in poly)
+
+    def angle(at, along, tip):
+        u, w = (along[0] - at[0], along[1] - at[1]), (tip[0] - at[0], tip[1] - at[1])
+        return math.atan2(abs(u[0] * w[1] - u[1] * w[0]), u[0] * w[0] + u[1] * w[1])
+
+    length = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    height = abs((p1[0] - p0[0]) * (t0[1] - p0[1]) - (p1[1] - p0[1]) * (t0[0] - p0[0])) / max(length, 1e-12)
+    return height, angle(p1, p0, t1), angle(p0, p1, t0)
+
+
 def write(
-    mesh, pos, island, folded, edges, flaps, place, page, margin, flap_mm=5.0, author="poke-papercraft"
-) -> bytes:
+    mesh, pos, island, folded, edges, flaps, place, page, margin, flap_mm=5.0, author="poke-papercraft",
+    labels: dict | None = None, names: dict | None = None, hide_fold_deg: float = 4.0,
+) -> bytes:  # fmt: skip
     """A net as a Pepakura Designer file (the layout Designer 3 writes, which later versions open).
 
     mesh: verts (n,3), faces (m,3) triangles, uvs (m,3,2) with v down the image, mats (m,),
     textures (PIL images or None), colors, scale (mesh units to mm). pos, island, folded, edges,
     flaps and place are what unfold() and layout() give: each triangle's corners on its piece,
     its piece, the folded edges, every inner edge, the glue tabs, and where each piece lies on
-    which page. The pieces keep their places: Pepakura shows the pages side by side, two across.
+    which page. The pieces keep their places: Pepakura shows the pages two across, and prints one
+    sheet for each of ours (its margin is written a millimetre narrower than ours, see below).
+
+    labels = {piece: its number in the build order} and names = {piece: its body part} are typed
+    on the sheet as text boxes, the number in the piece's roomiest triangle and the name under it,
+    where the PDF has them and as the designers' files carry their part names. Every glue tab is
+    on the side of its cut that the PDF has it on, as high and as tapered as there; a cut whose
+    tab had no room (a loose strip in the PDF) gets a plain tab, since a file has no loose strips.
+    Folds flatter than hide_fold_deg degrees are left undrawn, as on the pages.
 
     Follows the format notes in dpethes/pdo-tools and what the designers' own files hold.
     """
@@ -268,18 +323,19 @@ def write(
     v, f = np.asarray(mesh.verts, float), np.asarray(mesh.faces, int)
     ids = sorted({int(i) for i in island})
     piece = {isl: n for n, isl in enumerate(ids)}
-    room = (page[0] - 2 * margin, page[1] - 2 * margin)
+    # Pepakura prints what lies inside the margins and puts the rest on the next sheet over, so a
+    # tab laid on our margin line would cost a sheet for half its outline. The file's margin is a
+    # millimetre less than ours: every piece is where we put it and nothing touches the line.
+    inset = max(math.floor(margin) - 1, 0)
+    room = (page[0] - 2 * inset, page[1] - 2 * inset)
+
+    def sheet_origin(page_i):  # where a page's printable area starts on the sheet: two pages across
+        return np.array([(page_i % 2) * room[0], (page_i // 2) * room[1]])
 
     def on_sheet(isl, pts):  # mm from the top left of the first page's printable area, y down
         r, t, page_i = place[isl]
         q = np.asarray(pts, float) @ r.T + t
-        return np.stack(
-            [
-                q[..., 0] - margin + (page_i % 2) * room[0],
-                page[1] - q[..., 1] - margin + (page_i // 2) * room[1],
-            ],
-            -1,
-        )
+        return np.stack([q[..., 0] - inset, page[1] - q[..., 1] - inset], -1) + sheet_origin(page_i)
 
     corners = np.array([on_sheet(int(island[i]), pos[i]) for i in range(len(f))])
     lo = {isl: np.full(2, np.inf) for isl in ids}
@@ -287,10 +343,11 @@ def write(
     for i in range(len(f)):
         isl = int(island[i])
         lo[isl], hi[isl] = np.minimum(lo[isl], corners[i].min(0)), np.maximum(hi[isl], corners[i].max(0))
-    tab_on = set()  # (face, side) that carries a tab
+    tab_on = {}  # (face, side) that carries a tab -> its height and two angles, see tab_shape
     for fl in flaps:
-        tab_on.add((fl["face"], fl["k"]))
+        tab_on[(fl["face"], fl["k"])] = (flap_mm, math.pi / 4, math.pi / 4)
         if fl["poly"] is not None:
+            tab_on[(fl["face"], fl["k"])] = tab_shape(fl["poly"])
             isl = int(island[fl["face"]])
             q = on_sheet(isl, fl["poly"])
             lo[isl], hi[isl] = np.minimum(lo[isl], q.min(0)), np.maximum(hi[isl], q.max(0))
@@ -339,7 +396,7 @@ def write(
                 float(mesh.uvs[i][k][0]), float(mesh.uvs[i][k][1]) - 1.0
             )  # Pepakura counts v up from the bottom
             w.u8((i, k) in tab_on or (i, k) in fold_side)
-            w.f64(flap_mm, math.pi / 4, math.pi / 4)
+            w.f64(*tab_on.get((i, k), (flap_mm, math.pi / 4, math.pi / 4)))
             w.b += bytes(24)
     w.u32(len(users))
     for key, u in users.items():
@@ -400,13 +457,47 @@ def write(
             if second is not None:
                 w.u32(second[0])
                 w.u32(second[1])
-    w.u32(0)  # no text boxes
+    texts = []
+    if labels or names:
+        roomiest: dict[int, tuple[float, np.ndarray]] = {}  # the largest inscribed circle of each piece
+        for i in range(len(f)):  # found on the piece as unfolded, so that it is the triangle the PDF marks
+            p = np.asarray(pos[i], float)
+            side = [float(np.linalg.norm(p[(j + 1) % 3] - p[(j + 2) % 3])) for j in range(3)]
+            u, t = p[1] - p[0], p[2] - p[0]
+            radius = abs(float(u[0] * t[1] - u[1] * t[0])) / max(sum(side), 1e-9)
+            if radius > roomiest.get(int(island[i]), (0.0, None))[0]:
+                centre = (side[0] * p[0] + side[1] * p[1] + side[2] * p[2]) / sum(side)
+                roomiest[int(island[i])] = (radius, centre)
+        for isl in ids:
+            if isl not in roomiest:
+                continue
+            c = on_sheet(isl, roomiest[isl][1])
+            if labels and isl in labels:
+                texts.append(text_box(c, [str(labels[isl])]))
+            if names and names.get(isl):
+                texts.append(text_box((c[0], c[1] + 5.0), [str(names[isl])], 8))
+            for t in texts[
+                -2:
+            ]:  # a name near the edge is moved in: over the edge it would be on the next sheet
+                first = sheet_origin(place[isl][2])
+                for axis in (0, 1):
+                    most = first[axis] + room[axis] - 1.0 - t["bbox"][2 + axis]
+                    t["bbox"][axis] = float(max(first[axis] + 1.0, min(t["bbox"][axis], most)))
+    w.u32(len(texts))
+    for t in texts:
+        w.f64(*t["bbox"], t["line_spacing"])
+        w.u32(t["colour"])
+        w.u32(t["font_size"])
+        w.string(t["font"])
+        w.u32(len(t["lines"]))
+        for line in t["lines"]:
+            w.string(line)
     w.u32(0)  # no pictures over the pieces
     w.u32(0)  # nor under them
 
     w.b += bytes([1, 0, 0, 1])  # show flaps, no edge numbers, numbers outside, use the materials
     w.u8(1)
-    w.u32(176)  # folds flatter than 4 degrees are not drawn
+    w.u32(round(180 - hide_fold_deg))  # folds flatter than this are not drawn (180 is flat)
     w.u8(0)
     for x in (3, 2, 0, 5):  # line styles for mountain, valley and cut; size of the edge numbers
         w.u32(x)
@@ -415,8 +506,8 @@ def write(
     if kind == 11:
         w.f64(page[0], page[1])
     w.u32(0)  # upright
-    w.u32(round(margin))
-    w.u32(round(margin))
+    w.u32(inset)
+    w.u32(inset)
     w.f64(1.0, 1.0, -1.0, -1.0, -1.0, -1.0)
     w.f64(2.0, 1.0, 0.5, 1.0, -1.0, -1.0)
     w.u8(1)

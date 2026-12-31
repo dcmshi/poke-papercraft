@@ -64,6 +64,9 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
         glue[a][b].append(e["glue_id"])
         if a != b:
             glue[b][a].append(e["glue_id"])
+    marked = defaultdict(dict)  # piece -> limb whose name is printed on it -> that limb's pieces, as steps
+    for m in net.get("goes_here", []):
+        marked[m["piece"]][m["part"]] = sorted(step_of[q] for q in m["pieces"])
     rows, built = [], set()
     for p in order:
         idx = np.nonzero(piece == p)[0]
@@ -78,6 +81,7 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
             "self_glue": sorted(glue[p].get(p, [])),
             "plug": bool(built and others and all(q in built for q in others) and n_edges >= 3),
             "edges": n_edges,
+            "goes_here": marked.get(p, {}),
         })  # fmt: skip
         built.add(p)
     return rows
@@ -132,6 +136,9 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
         if r["plug"]:
             out.append(f"     This one closes a hole ({r['edges']} edges, nothing left open to reach through): "
                        "glue one side, let it set, then press the rest shut from outside.")  # fmt: skip
+        for part, steps in r.get("goes_here", {}).items():
+            out.append(f"     The {part.lower()} goes on here: piece{'s' if len(steps) > 1 else ''} {_ids(steps)}"
+                       f' (marked "{part} goes here" where the piece has room for the words).')  # fmt: skip
     if notes:
         out += ["", "Watch out:"] + [f"  - {n}" for n in notes]
     return "\n".join(out) + "\n"
