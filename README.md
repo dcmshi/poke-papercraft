@@ -168,7 +168,7 @@ What a Paperpokes pack holds, and what is written here:
 | A cover page: name, designers, a photo of the built model | A cover page for nets made from a game's model: name, where the model is from, the model from four sides |
 | Colour running a little past each outline, so a wandering cut shows no white | The same, 1.2 mm (`BLEED_MM`) |
 | The Pepakura file, used as 3D instructions | Written as `<name>.pdo`, which Pepakura Designer opens with the pieces where they are on the pages. `*_viewer.html` and `*_instructions.txt` are written as well |
-| Part names on the sheets ("Left Gill", "Head goes here") | For a game's model joined with `--blender`, each piece carries the name of the body part it is from, guessed from where that part sits (good on models built of separate head, limbs and tail, such as Squirtle; coarse where the game modelled the body in one) |
+| Part names on the sheets ("Left Gill", "Head goes here") | For a game's model joined with `--blender`, each piece carries the name of the body part it is from, found from the game's skeleton and named from where it sits (the limbs are found well; a name can be wrong on an unusual body plan) |
 | The texture images | Beside the OBJ that `stadium.py` and `xd.py` write |
 | Shiny colours as extra PDFs | `<name>_shiny.pdf` and `_shiny_lineless.pdf` for the 35 species Pokémon XD has a shiny model of. Stadium 2 recolours as it runs, and that is not read |
 
@@ -367,3 +367,5 @@ a section of their own at the end of the report). `out/` is not committed.
 ## Development
 
     uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest
+
+`AGENTS.md` has the working rules and a map of the scripts; `TODO.md` lists what is left.

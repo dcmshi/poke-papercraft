@@ -595,6 +595,7 @@ class Model:
         index: dict[tuple, int] = {}
         slots: dict[tuple, tuple] = {}
         held: dict[int, tuple] = {}  # texture slot -> which axes hold their edge colour
+        joints: list[int] = []  # the joint each triangle hangs from
         for (tex, tlut, mat, scale_s, scale_t), prim in self.prims.items():
             if not prim["tris"]:
                 continue
@@ -635,6 +636,7 @@ class Model:
                         pos.append(p)
                 if len(set(face)) == 3 or not weld:
                     faces.append(face)
+                    joints.append(max(v[5] for v in tri))
                     uvs.append(np.array([(v[3] * us, v[4] * vs) for v in tri]))
                     mats.append(slot)
         uvs, mats = np.array(uvs), np.array(mats)
@@ -652,7 +654,19 @@ class Model:
             mats = np.concatenate([mats, np.full(len(tri), len(textures))])
             textures.append(img)
             colors.append((250, 150, 40))
-        return uf.Mesh(np.array(pos), np.array(faces), uvs, mats, textures, colors)
+        out = uf.Mesh(np.array(pos), np.array(faces), uvs, mats, textures, colors)
+        if self.bones and len(joints) <= len(out.faces):  # which limb each triangle is part of
+            import join_parts
+
+            tri = out.verts[out.faces]
+            area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+            joint = np.array(joints + [-1] * (len(out.faces) - len(joints)))  # a flame card has no joint here
+            limbs = join_parts.limb_groups(
+                [b["parent"] if b["parent"] is not None else -1 for b in self.bones], joint, area
+            )
+            limbs[joint < 0] = -1
+            out.part = join_parts.spread_parts(out.faces, limbs, len(out.verts))
+        return out
 
 
 def clip_number(rom: bytes, dex: int, name: str) -> int:

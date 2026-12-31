@@ -499,6 +499,54 @@ def cut(mesh: uf.Mesh, blender: str) -> uf.Mesh:
     return uf.Mesh(verts, faces, uvs, mats, mesh.textures, mesh.colors, scale=mesh.scale, source=source)
 
 
+def limb_groups(parent: list[int], joint: np.ndarray, area: np.ndarray) -> np.ndarray:
+    """Per triangle, which limb of the skeleton it belongs to (0 = the body), from the joint it hangs from.
+
+    The body is the joint carrying most surface, with the joints above it up to the root (hips
+    under a chest, say). Every other joint belongs to the limb it hangs off that line by: an upper
+    arm, forearm and hand are one limb, as are a neck and head. parent: each joint's parent (-1 for
+    the root); joint: (m,) the joint of each triangle, -1 for none; area: (m,) its area.
+    """
+    n = len(parent)
+    carried = np.bincount(
+        np.clip(joint, 0, max(n - 1, 0)), weights=np.where(joint >= 0, area, 0.0), minlength=max(n, 1)
+    )
+    body = int(np.argmax(carried))
+    spine, j = set(), body
+    while j >= 0 and j not in spine:
+        spine.add(j)
+        j = parent[j]
+    limb_of: dict[int, int] = {}
+    for j in range(n):
+        root, seen = j, set()
+        while root >= 0 and root not in spine and parent[root] not in spine and root not in seen:
+            seen.add(root)
+            root = parent[root]
+        limb_of[j] = -1 if root in spine or root < 0 else root  # -1: part of the body
+    number: dict[int, int] = {-1: 0}
+    out = np.zeros(len(joint), int)
+    for i, j in enumerate(joint.tolist()):
+        out[i] = number.setdefault(limb_of.get(j, -1), len(number))
+    return out
+
+
+def spread_parts(faces: np.ndarray, part: np.ndarray, n_verts: int) -> np.ndarray:
+    """part with its unknowns (-1) filled from a triangle sharing a corner, a ring at a time."""
+    part = part.copy()
+    for _ in range(8):
+        if (part >= 0).all():
+            break
+        at_corner = np.full(n_verts, -1)
+        for tri, q in zip(faces[part >= 0], part[part >= 0], strict=True):
+            at_corner[tri] = q
+        for i in np.nonzero(part < 0)[0]:
+            near = at_corner[faces[i]]
+            if (near >= 0).any():
+                part[i] = near[near >= 0][0]
+    part[part < 0] = int(np.argmax(np.bincount(part[part >= 0]))) if (part >= 0).any() else 0
+    return part
+
+
 def name_parts(verts: np.ndarray, faces: np.ndarray, shell: np.ndarray) -> list[str]:
     """A name for each shell of a game's model, from where it sits: Body, Head, Tail, Left arm, Right leg ...
 
@@ -583,8 +631,13 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
     """(one surface from intersecting parts, what was done to get it). Lengths in mm on a model height_mm tall."""
     mm = float(np.ptp(mesh.verts[:, 1])) / height_mm
     info = {"triangles before": len(mesh.faces), "parts before": int(parts(mesh.faces).max()) + 1}
+    given = mesh.part
     mesh = thicken(mesh, 2 * tol_mm * mm)  # wider than the weld below, narrower than the zip
-    shell = parts(mesh.faces)
+    if given is None:
+        shell = parts(mesh.faces)  # no skeleton to go by: the model's separate shells are its parts
+    else:  # the reader's limbs; the walls thicken() added take their neighbours'
+        shell = np.concatenate([given, np.full(len(mesh.faces) - len(given), -1)])
+        shell = spread_parts(mesh.faces, shell, len(mesh.verts))
     whole = mend_slivers(weld(cut(mesh, blender), tol_mm * mm * 0.01), tol_mm * mm * 0.05)
     info["triangles after cutting"] = len(whole.faces)
     seen = visible(whole)
@@ -619,17 +672,7 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
         # closing a gap came from none: it takes the part of a triangle it shares a corner with.
         known = out.source < len(shell)
         part = np.where(known, shell[np.minimum(out.source, len(shell) - 1)], -1)
-        for _ in range(8):
-            if (part >= 0).all():
-                break
-            at_corner = np.full(len(out.verts), -1)
-            for tri, q in zip(out.faces[part >= 0], part[part >= 0], strict=True):
-                at_corner[tri] = q
-            for i in np.nonzero(part < 0)[0]:
-                near = at_corner[out.faces[i]]
-                if (near >= 0).any():
-                    part[i] = near[near >= 0][0]
-        part[part < 0] = int(np.argmax(np.bincount(part[part >= 0]))) if (part >= 0).any() else 0
+        part = spread_parts(out.faces, part, len(out.verts))
         out.part = part
         out.part_names = name_parts(mesh.verts, mesh.faces, shell)
         info["body parts"] = sorted(set(out.part_names[int(p)] for p in set(out.part.tolist())))

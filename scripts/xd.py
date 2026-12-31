@@ -616,6 +616,21 @@ class Model:
             out.append(m @ right if right is not None else m)
         return out
 
+    def _envelope_joints(self, pobj: int, owner: int) -> list[int]:
+        """The joint that weighs most in each weighted joint list of a skinned polygon list."""
+        dat, out = self.dat, []
+        for env in dat.ptrs(dat.ptr(pobj + 0x14)):
+            best, most = owner, -1.0
+            for _ in range(64):
+                if env not in dat.is_ptr:
+                    break
+                n, w = self.at.get(dat.u32(env)), float(dat.f32(env + 4))
+                if n is not None and w > most:
+                    best, most = n, w
+                env += 8
+            out.append(best)
+        return out
+
     def _parts(self):
         """Read once: every polygon list with its joint, material and vertices; and the textures."""
         if not hasattr(self, "_read"):
@@ -643,14 +658,17 @@ class Model:
         """
         parts, textures, colors, held = self._parts()
         world = self.world(pose)
-        pos, faces, uvs, mats = [], [], [], []
+        pos, faces, uvs, mats, joints = [], [], [], [], []
         index: dict[tuple, int] = {}
         for n, pobj, kind, slot, scale, shift, (p, uv, mtx, tris) in parts:
             if kind == 0x2000:
                 env = self._envelopes(pobj, n, world)
                 ms = np.array([env[min(i, len(env) - 1)] if env else world[n] for i in mtx])
+                lead = self._envelope_joints(pobj, n)
+                at = [lead[min(i, len(lead) - 1)] if lead else n for i in mtx]
             else:
                 ms = np.broadcast_to(world[n], (len(p), 4, 4))
+                at = [n] * len(p)
             p = np.einsum("nij,nj->ni", ms[:, :3, :3], p) + ms[:, :3, 3]
             flip = np.linalg.det(ms[0][:3, :3]) < 0
             ids = []
@@ -665,17 +683,26 @@ class Model:
                     faces.append([ids[a], ids[b], ids[c]])
                     uvs.append((uv[[a, b, c]] - shift) * scale)
                     mats.append(slot)
+                    joints.append(at[a])
         if not faces:
             raise ValueError("the model has no visible triangles")
         faces, uvs, mats, textures, colors = np.array(faces), np.array(uvs), np.array(mats), list(textures), list(colors)  # fmt: skip
         keep = lay_decals(np.array(pos)[faces], uvs, mats, textures, colors, self.rgba)
-        faces, uvs, mats = faces[keep], uvs[keep], mats[keep]
+        faces, uvs, mats, joint = faces[keep], uvs[keep], mats[keep], np.array(joints)[keep]
         for slot, axes in held.items():
             if (mats == slot).any():
                 textures[slot], uvs[mats == slot] = stadium.hold_edges(
                     textures[slot], uvs[mats == slot], axes
                 )
-        return uf.Mesh(np.array(pos), faces, uvs, mats, textures, colors)
+        out = uf.Mesh(np.array(pos), faces, uvs, mats, textures, colors)
+        import join_parts
+
+        tri = out.verts[out.faces]
+        area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+        out.part = join_parts.limb_groups(
+            [j["parent"] for j in self.joints], joint, area
+        )  # which limb each is part of
+        return out
 
     def _material(self, mobj, slots, textures, colors, held):
         """(texture slot, scale and shift for its texture coordinates) for a material, adding it if new."""

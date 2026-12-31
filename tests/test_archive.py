@@ -705,3 +705,20 @@ def test_shells_are_named_from_where_they_sit():
         shell += [n] * len(f)
     names = jp.name_parts(np.array(verts, float), np.array(faces), np.array(shell))
     assert names == list(boxes)  # its left is +x, it faces +z, y is up
+
+
+def test_joints_are_gathered_into_limbs_by_the_skeleton():
+    import numpy as np
+
+    import join_parts as jp
+
+    # root 0 -> hips 1 -> chest 2 (most surface) -> upper arm 3 -> hand 4; hips -> thigh 5 -> foot 6; chest -> neck 7
+    parent = [-1, 0, 1, 2, 3, 1, 5, 2]
+    joint = np.array([2, 2, 1, 3, 4, 5, 6, 7, -1])
+    area = np.array([5.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    limb = jp.limb_groups(parent, joint, area)
+    assert limb[0] == limb[1] == limb[2] == limb[8] == 0  # chest, hips and a triangle on no joint: the body
+    assert limb[3] == limb[4] and limb[5] == limb[6]  # an arm and a leg, each one limb
+    assert len({limb[0], limb[3], limb[5], limb[7]}) == 4  # body, arm, leg and neck are four parts
+    filled = jp.spread_parts(np.array([[0, 1, 2], [2, 3, 4]]), np.array([3, -1]), 5)
+    assert filled.tolist() == [3, 3]  # an unknown triangle takes its neighbour's part

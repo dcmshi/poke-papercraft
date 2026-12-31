@@ -2,7 +2,7 @@
 
 What was tried to bring the automatic unfolder closer to the Paperpokés designers' own nets, what
 each test showed, and what was changed as a result. Numbers are from the archive in `dataset/`
-(not in this repository; rebuild it with `scripts/extract_models.py`). Last updated 2026-12-30.
+(not in this repository; rebuild it with `scripts/extract_models.py`). Last updated 2026-12-31.
 
 ## The measure
 
@@ -330,14 +330,27 @@ on the page, so it can be tied to the piece under it. `scripts/pdo.py` now keeps
 (`unfold["texts"]`). That is body-part labelling for hundreds of models, which section 6 could not
 measure for lack of it. It has not been used yet.
 
-**Part names for game models.** A game's model is built of closed shells sunk into each other, so
-after joining each triangle still knows its shell (`Mesh.part`), and `join_parts.name_parts`
-names a shell from where it sits: the largest is the body, mirrored twins are ears, arms or legs
-by height, the highest sizeable single one is the head, one behind the body is the tail. On
-Squirtle that gives Head, Body, Tail and two arms and two legs, all right. On most others it is
-coarse, because the game modelled head and body as one shell (Charmander: body and tail only;
-Gengar: body only) or made every claw a shell of its own (Bulbasaur). The joint each triangle
-hangs from would be a finer and more even source than the shell; that is the next step.
+**Part names for game models.** Both game readers now give each triangle the skeleton joint it
+hangs from, and `join_parts.limb_groups` gathers joints into limbs by the skeleton's own tree: the
+body is the joint carrying most surface with the joints above it, and every other joint belongs to
+the limb it hangs off that line by (upper arm, forearm and hand are one limb). The limb survives
+joining (`Mesh.part`), and `join_parts.name_parts` names it from where it sits: mirrored twins are
+ears, arms or legs by height, the highest sizeable single one is the head, one behind the body is
+the tail. The name is printed under each piece's number and in the instructions.
+
+| Model | Limbs found and named |
+|---|---|
+| Squirtle | Body, Head, Tail, two arms, two legs: all right |
+| Pikachu | Body, two arms, two ears, two legs; its tail is called "Head" |
+| Gengar | Body, Tail, two arms, two legs, and two unnamed parts at the front |
+| Charmander | Head, Body, two arms; the legs are counted with the body and the tail is unnamed |
+| Bulbasaur | Body, four legs, Tail; its head is "Part at the bottom front" |
+| Mudkip (XD) | Body, four legs, Tail, Head, and unnamed parts |
+
+The limbs are found well; the names are guesses from position and are wrong where a body plan is
+unusual (a head carried low, a tail held high). Where a model has no skeleton to go by, its
+separate shells are used as the parts instead, which is coarser. The designers' typed labels
+(above) are the evidence to check and improve the naming against, and have not been used yet.
 
 **Writing the Pepakura file.** `pdo.write` follows the format notes in dpethes/pdo-tools and the
 values in the designers' own files (including the header key, the MD5 of the edge and face counts
@@ -362,8 +375,8 @@ Where it does so was not found.
 - Measured by what designers say a good template does, the automatic nets now sit at the
   designers' own figures on archive meshes. Game models still cut more short edges than the
   designers (37% against 30%).
-- Next: telling pieces apart by body part, which needs part labels the meshes do not have; and a
-  net built on paper, since every measure here comes from a simulation.
+- Next (see TODO.md): better part names, checked against the designers' typed labels; cuts that
+  follow the limbs; and a net built on paper, since every measure here comes from a simulation.
 
 ## Reproducing
 
