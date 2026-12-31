@@ -317,6 +317,38 @@ Not fixed: a model made of thin sheets (Ho-Oh's wing and tail feathers) still co
 a hundred small pockets. Each feather wants to be one flat piece printed on both sides and
 folded over, which the unfolder has no way to make yet. Paperpokés made no Ho-Oh to compare with.
 
+## 9. What a Paperpokes pack holds, and the part names in it
+
+A pack (Mudkip, A4 and Letter) against what is written here: the same pair of PDFs with and
+without fold lines; a cover page; colour run past the outlines; the Pepakura file; shiny colours
+as further PDFs; and part names typed on the sheets. The Letter pack is the A4 one laid out
+again: same model, same cuts, same 61 pieces, same 170 mm height.
+
+**The designers' files carry part names.** In 145 files, 94% have words typed on the sheets, a
+median of 15 a file: "head", "tail", "body", "left arm", "right leg", "left ear". Each has a place
+on the page, so it can be tied to the piece under it. `scripts/pdo.py` now keeps them
+(`unfold["texts"]`). That is body-part labelling for hundreds of models, which section 6 could not
+measure for lack of it. It has not been used yet.
+
+**Part names for game models.** A game's model is built of closed shells sunk into each other, so
+after joining each triangle still knows its shell (`Mesh.part`), and `join_parts.name_parts`
+names a shell from where it sits: the largest is the body, mirrored twins are ears, arms or legs
+by height, the highest sizeable single one is the head, one behind the body is the tail. On
+Squirtle that gives Head, Body, Tail and two arms and two legs, all right. On most others it is
+coarse, because the game modelled head and body as one shell (Charmander: body and tail only;
+Gengar: body only) or made every claw a shell of its own (Bulbasaur). The joint each triangle
+hangs from would be a finer and more even source than the shell; that is the next step.
+
+**Writing the Pepakura file.** `pdo.write` follows the format notes in dpethes/pdo-tools and the
+values in the designers' own files (including the header key, the MD5 of the edge and face counts
+followed by the lock setting, which was confirmed against their Mudkip file). Pepakura Designer 6
+opens the result with every piece where it is on our pages, textured, with fold lines.
+
+**Shiny colours.** Pokemon XD keeps a second archive for 35 species with the same model and other
+pictures; the same net is printed with those. Stadium 2's model files hold no second set of
+pictures and no palettes (Gyarados's file is blue throughout), so that game recolours as it runs.
+Where it does so was not found.
+
 ## What this adds up to
 
 - 90% of cuts shared is out of reach for any method that ranks edges: the ranking is the limit,

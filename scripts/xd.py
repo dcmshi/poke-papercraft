@@ -784,6 +784,22 @@ def pick_clip(clips: list[dict], want: str | int | None) -> dict | None:
     return next((c for c in clips if want in c["uses"]), None)
 
 
+def shiny_textures(disc: gamecube.Disc, name: str, mesh: uf.Mesh) -> list | None:
+    """The textures of the shiny model of an archive, in the order of the mesh's own; None if the disc has none.
+
+    The shiny is a second archive (pkx_rare_...) holding the same model with other pictures.
+    """
+    rare = name.replace("pkx_", "pkx_rare_", 1)
+    if rare == name or rare not in disc.files:
+        return None
+    other = load(disc, rare).mesh(None)
+    same = len(other.textures) == len(mesh.textures) and all(
+        (a is None) == (b is None) and (a is None or a.size == b.size)
+        for a, b in zip(other.textures, mesh.textures, strict=True)
+    )
+    return list(other.textures) if same else None
+
+
 def load(disc: gamecube.Disc, name: str) -> Model:
     pkx = pkx_from_fsys(disc.file(name))
     if pkx is None:
@@ -851,6 +867,7 @@ def main():
                 name[:-5].removeprefix("pkx_").replace("_", " ").title()
             )  # the archive's own name: XD numbers differ
             front = stadium.cover(title, "Pokémon XD", project_view.turnaround([mesh], 500))
+            shiny = shiny_textures(disc, name, mesh)
             stats = uf.run(
                 mesh,
                 a.out_dir / label,
@@ -862,7 +879,10 @@ def main():
                 200,
                 False,
                 cover=front,
+                variants={"shiny": shiny} if shiny else None,
             )
+            if shiny:
+                print("    also in its shiny colours")
             print("   ", {k: stats[k] for k in ("pieces", "pages", "tabs", "loose_tabs", "closure_gap_mm")})
 
 

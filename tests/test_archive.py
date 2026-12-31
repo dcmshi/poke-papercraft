@@ -636,3 +636,72 @@ def test_both_kinds_of_page_are_written_and_a_cover_comes_first(tmp_path):
     assert {k: v + 1 for k, v in plain.items()} == covered  # every piece is a page later
     assert len((tmp_path / "cube.pdf").read_bytes()) > len(lined)
     assert uf.cover_page((210.0, 297.0), 40, "Pokémon", "", None, []).size == (331, 468)
+
+
+def test_a_net_written_as_a_pepakura_file_reads_back_the_same(tmp_path):
+    import hashlib
+    import json
+
+    import numpy as np
+
+    import pdo
+    import unfold as uf
+
+    mesh = _cube()
+    uf.run(
+        mesh,
+        tmp_path,
+        "cube",
+        (210.0, 297.0),
+        10.0,
+        4,
+        5.0,
+        40,
+        False,
+        tri_per_piece=4.0,
+        weights=uf.HAND_WEIGHTS,
+    )
+    data = (tmp_path / "cube.pdo").read_bytes()
+    net = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))
+    model = pdo.parse(data)
+    obj = model["objects"][0]
+    assert model["version"] == 5 and len(obj["faces"]) == 12 and len(obj["edges"]) == 18
+    assert model["settings"]["page_size"] == (210, 297) and model["settings"]["margin_side"] == 10
+    back = uf.mesh_from_pdo(model)
+    assert back.designer_fold == {
+        tuple(sorted(e["v"])) for e in net["edges"] if e["folded"]
+    }  # the same folds
+    assert [f["part"] for f in obj["faces"]] == net["piece"]  # and the same pieces
+    for face, flat in zip(
+        obj["faces"], net["pos2d_mm"], strict=True
+    ):  # each triangle keeps its size on the sheet
+        got = np.array([c["pos2d"] for c in face["verts"]])
+        want = np.array(flat)
+        for k in range(3):
+            assert abs(np.linalg.norm(got[k] - got[k - 1]) - np.linalg.norm(want[k] - want[k - 1])) < 1e-6
+    # the key Pepakura checks in the header: the edge and face counts, then the lock setting
+    assert hashlib.md5(b"300").hexdigest().encode() in data
+
+
+def test_shells_are_named_from_where_they_sit():
+    import numpy as np
+
+    import join_parts as jp
+
+    boxes = {
+        "Body": ((-3, 2, -2), (3, 8, 2)),
+        "Head": ((-2, 8, -1.5), (2, 12, 2.5)),
+        "Tail": ((-0.5, 3, -6), (0.5, 4, -2)),
+        "Left arm": ((3, 5, -0.5), (5, 6, 0.5)),
+        "Right arm": ((-5, 5, -0.5), (-3, 6, 0.5)),
+        "Left leg": ((1, 0, -0.5), (2, 2, 0.5)),
+        "Right leg": ((-2, 0, -0.5), (-1, 2, 0.5)),
+    }
+    verts, faces, shell = [], [], []
+    for n, (lo, hi) in enumerate(boxes.values()):
+        v, f = _box(lo, hi)
+        faces += [tuple(i + len(verts) for i in t) for t in f]
+        verts += v.tolist()
+        shell += [n] * len(f)
+    names = jp.name_parts(np.array(verts, float), np.array(faces), np.array(shell))
+    assert names == list(boxes)  # its left is +x, it faces +z, y is up

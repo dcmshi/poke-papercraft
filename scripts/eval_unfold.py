@@ -179,6 +179,11 @@ def designer_rules(mesh: uf.Mesh, pos, island, folded, edges) -> dict:
         small.append(area2[idx].sum() < 400 or min(w, h) < 8)
     out["pieces under 4 cm2 or 8 mm wide %"] = 100 * float(np.mean(small))
 
+    # pieces are logical parts: a head, a limb (higher); only where the mesh knows its body parts
+    if mesh.part is not None:
+        whole = [len(set(mesh.part[island == isl].tolist())) == 1 for isl in np.unique(island)]
+        out["pieces within one body part %"] = 100 * float(np.mean(whole))
+
     # the last piece goes somewhere flat and out of sight: underneath (higher), with little folding in it (lower)
     order = assemble.build_order(uf.net_dict(mesh, pos, island, folded, edges))["order"]
     ids = np.unique(island)

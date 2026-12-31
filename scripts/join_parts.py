@@ -499,12 +499,92 @@ def cut(mesh: uf.Mesh, blender: str) -> uf.Mesh:
     return uf.Mesh(verts, faces, uvs, mats, mesh.textures, mesh.colors, scale=mesh.scale, source=source)
 
 
+def name_parts(verts: np.ndarray, faces: np.ndarray, shell: np.ndarray) -> list[str]:
+    """A name for each shell of a game's model, from where it sits: Body, Head, Tail, Left arm, Right leg ...
+
+    The games build a model from closed shells sunk into each other, one a body part. The largest
+    is the body. A shell with a twin mirrored across the middle is one of a pair: ears above the
+    head, legs at the bottom (front and back legs where there are two pairs), arms between. Of the
+    rest, the highest sizeable one is the head and one behind the body is the tail; what is left is
+    named by where it is. The model stands with y up, faces +z, and its left is +x. These are
+    guesses from position, good for the common body plans and nothing more.
+    """
+    n = int(shell.max()) + 1
+    tri = verts[faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    lo, hi = verts.min(0), verts.max(0)
+    size = np.maximum(hi - lo, 1e-9)
+    mid = (lo[0] + hi[0]) / 2
+    total = np.array([area[shell == i].sum() for i in range(n)])
+    centre = np.array(
+        [(tri[shell == i].mean(1) * area[shell == i, None]).sum(0) / max(total[i], 1e-12) for i in range(n)]
+    )
+    body = int(np.argmax(total))
+    names = [""] * n
+    names[body] = "Body"
+    pair: dict[int, int] = {}
+    for i in range(n):
+        for j in range(i + 1, n):
+            if body in (i, j) or i in pair or j in pair:
+                continue
+            alike = max(total[i], total[j]) / max(min(total[i], total[j]), 1e-12) < 1.4
+            apart = abs(centre[i, 0] - mid) > 0.04 * size[0]
+            mirrored = (abs(centre[i, 0] + centre[j, 0] - 2 * mid) < 0.08 * size[0]
+                        and np.abs(centre[i, 1:] - centre[j, 1:]).max() < 0.08 * size[1:].max())  # fmt: skip
+            if alike and apart and mirrored:
+                pair[i], pair[j] = j, i
+    single = [i for i in range(n) if i != body and i not in pair]
+    head = None
+    high = [
+        i for i in single if total[i] > 0.12 * total[body] and centre[i, 1] > centre[body, 1] + 0.08 * size[1]
+    ]
+    if high:
+        head = max(high, key=lambda i: centre[i, 1])
+        names[head] = "Head"
+    behind = [i for i in single if i != head and centre[i, 2] < centre[body, 2] - 0.15 * size[2]]
+    if behind:
+        names[min(behind, key=lambda i: centre[i, 2])] = "Tail"
+    top = centre[head, 1] if head is not None else centre[body, 1] + 0.25 * size[1]
+    low = [i for i in pair if i < pair[i] and centre[i, 1] < lo[1] + 0.35 * size[1]]
+    for i in sorted(pair):
+        if i > pair[i]:
+            continue
+        if centre[i, 1] > top:
+            kind = "ear"
+        elif i in low:
+            kind = (
+                "leg"
+                if len(low) < 2
+                else ("front leg" if centre[i, 2] >= np.median([centre[k, 2] for k in low]) else "back leg")
+            )
+        else:
+            kind = "arm"
+        for k in (i, pair[i]):
+            names[k] = ("Left " if centre[k, 0] > mid else "Right ") + kind
+    for i in range(n):
+        if not names[i]:
+            f = (centre[i] - lo) / size
+            words = ["top" if f[1] > 0.67 else "bottom" if f[1] < 0.33 else "middle"]
+            if abs(f[2] - 0.5) > 0.15:
+                words.append("front" if f[2] > 0.5 else "back")
+            if abs(f[0] - 0.5) > 0.15:
+                words.append("left" if f[0] > 0.5 else "right")
+            names[i] = "Part at the " + " ".join(words)
+    seen: dict[str, int] = {}
+    for i, name in enumerate(names):  # two parts may not share a name
+        seen[name] = seen.get(name, 0) + 1
+        if seen[name] > 1:
+            names[i] = f"{name} {seen[name]}"
+    return names
+
+
 def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, height_mm: float = 170.0,
          shortest_mm: float = 4.0, tidy_mm: float = 3.5):  # fmt: skip
     """(one surface from intersecting parts, what was done to get it). Lengths in mm on a model height_mm tall."""
     mm = float(np.ptp(mesh.verts[:, 1])) / height_mm
     info = {"triangles before": len(mesh.faces), "parts before": int(parts(mesh.faces).max()) + 1}
     mesh = thicken(mesh, 2 * tol_mm * mm)  # wider than the weld below, narrower than the zip
+    shell = parts(mesh.faces)
     whole = mend_slivers(weld(cut(mesh, blender), tol_mm * mm * 0.01), tol_mm * mm * 0.05)
     info["triangles after cutting"] = len(whole.faces)
     seen = visible(whole)
@@ -534,6 +614,25 @@ def join(mesh: uf.Mesh, blender: str, tol_mm: float = 0.4, zip_mm: float = 2.0, 
     if tidy_mm:
         out = mend_slivers(tidy(out, tidy_mm * mm, 0.5 * tidy_mm * mm, 3 * tidy_mm * mm), 0.15 * mm)
     info["fiddly triangles taken out"] = before - len(out.faces)
+    if out.source is not None and len(out.source) == len(out.faces):
+        # the shell of the game's model each triangle came from: a body part. A triangle made while
+        # closing a gap came from none: it takes the part of a triangle it shares a corner with.
+        known = out.source < len(shell)
+        part = np.where(known, shell[np.minimum(out.source, len(shell) - 1)], -1)
+        for _ in range(8):
+            if (part >= 0).all():
+                break
+            at_corner = np.full(len(out.verts), -1)
+            for tri, q in zip(out.faces[part >= 0], part[part >= 0], strict=True):
+                at_corner[tri] = q
+            for i in np.nonzero(part < 0)[0]:
+                near = at_corner[out.faces[i]]
+                if (near >= 0).any():
+                    part[i] = near[near >= 0][0]
+        part[part < 0] = int(np.argmax(np.bincount(part[part >= 0]))) if (part >= 0).any() else 0
+        out.part = part
+        out.part_names = name_parts(mesh.verts, mesh.faces, shell)
+        info["body parts"] = sorted(set(out.part_names[int(p)] for p in set(out.part.tolist())))
     info["triangles"] = len(out.faces)
     info["triangles as modelled"] = len(set(np.asarray(out.source).tolist()))
     info["parts"] = int(parts(out.faces).max()) + 1

@@ -90,6 +90,8 @@ class Mesh:
     scale: float = 1.0  # mesh units -> mm
     source: np.ndarray | None = None  # (m,) the triangle each was cut from, where a model was cut up
     colour: np.ndarray | None = None  # (m,) which colour each face mostly is, where that is not its material
+    part: np.ndarray | None = None  # (m,) which body part each face belongs to, where that is known
+    part_names: list | None = None  # the name of each body part ("Head", "Left arm")
 
 
 def mesh_from_pdo(model) -> Mesh:
@@ -974,8 +976,10 @@ def render(
     lines=True,
     labels: dict | None = None,
     loose: dict | None = None,
+    names: dict | None = None,
 ):
-    """Page images. labels = {island id: build step}, drawn as a circled number on each piece."""
+    """Page images. labels = {island id: build step}, drawn as a circled number on each piece;
+    names = {island id: body part}, written under the number as the designers name their pieces."""
     k = dpi / 25.4
     w_px, h_px = round(page[0] * k), round(page[1] * k)
 
@@ -1072,6 +1076,8 @@ def render(
             d.text(
                 tuple(c), str(labels[isl]), fill=(0, 0, 0), font=small if r < 2.4 * k else big, anchor="mm"
             )
+            if names and names.get(isl):
+                d.text((c[0], c[1] + r + 1.6 * k), names[isl], fill=(20, 110, 220), font=font, anchor="mm")
     return out
 
 
@@ -1100,6 +1106,20 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
         "pos2d_mm": np.round(pos, 5).tolist(),
         "edges": rows,
     }
+
+
+def piece_parts(mesh: Mesh, pos, island) -> dict[int, str]:
+    """The body part each piece mostly belongs to (by area on the sheet), where the mesh knows its parts."""
+    if mesh.part is None or not mesh.part_names:
+        return {}
+    a, b, c = pos[:, 0], pos[:, 1], pos[:, 2]
+    area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
+    out = {}
+    for isl in np.unique(island):
+        idx = np.nonzero(island == isl)[0]
+        share = np.bincount(mesh.part[idx], weights=area[idx], minlength=len(mesh.part_names))
+        out[int(isl)] = mesh.part_names[int(np.argmax(share))]
+    return out
 
 
 def cover_page(
@@ -1135,8 +1155,9 @@ def cover_page(
 
 
 def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, flap, dpi, keep_seams, lines=True,
-        tri_per_piece=TRI_PER_PIECE, cover: dict | None = None, **kw):  # fmt: skip
-    """Unfold and write the pages. cover = {"title", "by", "picture"} adds a first page with them."""
+        tri_per_piece=TRI_PER_PIECE, cover: dict | None = None, variants: dict | None = None, **kw):  # fmt: skip
+    """Unfold and write the pages. cover = {"title", "by", "picture"} adds a first page with them.
+    variants = {"shiny": textures} also writes the pages with those textures in place of the mesh's own."""
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
     pos, island, folded, edges = unfold(mesh, area, max_faces, keep_seams, tri_per_piece, **kw)
     flaps = make_flaps(mesh, pos, island, folded, edges, flap)
@@ -1171,6 +1192,9 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         first = 1 if cover else 0  # the pieces start after the cover page
         piece_page = {n: int(place[isl][2]) + first for n, isl in enumerate(ids)}
         net["piece_page"] = piece_page
+        named = piece_parts(mesh, pos, island)
+        if named:
+            net["piece_part"] = [named[isl] for isl in ids]
         steps = instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
         (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
@@ -1187,13 +1211,43 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())
         imgs[len(front)].save(out_dir / f"{name}_page1.png")
+        import pdo  # the net as a Pepakura file too, which the designers' packs use as 3D instructions
+
+        (out_dir / f"{name}.pdo").write_bytes(
+            pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap)
+        )
         if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
             bare = front + render(
-                mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose
+                mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose, named
             )
             buf = io.BytesIO()
             bare[0].save(buf, "PDF", save_all=True, append_images=bare[1:], resolution=dpi)
             (out_dir / f"{name}_lineless.pdf").write_bytes(buf.getvalue())
+        for label, textures in (variants or {}).items():  # the same net in other colours (a shiny)
+            other = Mesh(
+                mesh.verts, mesh.faces, mesh.uvs, mesh.mats, list(textures), mesh.colors, scale=mesh.scale
+            )
+            for kind, with_lines in (("", True), ("_lineless", False)):
+                if with_lines and not lines:
+                    continue
+                pgs = front + render(
+                    other,
+                    pos,
+                    island,
+                    folded,
+                    edges,
+                    flaps,
+                    place,
+                    pages,
+                    page,
+                    dpi,
+                    with_lines,
+                    step_of,
+                    loose,
+                )
+                buf = io.BytesIO()
+                pgs[0].save(buf, "PDF", save_all=True, append_images=pgs[1:], resolution=dpi)
+                (out_dir / f"{name}_{label}{kind}.pdf").write_bytes(buf.getvalue())
         (out_dir / f"{name}_unfold.json").write_text(
             json.dumps({"stats": stats, "page_mm": page, **net}), "utf-8"
         )

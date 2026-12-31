@@ -1,4 +1,4 @@
-"""Reader for Pepakura Designer .pdo files (format versions 3-6).
+"""Reader and writer for Pepakura Designer .pdo files (reads format versions 3-6, writes 5).
 
 Ported from the reader in rodrigorc/papercraft (src/paper/model/formats/pepakura/data.rs),
 which follows dpethes/pdo-tools' reverse-engineered spec.
@@ -16,6 +16,7 @@ An edge with connected=True is a fold inside a piece; connected=False with two f
 the designer chose (glue tab); an edge with one face is a mesh boundary.
 """
 
+import math
 import struct
 import sys
 import zlib
@@ -172,19 +173,21 @@ def parse(data, textures=True):
                 second = (r.u32(), r.u32()) if r.flag() else None
                 lines.append({"hidden": hidden, "type": typ, "first": first, "second": second})
             parts.append({"obj": obj, "bbox": bb, "name": pname, "lines": lines})
-        for _ in range(r.u32()):  # text boxes
-            r.bbox()
+        texts = []
+        for _ in range(
+            r.u32()
+        ):  # text boxes: what the designer wrote on the sheets ("Left Gill", "Head goes here")
+            box = r.bbox()
             r.f64()
             r.u32()
             r.u32()
             r.string()
-            for _ in range(r.u32()):
-                r.string()
+            texts.append({"bbox": box, "lines": [r.string() for _ in range(r.u32())]})
         for _ in range(2):  # two image lists
             for _ in range(r.u32()):
                 r.bbox()
                 r.texture(False)
-        unfold = {"scale": scale, "parts": parts}
+        unfold = {"scale": scale, "parts": parts, "texts": texts}
     if ver >= 6 and unfold and unfold["parts"]:
         for _ in range(r.u32()):
             r.take(4 * r.u32())
@@ -213,6 +216,215 @@ def parse(data, textures=True):
             "hide_fold_angle": hide_angle if hide_flat else None,
         },
     }
+
+
+class W:
+    """Writes the pieces of a .pdo file; the counterpart of R."""
+
+    def __init__(self):
+        self.b = bytearray()
+
+    def u8(self, v):
+        self.b += struct.pack("<B", int(v))
+
+    def u16(self, v):
+        self.b += struct.pack("<H", v)
+
+    def u32(self, v):
+        self.b += struct.pack("<I", v & 0xFFFFFFFF)
+
+    def f32(self, *v):
+        self.b += struct.pack(f"<{len(v)}f", *v)
+
+    def f64(self, *v):
+        self.b += struct.pack(f"<{len(v)}d", *(float(x) for x in v))
+
+    def string(self, text):
+        raw = text.encode("ascii", "replace") + b"\0"
+        self.u32(len(raw))
+        self.b += raw
+
+
+PAGE_TYPE = {(210.0, 297.0): 0, (215.9, 279.4): 9}  # the two this project lays out on
+
+
+def write(
+    mesh, pos, island, folded, edges, flaps, place, page, margin, flap_mm=5.0, author="poke-papercraft"
+) -> bytes:
+    """A net as a Pepakura Designer file (the layout Designer 3 writes, which later versions open).
+
+    mesh: verts (n,3), faces (m,3) triangles, uvs (m,3,2) with v down the image, mats (m,),
+    textures (PIL images or None), colors, scale (mesh units to mm). pos, island, folded, edges,
+    flaps and place are what unfold() and layout() give: each triangle's corners on its piece,
+    its piece, the folded edges, every inner edge, the glue tabs, and where each piece lies on
+    which page. The pieces keep their places: Pepakura shows the pages side by side, two across.
+
+    Follows the format notes in dpethes/pdo-tools and what the designers' own files hold.
+    """
+    import hashlib
+
+    import numpy as np
+
+    v, f = np.asarray(mesh.verts, float), np.asarray(mesh.faces, int)
+    ids = sorted({int(i) for i in island})
+    piece = {isl: n for n, isl in enumerate(ids)}
+    room = (page[0] - 2 * margin, page[1] - 2 * margin)
+
+    def on_sheet(isl, pts):  # mm from the top left of the first page's printable area, y down
+        r, t, page_i = place[isl]
+        q = np.asarray(pts, float) @ r.T + t
+        return np.stack(
+            [
+                q[..., 0] - margin + (page_i % 2) * room[0],
+                page[1] - q[..., 1] - margin + (page_i // 2) * room[1],
+            ],
+            -1,
+        )
+
+    corners = np.array([on_sheet(int(island[i]), pos[i]) for i in range(len(f))])
+    lo = {isl: np.full(2, np.inf) for isl in ids}
+    hi = {isl: np.full(2, -np.inf) for isl in ids}
+    for i in range(len(f)):
+        isl = int(island[i])
+        lo[isl], hi[isl] = np.minimum(lo[isl], corners[i].min(0)), np.maximum(hi[isl], corners[i].max(0))
+    tab_on = set()  # (face, side) that carries a tab
+    for fl in flaps:
+        tab_on.add((fl["face"], fl["k"]))
+        if fl["poly"] is not None:
+            isl = int(island[fl["face"]])
+            q = on_sheet(isl, fl["poly"])
+            lo[isl], hi[isl] = np.minimum(lo[isl], q.min(0)), np.maximum(hi[isl], q.max(0))
+    fold_side = {(e.f, e.kf) for e in edges if e.key in folded}  # a fold carries its mark on one side too
+
+    users: dict[tuple, list] = {}
+    for i, tri in enumerate(f):
+        for k in range(3):
+            users.setdefault(tuple(sorted((int(tri[k]), int(tri[(k + 1) % 3])))), []).append((i, k))
+
+    w = W()
+    w.b += b"version 3\n"
+    w.u32(5)
+    w.u32(0)  # one byte a character
+    w.u32(300)
+    w.string("Pepakura Designer 3")
+    w.u32(0)  # strings are stored as they are
+    w.string("en-US")
+    w.string("us-ascii")
+    w.u32(0)  # not locked
+    w.string(hashlib.md5(f"{len(users) + len(f)}0".encode()).hexdigest())
+    w.u8(0)
+    w.u8(0)
+    w.f64(float(np.ptp(v, axis=0).max()))
+    w.f64(*((v.min(0) + v.max(0)) / 2))
+
+    w.u32(1)  # one object
+    w.string("model")
+    w.u8(1)
+    w.u32(len(v))
+    for x in v:
+        w.f64(*x)
+    w.u32(len(f))
+    n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    for i, tri in enumerate(f):
+        isl = int(island[i])
+        w.u32(int(mesh.mats[i]))
+        w.u32(piece[isl])
+        w.f64(*n[i], -float(n[i] @ v[tri[0]]))
+        w.u32(3)
+        for k in range(3):
+            w.u32(int(tri[k]))
+            w.f64(*(corners[i, k] - lo[isl]))
+            w.f64(
+                float(mesh.uvs[i][k][0]), float(mesh.uvs[i][k][1]) - 1.0
+            )  # Pepakura counts v up from the bottom
+            w.u8((i, k) in tab_on or (i, k) in fold_side)
+            w.f64(flap_mm, math.pi / 4, math.pi / 4)
+            w.b += bytes(24)
+    w.u32(len(users))
+    for key, u in users.items():
+        (fa, ka) = u[0]
+        w.u32(fa)
+        w.u32(u[1][0] if len(u) > 1 else 0xFFFFFFFF)
+        w.u32(int(f[fa, ka]))
+        w.u32(int(f[fa, (ka + 1) % 3]))
+        w.u16(1 if key in folded else 0)
+        w.u32(0)
+
+    w.u32(len(mesh.textures))
+    for m, tex in enumerate(mesh.textures):
+        w.string(f"material {m + 1}")
+        c = mesh.colors[m] if m < len(mesh.colors) and mesh.colors[m] else (255, 255, 255)
+        r_, g_, b_ = (1.0, 1.0, 1.0) if tex is not None else tuple(x / 255 for x in c[:3])
+        w.f32(r_, g_, b_, 1.0, r_, g_, b_, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, r_, g_, b_)
+        w.u8(tex is not None)
+        if tex is not None:
+            rgb = tex.convert("RGB")
+            z = zlib.compress(rgb.tobytes(), 9)
+            w.u32(rgb.width)
+            w.u32(rgb.height)
+            w.u32(len(z))
+            w.b += z
+
+    w.u8(1)  # the model is unfolded
+    w.f64(float(mesh.scale))
+    w.u8(0)
+    every_lo, every_hi = np.min(list(lo.values()), axis=0), np.max(list(hi.values()), axis=0)
+    w.f64(*every_lo, *(every_hi - every_lo))
+    w.u32(len(ids))
+    faces_of: dict[int, list] = {isl: [] for isl in ids}
+    for i in range(len(f)):
+        faces_of[int(island[i])].append(i)
+    for isl in ids:
+        w.u32(0)
+        w.f64(*lo[isl], *(hi[isl] - lo[isl]))
+        w.string(f"piece {piece[isl] + 1}")
+        lines = []
+        for i in faces_of[isl]:
+            for k in range(3):
+                key = tuple(sorted((int(f[i, k]), int(f[i, (k + 1) % 3]))))
+                other = [(j, kj) for j, kj in users[key] if j != i]
+                if key in folded and other:
+                    if i < other[0][0]:  # a fold is listed once, with both its faces
+                        lines.append(((i, int(f[i, k])), (other[0][0], int(f[other[0][0], other[0][1]]))))
+                else:
+                    lines.append(((i, int(f[i, k])), None))
+        w.u32(len(lines))
+        for first, second in lines:
+            w.u8(0)
+            w.u32(0)
+            w.u8(1)
+            w.u32(first[0])
+            w.u32(first[1])
+            w.u8(second is not None)
+            if second is not None:
+                w.u32(second[0])
+                w.u32(second[1])
+    w.u32(0)  # no text boxes
+    w.u32(0)  # no pictures over the pieces
+    w.u32(0)  # nor under them
+
+    w.b += bytes([1, 0, 0, 1])  # show flaps, no edge numbers, numbers outside, use the materials
+    w.u8(1)
+    w.u32(176)  # folds flatter than 4 degrees are not drawn
+    w.u8(0)
+    for x in (3, 2, 0, 5):  # line styles for mountain, valley and cut; size of the edge numbers
+        w.u32(x)
+    kind = PAGE_TYPE.get((float(page[0]), float(page[1])), 11)
+    w.u32(kind)
+    if kind == 11:
+        w.f64(page[0], page[1])
+    w.u32(0)  # upright
+    w.u32(round(margin))
+    w.u32(round(margin))
+    w.f64(1.0, 1.0, -1.0, -1.0, -1.0, -1.0)
+    w.f64(2.0, 1.0, 0.5, 1.0, -1.0, -1.0)
+    w.u8(1)
+    w.f64(4.0)
+    w.string(author)
+    w.string("")
+    w.u32(0x270F)
+    return bytes(w.b)
 
 
 def _median(values):

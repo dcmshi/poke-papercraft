@@ -72,7 +72,8 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
         n_edges = sum(len(ids) for ids in to_built.values())
         rows.append({
             "step": step_of[p], "piece": p, "triangles": len(idx),
-            "where": where(v3[faces[idx]].reshape(-1, 3).mean(0), lo, hi),
+            "where": (net["piece_part"][p] + ": " if net.get("piece_part") else "")
+            + where(v3[faces[idx]].reshape(-1, 3).mean(0), lo, hi),
             "glue_to": dict(sorted(to_built.items())),
             "self_glue": sorted(glue[p].get(p, [])),
             "plug": bool(built and others and all(q in built for q in others) and n_edges >= 3),

@@ -167,10 +167,10 @@ What a Paperpokes pack holds, and what is written here:
 | A4 and Letter, as separate packs | `--page a4` or `--page letter` |
 | A cover page: name, designers, a photo of the built model | A cover page for nets made from a game's model: name, where the model is from, the model from four sides |
 | Colour running a little past each outline, so a wandering cut shows no white | The same, 1.2 mm (`BLEED_MM`) |
-| The Pepakura file, used as 3D instructions | Not written. `*_viewer.html` shows the built model with its pieces numbered, and `*_instructions.txt` gives the order |
-| Part names on the sheets ("Left Gill", "Head goes here") | Not written: pieces carry their build-step number, and tabs and edges carry matching numbers |
+| The Pepakura file, used as 3D instructions | Written as `<name>.pdo`, which Pepakura Designer opens with the pieces where they are on the pages. `*_viewer.html` and `*_instructions.txt` are written as well |
+| Part names on the sheets ("Left Gill", "Head goes here") | For a game's model joined with `--blender`, each piece carries the name of the body part it is from, guessed from where that part sits (good on models built of separate head, limbs and tail, such as Squirtle; coarse where the game modelled the body in one) |
 | The texture images | Beside the OBJ that `stadium.py` and `xd.py` write |
-| Shiny colours as extra PDFs | Not made |
+| Shiny colours as extra PDFs | `<name>_shiny.pdf` and `_shiny_lineless.pdf` for the 35 species Pokémon XD has a shiny model of. Stadium 2 recolours as it runs, and that is not read |
 
 It also writes building instructions, the way the Paperpokes packs pair their pages with the
 designer's PDO as "3D instructions" and sometimes a short building-suggestions text:

@@ -406,7 +406,9 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
         page = uf.PAGES["a4"]
         front = stadium.cover(stadium.species_name(d), "Pokémon XD" if disc_path else "Pokémon Stadium 2",
                               pv.turnaround([mesh], 500))  # fmt: skip
-        stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False, cover=front)
+        shiny = xd.shiny_textures(disc, names[at] + ".fsys", mesh) if disc_path else None
+        stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False, cover=front,
+                       variants={"shiny": shiny} if shiny else None)  # fmt: skip
         net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
         result = {
             "triangles": joined["triangles as modelled"],
@@ -522,7 +524,18 @@ def rom_block(base: Path, d: str) -> list[str]:
         f"{m['closure gap mm (simulated assembly)']:.2f} mm, hardest closing piece "
         f"{m['build: largest plug (edges)']:.0f} edges, {m['cuts with a loose strip %']:.0f}% of cuts on loose strips. "
         f"Net: <a href='{d}/rom/model.pdf'>model.pdf</a>, <a href='{d}/rom/model_lineless.pdf'>without fold lines</a>, "
-        f"<a href='{d}/rom/model_instructions.txt'>instructions</a></p>",  # fmt: skip
+        + (
+            f"<a href='{d}/rom/model_shiny.pdf'>shiny</a>, "
+            f"<a href='{d}/rom/model_shiny_lineless.pdf'>shiny without fold lines</a>, "
+            if (base / d / "rom" / "model_shiny.pdf").exists()
+            else ""
+        )
+        + (
+            f"<a href='{d}/rom/model.pdo'>Pepakura file</a>, "
+            if (base / d / "rom" / "model.pdo").exists()
+            else ""
+        )
+        + f"<a href='{d}/rom/model_instructions.txt'>instructions</a></p>",
         *against,
     ]
 
