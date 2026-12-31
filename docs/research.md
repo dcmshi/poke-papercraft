@@ -117,9 +117,16 @@ hours); the second fold stood at 73.4% after 50 passes. Position alone gives the
 passing messages across the mesh gives about four points, the largest gain of any learning change
 tried, and it peaks at 100 to 150 passes and then overfits.
 
-Second run, through the script: 300 models, 120 passes. On its first held-out fifth the trees
-shared 70.1% (AUC 0.852) and the graph network 72.9% (AUC 0.877), level from pass 90 on. With
-fewer models to learn from the gain is smaller: about three points.
+Second run, through the script: 300 models, 120 passes, two held-out fifths.
+
+| Held-out fifth | Boosted trees | Graph network |
+|---|---|---|
+| First | 70.1% (AUC 0.852) | 72.9% (AUC 0.877) |
+| Second | 70.8% (AUC 0.865) | 75.3% (AUC 0.897) |
+| Mean | 70.5% (AUC 0.858) | 74.1% (AUC 0.887) |
+
+The score was level from about pass 90 on in both. Across the two runs and three held-out
+fifths the gain is three to four and a half points.
 
 Four points on the ranking would be worth having, but it is not the jump to 90%, and it would
 make the unfolder depend on PyTorch. It has not been built into the unfolder.
