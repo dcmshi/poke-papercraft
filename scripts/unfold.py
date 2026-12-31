@@ -73,6 +73,7 @@ MAX_OUTLINE = (
 BRANCH_PENALTY = 0.7
 MIRROR = True
 SMALL_PIECE = (200.0, 8.0)
+BLEED_MM = 1.2  # how far colour runs past a piece's outline on the page
 MAX_PLUG = 9  # most edges a piece that closes a hole may have to glue (the designers' mean largest is 9)
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
 
@@ -992,6 +993,19 @@ def render(
         t = mesh.uvs[i] * (tex.shape[1], tex.shape[0]) if tex is not None else mesh.uvs[i]
         fill_triangle(imgs[place[isl][2]], to_px(isl, pos[i]), tex, t, mesh.colors[mesh.mats[i]])
 
+    # colour runs a little past every outline, so a cut that wanders shows colour and not white paper
+    inked = [Image.new("L", (w_px, h_px), 0) for _ in range(pages)]
+    for i in range(len(mesh.faces)):
+        isl = int(island[i])
+        ImageDraw.Draw(inked[place[isl][2]]).polygon([tuple(x) for x in to_px(isl, pos[i])], fill=255)
+    for a, ink in zip(imgs, inked, strict=True):
+        done = np.asarray(ink) > 0
+        for _ in range(round(BLEED_MM * k)):
+            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                take = np.roll(done, (dy, dx), (0, 1)) & ~done
+                a[take] = np.roll(a, (dy, dx), (0, 1))[take]
+                done |= take
+
     out = [Image.fromarray(a) for a in imgs]
     draws = [ImageDraw.Draw(im) for im in out]
     font = ImageFont.load_default(size=max(8, round(1.9 * k)))
@@ -1015,7 +1029,7 @@ def render(
         label = str(fl["id"])
         if fl["poly"] is not None:
             q = to_px(isl, fl["poly"])
-            d.polygon([tuple(x) for x in q], fill=(255, 255, 255), outline=(0, 0, 0), width=lw)
+            d.polygon([tuple(x) for x in q], outline=(0, 0, 0), width=lw)  # not filled: the bleed shows on it
             c = q.mean(0)
         else:
             c = to_px(isl, pos[fl["face"]]).mean(0)
@@ -1088,8 +1102,41 @@ def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
     }
 
 
+def cover_page(
+    page, dpi: int, title: str, by: str, picture: Image.Image | None, notes: list[str]
+) -> Image.Image:
+    """A first page as the designers' packs have: what the model is, who made it, and a picture of it built."""
+    k = dpi / 25.4
+    w, h = round(page[0] * k), round(page[1] * k)
+    im = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    plain = str.maketrans("éèêáàíóúñü", "eeeaaiounu")  # the built-in font has no accented letters
+    title, by = title.translate(plain), by.translate(plain)
+    d.text(
+        (w / 2, 32 * k),
+        title,
+        fill=(20, 110, 220),
+        font=ImageFont.load_default(size=round(16 * k)),
+        anchor="mm",
+    )
+    d.text((w / 2, 47 * k), by, fill=(0, 0, 0), font=ImageFont.load_default(size=round(5 * k)), anchor="mm")
+    y = 60 * k
+    if picture is not None:
+        room = (w - 30 * k, h - y - (25 + 8 * len(notes)) * k)
+        scale = min(room[0] / picture.width, room[1] / picture.height)
+        shown = picture.convert("RGB").resize((round(picture.width * scale), round(picture.height * scale)))
+        im.paste(shown, (round((w - shown.width) / 2), round(y)))
+        y += shown.height + 10 * k
+    small = ImageFont.load_default(size=round(3.6 * k))
+    for line in notes:
+        d.text((w / 2, y), line, fill=(60, 60, 60), font=small, anchor="mm")
+        y += 6 * k
+    return im
+
+
 def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, flap, dpi, keep_seams, lines=True,
-        tri_per_piece=TRI_PER_PIECE, **kw):  # fmt: skip
+        tri_per_piece=TRI_PER_PIECE, cover: dict | None = None, **kw):  # fmt: skip
+    """Unfold and write the pages. cover = {"title", "by", "picture"} adds a first page with them."""
     area = (page[0] - 2 * margin - 2 * flap, page[1] - 2 * margin - 2 * flap)
     pos, island, folded, edges = unfold(mesh, area, max_faces, keep_seams, tri_per_piece, **kw)
     flaps = make_flaps(mesh, pos, island, folded, edges, flap)
@@ -1121,18 +1168,27 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
         # building instructions: pieces are numbered in the order to build them
-        piece_page = {n: int(place[isl][2]) for n, isl in enumerate(ids)}
+        first = 1 if cover else 0  # the pieces start after the cover page
+        piece_page = {n: int(place[isl][2]) + first for n, isl in enumerate(ids)}
         net["piece_page"] = piece_page
         steps = instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
         (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
-        imgs = render(mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose)
+        front = []
+        if cover:
+            notes = [f"{stats['pieces']} pieces on {pages} pages. Solid lines are cuts, dashed are mountain folds,",
+                     "dash-dot are valley folds. A tab and the edge it glues to carry the same number.",
+                     f"Build in the order of the circled numbers; {name}_instructions.txt says where each piece goes."]  # fmt: skip
+            front = [cover_page(page, dpi, cover["title"], cover.get("by", ""), cover.get("picture"), notes)]
+        imgs = front + render(
+            mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose
+        )
         buf = io.BytesIO()
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
         (out_dir / f"{name}.pdf").write_bytes(buf.getvalue())
-        imgs[0].save(out_dir / f"{name}_page1.png")
+        imgs[len(front)].save(out_dir / f"{name}_page1.png")
         if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
-            bare = render(
+            bare = front + render(
                 mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose
             )
             buf = io.BytesIO()

@@ -404,7 +404,9 @@ def from_rom(root: Path, dex: list[int], rom_path: Path | None, blender: str, po
         mesh.scale = ROM_HEIGHT_MM / float(np.ptp(mesh.verts[:, 1]))
         pv.turnaround([mesh]).save(folder / "rom" / "sheet.png")
         page = uf.PAGES["a4"]
-        stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False)
+        front = stadium.cover(stadium.species_name(d), "Pokémon XD" if disc_path else "Pokémon Stadium 2",
+                              pv.turnaround([mesh], 500))  # fmt: skip
+        stats = uf.run(mesh, folder / "rom", "model", page, 10.0, uf.MAX_FACES, 5.0, 150, False, cover=front)
         net = uf.unfold(mesh, (page[0] - 30, page[1] - 30), uf.MAX_FACES, False)
         result = {
             "triangles": joined["triangles as modelled"],

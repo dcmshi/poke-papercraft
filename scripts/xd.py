@@ -808,6 +808,7 @@ def main():
         "--unfold", action="store_true", help="also unfold each model (PDF, instructions, viewer)"
     )
     ap.add_argument("--blender", help="Blender, to join the model's parts into one surface first")
+    ap.add_argument("--page", choices=uf.PAGES, default="a4", help="paper size for the net")
     ap.add_argument(
         "--height-mm",
         type=float,
@@ -846,8 +847,21 @@ def main():
                 mesh, info = join_parts.join(mesh, a.blender, height_mm=a.height_mm)
                 print("    joined:", info)
             mesh.scale = a.height_mm / float(np.ptp(mesh.verts[:, 1]))
+            title = (
+                name[:-5].removeprefix("pkx_").replace("_", " ").title()
+            )  # the archive's own name: XD numbers differ
+            front = stadium.cover(title, "Pokémon XD", project_view.turnaround([mesh], 500))
             stats = uf.run(
-                mesh, a.out_dir / label, label, uf.PAGES["a4"], 10.0, uf.MAX_FACES, 5.0, 200, False
+                mesh,
+                a.out_dir / label,
+                label,
+                uf.PAGES[a.page],
+                10.0,
+                uf.MAX_FACES,
+                5.0,
+                200,
+                False,
+                cover=front,
             )
             print("   ", {k: stats[k] for k in ("pieces", "pages", "tabs", "loose_tabs", "closure_gap_mm")})
 

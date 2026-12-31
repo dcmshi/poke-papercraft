@@ -40,6 +40,7 @@ team-hippodrome/pokestadiumgs and the importer's notes.
 
 import argparse
 import io
+import json
 import math
 import struct
 import sys
@@ -729,6 +730,21 @@ def write_obj(mesh: uf.Mesh, out_dir: Path, name: str):
     (out_dir / f"{name}.mtl").write_text("\n".join(mtl) + "\n", "utf-8")
 
 
+def species_name(dex: int) -> str:
+    """The species' name from the archive catalogue, where this folder has one; else its number."""
+    catalog = Path(__file__).resolve().parent.parent / "data" / "catalog.json"
+    if catalog.exists():
+        for row in json.loads(catalog.read_text("utf-8")).get("species", []):
+            if row.get("dex") == dex:
+                return row["name"]
+    return f"#{dex:03d}"
+
+
+def cover(title: str, game: str, picture) -> dict:
+    """What goes on the first page of a net made from a game's model."""
+    return {"title": title, "by": f"The model from {game}, unfolded by poke-papercraft", "picture": picture}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("rom", type=Path)
@@ -737,6 +753,7 @@ def main():
     ap.add_argument(
         "--unfold", action="store_true", help="also unfold each model (PDF, instructions, viewer)"
     )
+    ap.add_argument("--page", choices=uf.PAGES, default="a4", help="paper size for the net")
     ap.add_argument(
         "--height-mm",
         type=float,
@@ -771,7 +788,9 @@ def main():
               f"{sum(t is not None for t in mesh.textures)} textures")  # fmt: skip
         if a.unfold:
             mesh.scale = a.height_mm / float(np.ptp(mesh.verts[:, 1]))
-            stats = uf.run(mesh, a.out_dir / name, name, uf.PAGES["a4"], 10.0, uf.MAX_FACES, 5.0, 200, False)
+            front = cover(species_name(d), "Pokémon Stadium 2", project_view.turnaround([mesh], 500))
+            stats = uf.run(mesh, a.out_dir / name, name, uf.PAGES[a.page], 10.0, uf.MAX_FACES, 5.0, 200, False,
+                           cover=front)  # fmt: skip
             print("   ", {k: stats[k] for k in ("pieces", "pages", "tabs", "loose_tabs", "closure_gap_mm")})
 
 

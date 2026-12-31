@@ -618,3 +618,22 @@ def test_pieces_are_packed_turned_where_that_fits_and_never_overlap():
     for i, (lo, hi) in enumerate(boxes):
         for lo2, hi2 in boxes[i + 1 :]:
             assert (hi <= lo2 + 1e-6).any() or (hi2 <= lo + 1e-6).any()
+
+
+def test_both_kinds_of_page_are_written_and_a_cover_comes_first(tmp_path):
+    import json
+
+    import unfold as uf
+
+    mesh = _cube()
+    args = (mesh, tmp_path, "cube", (210.0, 297.0), 10.0, 4, 5.0, 40, False)
+    kw = {"tri_per_piece": 4.0, "weights": uf.HAND_WEIGHTS}
+    uf.run(*args, **kw)
+    lined, bare = (tmp_path / "cube.pdf").read_bytes(), (tmp_path / "cube_lineless.pdf").read_bytes()
+    assert lined[:4] == bare[:4] == b"%PDF" and lined != bare  # the same pages, with and without fold lines
+    plain = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))["piece_page"]
+    uf.run(*args, cover={"title": "Cube", "by": "a test"}, **kw)
+    covered = json.loads((tmp_path / "cube_unfold.json").read_text("utf-8"))["piece_page"]
+    assert {k: v + 1 for k, v in plain.items()} == covered  # every piece is a page later
+    assert len((tmp_path / "cube.pdf").read_bytes()) > len(lined)
+    assert uf.cover_page((210.0, 297.0), 40, "Pokémon", "", None, []).size == (331, 468)

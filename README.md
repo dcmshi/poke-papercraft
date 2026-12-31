@@ -159,6 +159,19 @@ and the edge it glues to carry the same number. `model_lowpoly_lineless.pdf` is 
 the fold lines, for a cleaner model once you know where the folds go (the Paperpokes packs give both
 kinds); `--lineless` writes only that one.
 
+What a Paperpokes pack holds, and what is written here:
+
+| In their packs | Here |
+|---|---|
+| Pages with fold lines and without, as two PDFs | The same two PDFs |
+| A4 and Letter, as separate packs | `--page a4` or `--page letter` |
+| A cover page: name, designers, a photo of the built model | A cover page for nets made from a game's model: name, where the model is from, the model from four sides |
+| Colour running a little past each outline, so a wandering cut shows no white | The same, 1.2 mm (`BLEED_MM`) |
+| The Pepakura file, used as 3D instructions | Not written. `*_viewer.html` shows the built model with its pieces numbered, and `*_instructions.txt` gives the order |
+| Part names on the sheets ("Left Gill", "Head goes here") | Not written: pieces carry their build-step number, and tabs and edges carry matching numbers |
+| The texture images | Beside the OBJ that `stadium.py` and `xd.py` write |
+| Shiny colours as extra PDFs | Not made |
+
 It also writes building instructions, the way the Paperpokes packs pair their pages with the
 designer's PDO as "3D instructions" and sometimes a short building-suggestions text:
 
