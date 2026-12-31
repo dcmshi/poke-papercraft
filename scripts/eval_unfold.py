@@ -28,10 +28,11 @@ def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
     a, b, c = pos[:, 0], pos[:, 1], pos[:, 2]
     area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]))
     sizes, fills, elong, pure = [], [], [], []
+    colour = mesh.mats if mesh.colour is None else mesh.colour
     for isl in np.unique(island):
         idx = np.nonzero(island == isl)[0]
         sizes.append(len(idx))
-        pure.append(len(set(mesh.mats[idx].tolist())) == 1)
+        pure.append(len(set(colour[idx].tolist())) == 1)
         if len(idx) >= 4:
             w, h, _ = uf.min_box(pos[idx].reshape(-1, 2))
             fills.append(area[idx].sum() / max(w * h, 1e-9))

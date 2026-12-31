@@ -51,12 +51,15 @@ ANGLE_FEATURES = [0, 1, 3]  # columns of FEATURES that carry the fold angle
 # neighbourhood measurements they cost six points of the cuts shared with the designers, so off.
 ANGLE_SCALE = 1.0
 SHORT_EDGE_MM = 5.0  # edges shorter than this are hard to glue
-# See unfold(). Tuned on 40 archive models against no penalty: slits fall from 35% of cuts to 25%
-# (the designers leave 31%) and cuts on short edges from 5.9% to 5.4% (designers 5.0%), with the
-# same share of cuts shared with the designers. The price: the hardest closing piece has 12 edges
-# to close, up from 9. Fewer scraps are left to merge away, hence 14 triangles a piece, not 12.
+# See unfold(). The short-edge penalty takes cuts on short edges from 5.9% to 5.4% (designers 5.0%).
+# The slit penalty is kept light: at 0.2 slits fell to 26% of cuts where the designers leave 34%,
+# and the pieces that close a hole got harder (largest 12 edges against their 10). At 0.05, on 60
+# archive models, slits are 34% and the largest closing piece 11 edges, with the same share of cuts
+# shared with the designers. A model cut up where its parts met (Mesh.source) unfolds to larger
+# pieces than the designers make for the same species, so its pieces are aimed smaller.
 SHORT_PENALTY = 2.0
-SLIT_PENALTY = 0.2
+SLIT_PENALTY = 0.05
+CUT_UP_PIECES = (0.8, 0.7)  # for such a model: triangles a piece and largest piece, as shares of the usual
 TRI_PER_PIECE = 14.0
 MIN_TAB_MM = 1.0  # a tab lower than this is not worth cutting out
 MAX_FACES = 40  # most triangles in one piece (the designers' 95th percentile is 36)
@@ -73,6 +76,7 @@ class Mesh:
     designer_fold: set = field(default_factory=set)  # edges (v1, v2) the designer kept as folds
     scale: float = 1.0  # mesh units -> mm
     source: np.ndarray | None = None  # (m,) the triangle each was cut from, where a model was cut up
+    colour: np.ndarray | None = None  # (m,) which colour each face mostly is, where that is not its material
 
 
 def mesh_from_pdo(model) -> Mesh:
@@ -242,6 +246,7 @@ def edge_features(mesh: Mesh, edges: list) -> np.ndarray:
         np.add.at(valence, f[:, k], 1)
     elen = np.stack([np.linalg.norm(v[f[:, (k + 1) % 3]] - v[f[:, k]], axis=1) for k in range(3)], 1)
     mean_len = np.mean([e.length for e in edges])
+    colour = mesh.mats if mesh.colour is None else mesh.colour
     rows = []
     for e in edges:
         a, b = v[e.key[0]], v[e.key[1]]
@@ -251,7 +256,7 @@ def edge_features(mesh: Mesh, edges: list) -> np.ndarray:
         rows.append([
             t, t * t, valley, valley * t,
             math.log(min(max(e.length / mean_len, 0.05), 20.0)),
-            float(mesh.mats[e.f] != mesh.mats[e.g]),
+            float(colour[e.f] != colour[e.g]),
             1.0 - abs(d[1]) / max(e.length, 1e-12),
             float(abs(a[0] - mid_x) < 0.01 * size and abs(b[0] - mid_x) < 0.01 * size),
             (abs(deficit[e.key[0]]) + abs(deficit[e.key[1]])) / (2 * math.pi),
@@ -343,6 +348,41 @@ def seam_scores(model: dict, feats: np.ndarray, angle_scale: float | None = None
     return base - (1.0 - scale) * angle_term
 
 
+def colour_groups(mesh: Mesh, apart: float = 48.0) -> np.ndarray:
+    """Which colour each face mostly is, as a group number, read from its texture.
+
+    A game model has a texture per body part, so two materials can be one colour and one material
+    two. Each face's colour is sampled at seven points; a face joins the first group within `apart`
+    (distance in RGB) of its colour, larger faces choosing first.
+    """
+    spots = np.array([[1, 1, 1], [4, 1, 1], [1, 4, 1], [1, 1, 4], [3, 3, 0], [3, 0, 3], [0, 3, 3]], float)
+    spots /= spots.sum(1, keepdims=True)
+    rgb = np.zeros((len(mesh.faces), 3))
+    for m in np.unique(mesh.mats):
+        sel = mesh.mats == m
+        tex = mesh.textures[m] if m < len(mesh.textures) else None
+        if tex is None:
+            rgb[sel] = mesh.colors[m][:3] if m < len(mesh.colors) and mesh.colors[m] else (200, 200, 200)
+            continue
+        a = np.asarray(tex.convert("RGB") if isinstance(tex, Image.Image) else tex)[..., :3].astype(float)
+        uv = np.einsum("sk,fkc->fsc", spots, mesh.uvs[sel])
+        got = a[np.mod((uv[..., 1] * a.shape[0]).astype(int), a.shape[0]),
+                np.mod((uv[..., 0] * a.shape[1]).astype(int), a.shape[1])]  # fmt: skip
+        rgb[sel] = np.median(got, axis=1)
+    v = mesh.verts[mesh.faces]
+    size = np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1)
+    centres: list[np.ndarray] = []
+    out = np.zeros(len(mesh.faces), int)
+    for i in np.argsort(-size):
+        near = [float(np.linalg.norm(c - rgb[i])) for c in centres]
+        if near and min(near) < apart:
+            out[i] = int(np.argmin(near))
+        else:
+            out[i] = len(centres)
+            centres.append(rgb[i])
+    return out
+
+
 def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: float = TRI_PER_PIECE, min_faces: int = 3,
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
            short_penalty: float | None = None, slit_penalty: float | None = None):  # fmt: skip
@@ -360,6 +400,8 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     as if its edge scored slit_penalty * n higher).
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
+    if mesh.colour is None and not keep_seams and any(t is not None for t in mesh.textures):
+        mesh.colour = colour_groups(mesh)
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     ab = np.maximum(np.linalg.norm(b - a, axis=1), 1e-9)
     x = np.einsum("ij,ij->i", c - a, b - a) / ab
@@ -458,7 +500,10 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
             if mesh.source[e.f] == mesh.source[e.g]:
                 join(e, 10**9)
         whole = len(f) / len(np.unique(mesh.source))  # and sizes are counted in triangles as they were
-        tri_per_piece, max_faces = tri_per_piece * whole, round(max_faces * whole)
+        tri_per_piece, max_faces = (
+            tri_per_piece * whole * CUT_UP_PIECES[0],
+            round(max_faces * whole * CUT_UP_PIECES[1]),
+        )
     target = 1 if keep_seams else max(1, round(len(f) / tri_per_piece))
     if keep_seams or not slit_penalty:
         for e in order:

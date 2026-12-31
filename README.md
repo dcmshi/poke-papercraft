@@ -197,8 +197,10 @@ curvature, colour boundary and so on) and 18 of what surrounds it (the folds mee
 whether a crease carries straight on, the other edges of its two faces, where its angle ranks in
 the mesh). Fitting needs scikit-learn; unfolding does not.
 
-Two things a builder dislikes are then steered away from: cutting an edge under 5 mm, and leaving
-slits inside a piece (`SHORT_PENALTY`, `SLIT_PENALTY` in `unfold.py`).
+Two things a builder dislikes are then steered away from: cutting an edge under 5 mm, and (lightly,
+to the designers' own rate) leaving slits inside a piece (`SHORT_PENALTY`, `SLIT_PENALTY` in
+`unfold.py`). On a textured model the colour boundary is read from the texture, face by face, not
+from which material a face has.
 
     uv run --group fit python -I scripts/fit_seam_model.py .   # 5-fold cross-validation over all models, then the final fit
     uv run python -I scripts/eval_unfold.py . --n 60  # designer's net vs automatic net of the same mesh
@@ -215,10 +217,15 @@ the designer also made (36% would be chance). How that was reached, same folds t
 | Boosted trees, 14 measurements | 0.86 | 68% |
 | Boosted trees, 32 measurements, with the penalties | 0.88 | 70% |
 
-On 60 archive models the automatic nets match the designers' medians for piece count, piece size
-and compactness, and leave fewer slits (26% of cuts against 34%). They still cut sharp folds more
-often (72% of edges folded over 60 degrees against 63%) and flat ones less (15% against 19%), and
-their hardest closing piece has 12 edges to close where the designers' has 10.
+On 60 archive models the automatic nets match the designers' medians for piece size, compactness
+and slits (34% of cuts each), with slightly fewer pieces (40.5 against 44). They still cut sharp
+folds more often (71% of edges folded over 60 degrees against 63%) and flat ones less (15% against
+19%); their hardest closing piece has 11 edges to close where the designers' has 10, and the most
+edges glued in one step is 32 against 26.
+
+On the games' own models (below), eight species measured against the designers' models of the same
+species: 46 pieces against 53, largest piece 34 triangles against 34, hardest closing piece 12 edges
+against 10, most edges glued in one step 31 against 24.
 
 Two unfoldings of one mesh can both be good, so the cuts that differ are not an error count.
 Whether a net can be built is checked separately, by folding it up: the automatic nets close as
