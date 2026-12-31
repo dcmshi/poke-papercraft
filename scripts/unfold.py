@@ -458,7 +458,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
            max_outline: int | None = None, max_plug: int | None = None, branch_penalty: float | None = None,
            mirror: bool | None = None, small: tuple | None = None, part_penalty: float | None = None,
            mirror_wait: float | None = None, valley_bias: float = 0.0,
-           fold_model: dict | None = None):  # fmt: skip
+           fold_model: dict | None = None, graph_model: list | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
@@ -482,6 +482,8 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     is never made, so the halves are folded alike or not at all). valley_bias is taken off the
     score of a valley fold, in full from 30 degrees. fold_model is a second seam model that says,
     once the ranking has chosen two pieces to join, which of the edges between them is folded.
+    graph_model is a list of graph networks (graph_rank.read()) whose mean score ranks the edges
+    in place of the seam model's; graph_rank.STEERS is the steering measured with it.
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
     if mesh.colour is None and not keep_seams and any(t is not None for t in mesh.textures):
@@ -502,9 +504,14 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
         model = json.loads(SEAM_MODEL.read_text("utf-8"))
         if len(model["mean"]) != len(FEATURES):  # fitted to another set of measurements: refit it
             model = None
+    given = None
+    if graph_model and edges and not keep_seams:  # research, off unless asked for (docs/research.md)
+        import graph_rank  # here, as it imports this file
+
+        given, model = graph_rank.graph_scores(graph_model, mesh, edges), {"graph": True}
     if model and edges:
-        feats = edge_features(mesh, edges)
-        score = dict(zip((id(e) for e in edges), seam_scores(model, feats, angle_scale), strict=True))
+        got = given if given is not None else seam_scores(model, edge_features(mesh, edges), angle_scale)
+        score = dict(zip((id(e) for e in edges), got, strict=True))
 
         def rank(e: Edge):
             return score[id(e)]
@@ -2249,6 +2256,8 @@ def main():
     ap.add_argument("--dpi", type=int, default=200, help="dots an inch of the page pictures")
     ap.add_argument("--raster", action="store_true",
                     help="write each PDF page as one picture, not as vector lines and text")  # fmt: skip
+    ap.add_argument("--graph-model", help="research: rank the edges by these graph networks (scripts/graph_rank.py), "
+                    "NAME_fold*.npz files separated by commas or a folder of them")  # fmt: skip
     ap.add_argument("--texture", type=Path, help="texture image for an OBJ")
     ap.add_argument("--keep-seams", action="store_true", help="PDO only: keep the designer's cuts")
     ap.add_argument("--lineless", action="store_true", help="write only the pages without fold lines")
@@ -2259,9 +2268,16 @@ def main():
         mesh = mesh_from_obj(a.model, a.texture)
     if a.height_mm or mesh.scale == 1.0:
         mesh.scale = (a.height_mm or 150.0) / float(np.ptp(mesh.verts[:, 1]))
+    nets, steers = None, {}
+    if a.graph_model:
+        import graph_rank
+
+        nets, steers = graph_rank.read(a.graph_model), graph_rank.STEERS
     stats = run(mesh, a.out_dir, a.model.stem, PAGES[a.page], a.margin, a.max_faces, a.flap, a.dpi,
                 a.keep_seams, not a.lineless, a.tri_per_piece, hide_fold_deg=a.hide_fold_deg,
-                raster=a.raster, part_penalty=a.part_penalty)  # fmt: skip
+                raster=a.raster, part_penalty=a.part_penalty, graph_model=nets,
+                slit_penalty=steers.get("slit_penalty"), branch_penalty=steers.get("branch_penalty"),
+                valley_bias=steers.get("valley_bias", 0.0))  # fmt: skip
     for k, v in stats.items():
         if k != "build_warnings":
             print(f"{k:>30}: {v}")

@@ -22,7 +22,7 @@ What a run leaves under ROOT/out/research/ (NAME is --name):
                         every scoring pass, so a run that is stopped loses nothing
                         (scripts/eval_pieces.py --nets scores=FILE unfolds with them)
     NAME_scores_last.pkl  the same at the latest pass, whether or not it was the best
-    NAME_fold{k}.npz    fold k's network at its best pass, as plain arrays: graph_scores() below
+    NAME_fold{k}.npz    fold k's network at its best pass, as plain arrays: graph_rank.py
                         runs it with numpy alone
     NAME_state.pt       where the run is, written at every scoring pass: started again with the
                         same arguments, the run goes on from there (--fresh starts over)
@@ -38,7 +38,6 @@ and keeps their scores in NAME_scores_trees.pkl.
 """
 
 import argparse
-import collections
 import importlib
 import io
 import json
@@ -56,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_unfold as ev  # noqa: E402
 import fit_seam_model as fs  # noqa: E402
 import unfold as uf  # noqa: E402
+from graph_rank import inputs  # noqa: E402
 
 LOG = None
 
@@ -67,37 +67,6 @@ def say(*parts):
     if LOG is not None:
         with LOG.open("a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
-
-
-# ------------------------------------------------------------------ a mesh as the network sees it
-
-
-def inputs(mesh: uf.Mesh, edges: list) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(measurements per edge, pairs of edges sharing a face, pairs sharing a corner) of one mesh.
-
-    The measurements are unfold.edge_features() and seven of where the edge is: how far from the
-    middle (x), how high, how far along, its direction and its length, all as shares of the
-    model's size. A pair (i, j) says edge i hears from edge j.
-    """
-    v = mesh.verts
-    lo, size = v.min(0), float(np.ptp(v, axis=0).max())
-    mid = (lo[0] + v[:, 0].max()) / 2
-    where = []
-    at, of = collections.defaultdict(list), collections.defaultdict(list)
-    for i, e in enumerate(edges):
-        a, b = v[e.key[0]], v[e.key[1]]
-        c = (a + b) / 2
-        where.append([abs(c[0] - mid) / size, (c[1] - lo[1]) / size, (c[2] - lo[2]) / size,
-                      *(np.abs(b - a) / max(e.length, 1e-12)), e.length / size])  # fmt: skip
-        at[e.key[0]].append(i)
-        at[e.key[1]].append(i)
-        of[e.f].append(i)
-        of[e.g].append(i)
-    return (
-        np.hstack([uf.edge_features(mesh, edges), np.array(where)]).astype(np.float32),
-        np.array([(i, j) for g in of.values() for i in g for j in g if i != j], np.int64).T,
-        np.array([(i, j) for g in at.values() for i in g for j in g if i != j], np.int64).T,
-    )
 
 
 def read_meshes(root: Path, most: int, seed: int = 5) -> list[dict]:
@@ -133,48 +102,6 @@ def read_meshes(root: Path, most: int, seed: int = 5) -> list[dict]:
         if len(data) % 50 == 0:
             say(f"read {len(data)} of {len(rows)} meshes")
     return data
-
-
-# ------------------------------------------------------------------ the fitted network, run with numpy alone
-
-
-def averaged(h: np.ndarray, pairs: np.ndarray) -> np.ndarray:
-    """For each edge, the mean of h over the edges it hears from (zero where it hears from none)."""
-    out = np.zeros_like(h)
-    if pairs.size:
-        order = np.argsort(pairs[0], kind="stable")
-        rows, start, count = np.unique(pairs[0][order], return_index=True, return_counts=True)
-        out[rows] = np.add.reduceat(h[pairs[1][order]], start) / count[:, None]
-    return out
-
-
-def forward(w: dict, x: np.ndarray, by_face: np.ndarray, by_corner: np.ndarray) -> np.ndarray:
-    """The network's score for every edge of one mesh (higher = cut), from a NAME_fold{k}.npz as a dict."""
-
-    def lin(name, h):
-        return h @ w[f"{name}.weight"].T + w[f"{name}.bias"]
-
-    h = lin("inp.2", np.maximum(lin("inp.0", (x - w["mean"]) / w["std"]), 0))
-    r = 0
-    while f"mix.{r}.0.weight" in w:
-        z = np.hstack([h, averaged(h, by_face), averaged(h, by_corner)])
-        h = h + lin(f"mix.{r}.3", np.maximum(lin(f"mix.{r}.0", z), 0))
-        h = (h - h.mean(1, keepdims=True)) / np.sqrt(h.var(1, keepdims=True) + 1e-5)
-        h = h * w[f"norm.{r}.weight"] + w[f"norm.{r}.bias"]
-        r += 1
-    return lin("out.2", np.maximum(lin("out.0", h), 0))[:, 0]
-
-
-def read_weights(path: Path) -> dict:
-    with np.load(path) as z:
-        return {k: z[k] for k in z.files}
-
-
-def graph_scores(weights: list[dict], mesh: uf.Mesh, edges: list) -> np.ndarray:
-    """Score per edge of any mesh, the mean over the given networks: unfold(seam_model={"given": scores})
-    ranks by it once eval_pieces.rank_by_given_scores() has been called."""
-    x, by_face, by_corner = inputs(mesh, edges)
-    return np.mean([forward(w, x, by_face, by_corner) for w in weights], axis=0).astype(float)
 
 
 # ------------------------------------------------------------------ fitting

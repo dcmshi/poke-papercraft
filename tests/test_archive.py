@@ -2540,3 +2540,39 @@ def test_a_label_in_the_pepakura_file_is_typed_in_a_colour_that_shows_on_its_pie
         (70, 70, 150), [{"page": 0, "at": (page[0] - 20.0, page[1] - 20.0), "lines": ["Head goes here"]}]
     )
     assert off[-1] == pdo.TEXT_COLOUR and off[:-1] == dark
+
+
+def test_a_graph_network_ranks_the_edges_and_the_net_still_closes(tmp_path):
+    import numpy as np
+
+    import assemble
+    import graph_rank
+    import unfold as uf
+
+    rng = np.random.default_rng(3)
+    n, wide = len(uf.FEATURES) + 7, 6
+    w: dict[str, np.ndarray] = {"mean": np.zeros(n), "std": np.ones(n)}
+    for name, (rows, cols) in {
+        "inp.0": (wide, n), "inp.2": (wide, wide), "mix.0.0": (wide, 3 * wide), "mix.0.3": (wide, wide),
+        "out.0": (wide, wide), "out.2": (1, wide),
+    }.items():  # fmt: skip
+        w[f"{name}.weight"], w[f"{name}.bias"] = rng.normal(size=(rows, cols)), rng.normal(size=rows)
+    w["norm.0.weight"], w["norm.0.bias"] = np.ones(wide), np.zeros(wide)
+    np.savez(tmp_path / "net_fold0.npz", allow_pickle=False, **w)
+    nets = graph_rank.read(str(tmp_path))
+    assert len(nets) == 1 and set(nets[0]) == set(w)
+
+    mesh = _cube()
+    edges, _ = uf.find_edges(mesh)
+    scores = graph_rank.graph_scores(nets, mesh, edges)
+    assert scores.shape == (18,) and np.isfinite(scores).all() and np.ptp(scores) > 0
+
+    steer = graph_rank.STEERS
+    pos, island, folded, edges = uf.unfold(
+        mesh, (190, 277), 40, False, graph_model=nets, slit_penalty=steer["slit_penalty"],
+        valley_bias=steer["valley_bias"], branch_penalty=steer["branch_penalty"],
+    )  # fmt: skip
+    sim = assemble.simulate(uf.net_dict(mesh, pos, island, folded, edges))
+    assert sim["closure gap max mm"] < 1e-2
+    with pytest.raises(FileNotFoundError):
+        graph_rank.read(str(tmp_path / "none"))

@@ -53,8 +53,10 @@ eighteen game nets in `out/batch` are built on the current code, and their 36 Pe
 
 ## Training and research to do next
 
-- **The graph network on pieces**: the full five-fold run and its test on game models is the
-  open experiment (see research.md for the result once recorded).
+- **The graph network on pieces** is run (section 14): better on archive meshes, no gain on game
+  models, so it is in as `--graph-model` and off. Left: the last fold stopped at pass 80 of 100
+  (the same command goes on from `out/research/graph_full_state.pt`, about 4 minutes, and the
+  measurements would then need running again), and `eval_unfold.py` on two seeds for that path.
 - **A ranking gain that shows on game models.** The piece-aimed trees helped archive meshes only
   (section 12). Game models have no designer truth to tune on.
 - **Part names**: rules generalise poorly to unusual body plans and more classes could not be

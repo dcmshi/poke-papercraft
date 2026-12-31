@@ -733,6 +733,56 @@ recurring corrected machine-check errors on one core of its i9-13900KF, none at 
 crash. Cause unproven. The batch and the server's builds now run with faulthandler, and the
 server puts a net back as it was when a build is cancelled or fails.
 
+## 14. The graph network on pieces, all five folds
+
+Section 10 tried the whole-mesh network on pieces with two folds of 300 models. This is the full
+run: fitted to "this edge lies between two of the designer's pieces" on the five hash folds
+(`eval_unfold.fold_of`), 100 passes a fold, with a tenth of each fold's training models set aside
+to choose the pass (kept: 90, 95, 85, 100, and 80 for the last fold, which was stopped short when
+another program took the machine's memory and was still gaining about 0.001 AUC every five
+passes). A pass takes 10.7 s on CPU and about 2 GB, with the training meshes held as four graphs
+whose gradients are summed. Validation AUC is 0.883 to 0.894.
+
+**Archive, all 777 meshes held out, at the current model's number of pieces** (`@pieces=current`
+remakes a net with other `tri_per_piece` until the counts match). Differences are paired, with
+their standard error.
+
+| | Designers | Current | Graph, current steering | Graph, slit 0.1, valley bias 2.5, no branch penalty |
+|---|---|---|---|---|
+| Adjusted Rand | | 0.58 | 0.63 | 0.61 |
+| Matched overlap | | 0.54 | 0.59 | 0.59 |
+| Cuts shared | | 70.8% | −0.04 ± 0.21 | −0.83 ± 0.21 |
+| Plugs | 7.05 | 7.18 | −0.42 ± 0.07 | −0.66 ± 0.07 |
+| Largest plug (edges) | 10.5 | 9.34 | −1.00 ± 0.10 | −0.61 ± 0.10 |
+| Most edges glued in one step | 27.9 | 24.7 | −0.82 ± 0.09 | −0.41 ± 0.09 |
+| Mirror edges cut alike | 98.0% | 99.23% | −0.12 ± 0.07 | −0.14 ± 0.07 |
+| Slits | 35.9% | 34.8% | 39.0% | 35.9% |
+| Valleys to ridges cut | 1.79 | 1.79 | 2.27 | 1.77 |
+| Branching | 6.17% | 5.92% | 4.29% | 6.04% |
+| Small pieces | 24.3% | 24.9% | −2.55 ± 0.28 | −3.28 ± 0.27 |
+
+With the steering as it stands the network's nets are easier to build but drift from the
+designers on slits, valleys and branching. The three steers in the last column were set on the
+200 development meshes of section 12 to bring those back; on the other 577 the gains hold (plugs
+−0.60 ± 0.08, largest plug −0.56 ± 0.12, gluing −0.44 ± 0.10; slits 36.3% against the designers'
+36.5%, valleys to ridges 1.76 against 1.78). Without matching the piece count the network makes
+1.5 to 1.7 more pieces a model with nearly the same differences, so the gain is not bought with
+pieces. Flat edges cut rise to about 21% (designers 17.9%, current 15.0%).
+
+**Game models** (27 joined meshes, the five networks averaged, none having seen one), same
+setting, same piece count: plugs −0.07 ± 0.37, largest plug −0.04 ± 0.39, most edges glued in one
+step −0.15 ± 0.40, mirror +0.13 ± 0.22, pieces within one body part −0.4 ± 0.65, cuts on edges
+under 10 mm +0.9 ± 0.5. Nothing moves beyond noise, as with the piece-aimed trees of section 12;
+with 27 models a gain of the archive's size (0.6 of a plug) would not show clearly either way.
+One network in place of five costs 1.9 points of pieces within one body part.
+
+**So it is available and off.** The network is 395,000 weights (1.6 MB a fold) and
+`scripts/graph_rank.py` runs it with numpy alone, matching PyTorch to 5e-7, in about 0.1 s a mesh
+(a whole `unfold()` with five networks takes under half a second). `unfold(graph_model=...)` and
+`unfold.py --graph-model FILES` rank by it with the steering above; the default is unchanged.
+The weights are fitted to the designers' nets and stay under `out/research/`. Not done: the last
+fold's remaining 20 passes, and `eval_unfold.py` on two seeds for the new path.
+
 ## What this adds up to
 
 - 90% of cuts shared is out of reach for any method that ranks edges: the ranking is the limit,
@@ -748,6 +798,8 @@ server puts a net back as it was when a build is cancelled or fails.
   designers (37% against 30%).
 - Pieces can be measured directly: the unfolder is at 0.6 on a scale where random is 0.4 and the
   designer 1, and aiming the learning at pieces moves that by 0.02 (trees) to 0.04 (graph network).
+  On archive meshes the graph network also saves about half a plug a model; on game models
+  neither shows a gain, so neither is the default (sections 12 and 14).
 - Next (see TODO.md): fold-over pieces for thin sheets, the piece-aimed ranking with symmetry
   retuned, and a net built on paper, since every measure here comes from a simulation.
 
@@ -758,6 +810,7 @@ server puts a net back as it was when a build is cancelled or fails.
     uv run --group fit python -I scripts/fit_seam_model.py .          # cross-validated ranking scores
     uv run --group graph python -I scripts/fit_graph_model.py . --models 300 --folds 2 --epochs 120   # section 4
     uv run python -I scripts/eval_pieces.py . --n 60 --seed 7 --nets current,hand,flat,random      # section 10
+    uv run --group graph python -I scripts/fit_graph_model.py . --folds 5 --epochs 100 --every 5 --patience 30 --target pieces --name graph_full --threads 8 --blocks 4   # section 14, about 85 minutes
     uv run python -I scripts/eval_pieces.py . --within pepakura --nets current,random,pepakura
     uv run --group fit python -I scripts/fit_seam_model.py . --nets 0 --out out/research/seam_model_cuts.json
     uv run --group fit python -I scripts/fit_seam_model.py . --nets 0 --target pieces --out out/research/seam_model_pieces2.json

@@ -56,7 +56,7 @@ is what is left.
 | `scripts/pose_viewer.py` | A page that plays a model's animations, to pick a pose |
 | `scripts/batch_generate.py` | Many species at once and `out/batch/report.html` |
 | `scripts/project_view.py`, `blender_lowpoly.py`, `comfy/` | The generated-from-artwork route (on hold) |
-| `scripts/fit_graph_model.py` | Research: a whole-mesh model of the designers' cuts |
+| `scripts/fit_graph_model.py`, `graph_rank.py` | Research: a whole-mesh model of the designers' cuts, and its ranking run with numpy (`unfold.py --graph-model`, off by default; weights under `out/research/`) |
 | `scripts/eval_pieces.py` | Nets compared with the designers' as groupings of faces; scores candidate seam models held out |
 | `scripts/part_names.py`, `part_namer.json` | The designers' typed part labels, and the part-namer fitted from them |
 | `scripts/serve.py`, `scripts/web/` | Local web page: coverage, species pages, live logs (tests in `tests/test_serve.py`) |
