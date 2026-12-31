@@ -46,7 +46,7 @@ is what is left.
 | File | What it does |
 |---|---|
 | `scripts/unfold.py` | The unfolder: ranks edges, grows pieces, tabs, page layout, pages, `run()` writes everything |
-| `scripts/seam_model.json`, `fit_seam_model.py` | The fitted edge ranking and how it is fitted |
+| `scripts/seam_model.json`, `seam_model_folds.json.gz`, `fit_seam_model.py` | The fitted edge ranking, the five fold models that score it held out, and how they are fitted |
 | `scripts/assemble.py`, `instructions.py`, `viewer.py` | Simulated build and build order; the instructions; the 3D viewer page |
 | `scripts/eval_unfold.py` | Net measures, the designers' rules as measures, automatic against designer |
 | `scripts/pdo.py` | Reads and writes Pepakura files |

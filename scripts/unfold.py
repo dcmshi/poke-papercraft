@@ -72,6 +72,12 @@ MAX_OUTLINE = (
 # (under this many mm2, or this many mm across) is joined to a neighbour.
 BRANCH_PENALTY = 0.7
 MIRROR = True
+# How much longer a fold waits when its twin on the other half cannot follow it (see unfold()); 0 =
+# it is made all the same. At math.inf, over 777 archive models ranked by a model that never saw
+# them, mirror edges cut alike go from 97.6% to 99.2% (designers 98.0%; medians 98.2, 99.4, 98.8)
+# with pieces +0.10, plugs -0.02 and the largest plug unchanged, and over 25 game models from 97.1%
+# to 98.5%. Off: it was measured while trying another ranking (docs/research.md) and not switched in.
+MIRROR_WAIT = math.inf
 SMALL_PIECE = (200.0, 8.0)
 # A fourth rule, the one designers state most: a piece is one logical part (a head, a limb). Where the
 # mesh knows its body parts (Mesh.part: models read from a game), a join across two parts waits as
@@ -443,7 +449,9 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
            weights=None, min_fill: float = 0.0, seam_model="auto", angle_scale: float | None = None,
            short_penalty: float | None = None, slit_penalty: float | None = None,
            max_outline: int | None = None, max_plug: int | None = None, branch_penalty: float | None = None,
-           mirror: bool | None = None, small: tuple | None = None, part_penalty: float | None = None):  # fmt: skip
+           mirror: bool | None = None, small: tuple | None = None, part_penalty: float | None = None,
+           mirror_wait: float | None = None, valley_bias: float = 0.0,
+           fold_model: dict | None = None):  # fmt: skip
     """Returns (pos, island, folded, edges): pos (m,3,2) in mm, island id per face, folded edge keys.
 
     Edges are ranked by how likely a designer would cut them: by scripts/seam_model.json when it
@@ -460,6 +468,13 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
     glued at once, and how hard a net is to build depends on its pieces, not on its folds.
     Where the mesh knows its body parts (mesh.part), a join across two of them waits as if its edge
     scored part_penalty higher, so that pieces keep to one part where they can.
+
+    Three further steers are off unless asked for (docs/research.md says what each measured).
+    mirror_wait (MIRROR_WAIT): where the model has two like halves, a fold whose twin on the other
+    half cannot follow it is taken back and waits as if its edge scored that much higher (inf: it
+    is never made, so the halves are folded alike or not at all). valley_bias is taken off the
+    score of a valley fold, in full from 30 degrees. fold_model is a second seam model that says,
+    once the ranking has chosen two pieces to join, which of the edges between them is folded.
     """
     v, f = mesh.verts * mesh.scale, mesh.faces
     if mesh.colour is None and not keep_seams and any(t is not None for t in mesh.textures):
@@ -508,7 +523,18 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                     id(e): (score[id(e)] + score[id(twin[e.key])]) / 2 if e.key in twin else score[id(e)]
                     for e in edges
                 }
+    fold_score: dict[int, float] = {}  # which of the edges between two pieces to fold when they are joined
+    if fold_model and edges and not keep_seams:
+        got = seam_scores(fold_model, edge_features(mesh, edges), angle_scale)
+        fold_score = dict(zip((id(e) for e in edges), got.tolist(), strict=True))
+        fold_score = {
+            id(e): (fold_score[id(e)] + fold_score[id(twin[e.key])]) / 2
+            if e.key in twin
+            else fold_score[id(e)]
+            for e in edges
+        }
     branch_penalty = BRANCH_PENALTY if branch_penalty is None else branch_penalty
+    mirror_wait = MIRROR_WAIT if mirror_wait is None else mirror_wait
     folds_of = np.zeros(len(f), int)  # how many of each face's edges are folds so far
     short_penalty = SHORT_PENALTY if short_penalty is None else short_penalty
     slit_penalty = SLIT_PENALTY if slit_penalty is None else slit_penalty
@@ -519,6 +545,8 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
 
     def cost(e: Edge):
         c = rank(e) - short_penalty * max(0.0, 1.0 - e.length * mesh.scale / SHORT_EDGE_MM)
+        if valley_bias and not e.convex:
+            c -= valley_bias * min(e.angle / math.radians(30), 1.0)
         if part_penalty and part is not None and part[e.f] != part[e.g]:
             c += part_penalty
         return c
@@ -541,7 +569,7 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
 
     lock: np.ndarray | None = None  # faces of fold-over pieces, which are finished before the rest starts
 
-    def join(e: Edge, limit: int | None = None, capped: bool = False) -> bool:
+    def join(e: Edge, limit: int | None = None, capped: bool = False, undo: list | None = None) -> bool:
         ia, ib = int(island[e.f]), int(island[e.g])
         if ia == ib or not e.consistent:
             return False
@@ -573,6 +601,10 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 w, h, _ = min_box(pts)
                 if (tri_area[ma].sum() + tri_area[mb].sum()) / max(w * h, 1e-9) < min_fill:
                     return False
+        if undo is not None:  # what unjoin() needs to take this join back
+            undo.append(
+                (e, ia, ib, len(ma), list(mb), pos[mb].copy(), dict(touching[ia]), dict(touching[ib]))
+            )
         folds_of[e.f] += 1
         folds_of[e.g] += 1
         pos[mb] = moved
@@ -586,6 +618,25 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                 touching[ia][other] = touching[ia].get(other, 0) + n
                 touching[other][ia] = touching[ia][other]
         return True
+
+    def unjoin(record: tuple) -> None:
+        """Take back the join that left this record (the last one made)."""
+        e, ia, ib, kept, mb, was, ta, tb = record
+        folds_of[e.f] -= 1
+        folds_of[e.g] -= 1
+        folded.discard(e.key)
+        del members[ia][kept:]
+        members[ib] = mb
+        pos[mb] = was
+        island[mb] = ib
+        for other, n in tb.items():
+            if other != ia:
+                if other in ta:
+                    touching[other][ia] = ta[other]
+                else:
+                    del touching[other][ia]
+                touching[other][ib] = n
+        touching[ia], touching[ib] = ta, tb
 
     sheet_pieces = 0
     if mesh.sheet is not None and not keep_seams and (mesh.sheet >= 0).any():
@@ -618,6 +669,16 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
                         folded.add(e.key)
     else:
         heap = [(cost(e), n, e) for n, e in enumerate(order)]  # sorted already, so a valid heap
+
+        def fold_cost(x: Edge) -> float:  # steered as the ranking is: off short edges, away from a third fold
+            c = fold_score[id(x)] - short_penalty * max(0.0, 1.0 - x.length * mesh.scale / SHORT_EDGE_MM)
+            return c + (branch_penalty if folds_of[x.f] >= 2 or folds_of[x.g] >= 2 else 0.0)
+
+        waited: dict[int, float] = {}  # joins put off because the other half could not follow
+        edges_of: dict[int, list[Edge]] = {}
+        for e in edges if fold_score else ():
+            edges_of.setdefault(e.f, []).append(e)
+            edges_of.setdefault(e.g, []).append(e)
         while heap and len(members) > target:
             c, n, e = heapq.heappop(heap)
             ia, ib = int(island[e.f]), int(island[e.g])
@@ -626,11 +687,42 @@ def unfold(mesh: Mesh, area, max_faces: int, keep_seams: bool, tri_per_piece: fl
             now = cost(e) + slit_penalty * (touching[ia].get(ib, 1) - 1)
             if folds_of[e.f] >= 2 or folds_of[e.g] >= 2:  # a third fold on a triangle: the piece would branch
                 now += branch_penalty
+            now += waited.get(n, 0.0)
             if now > c + 1e-9:  # the two pieces have grown together since: this join now leaves slits
                 heapq.heappush(heap, (now, n, e))
                 continue
-            if join(e) and e.key in twin and len(members) > target:
-                join(twin[e.key])  # and the same fold on the other half
+            between = [e]
+            if fold_score:  # the two pieces are to be joined: fold the edge between them best kept as a fold
+                fewer = ia if len(members[ia]) <= len(members[ib]) else ib
+                found = {
+                    id(x): x
+                    for face in members[fewer]
+                    for x in edges_of[face]
+                    if {int(island[x.f]), int(island[x.g])} == {ia, ib}
+                }
+                between = sorted(found.values(), key=fold_cost)
+            held_back = False
+            for x in between:
+                other = twin.get(x.key)
+                if other is None or not mirror_wait or n in waited:
+                    if join(x):
+                        if other is not None and len(members) > target:
+                            join(other)  # and the same fold on the other half
+                        break
+                    continue
+                # both halves or neither: a fold whose twin cannot follow it is taken back and waits
+                record: list = []
+                if not join(x, undo=record):
+                    continue
+                if other.key in folded or len(members) <= target or join(other):
+                    break
+                unjoin(record[0])
+                held_back = True
+            else:
+                if held_back:
+                    waited[n] = mirror_wait
+                    if math.isfinite(mirror_wait):
+                        heapq.heappush(heap, (now + mirror_wait, n, e))
     if not keep_seams and min_faces > 1:
         by_face: dict[int, list[Edge]] = {}
         for e in order:  # already sorted, so each face's list is cheapest first
@@ -1139,11 +1231,13 @@ def render(
     names: dict | None = None,
     marks: list | None = None,
     hide_fold_deg: float | None = None,
+    seats: list | None = None,
 ):
     """Page images. labels = {island id: build step}, drawn as a circled number on each piece;
     names = {island id: body part}, written under the number as the designers name their pieces;
     marks = limb_joins(): "Head goes here" where a limb joins a piece. A fold flatter than
-    hide_fold_deg (HIDE_FOLD_DEG) gets no line."""
+    hide_fold_deg (HIDE_FOLD_DEG) gets no line. seats, a list, is given write_seats()'s rows: how
+    the number of each line a thin sheet is glued along was written."""
     hide = math.radians(HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
     k = dpi / 25.4
     w_px, h_px = round(page[0] * k), round(page[1] * k)
@@ -1155,20 +1249,19 @@ def render(
         return q
 
     imgs = [np.full((h_px, w_px, 3), 255, np.uint8) for _ in range(pages)]
+    # the pixels that were coloured, exactly: one counted as coloured that was not would run white outwards
+    inked = [np.zeros((h_px, w_px), np.uint8) for _ in range(pages)]
     texs = [np.asarray(t) if t is not None else None for t in mesh.textures]
     for i in range(len(mesh.faces)):
         isl = int(island[i])
         tex = texs[mesh.mats[i]] if mesh.mats[i] < len(texs) else None
         t = mesh.uvs[i] * (tex.shape[1], tex.shape[0]) if tex is not None else mesh.uvs[i]
         fill_triangle(imgs[place[isl][2]], to_px(isl, pos[i]), tex, t, mesh.colors[mesh.mats[i]])
+        fill_triangle(inked[place[isl][2]], to_px(isl, pos[i]), None, t, 255)
 
     # colour runs a little past every outline, so a cut that wanders shows colour and not white paper
-    inked = [Image.new("L", (w_px, h_px), 0) for _ in range(pages)]
-    for i in range(len(mesh.faces)):
-        isl = int(island[i])
-        ImageDraw.Draw(inked[place[isl][2]]).polygon([tuple(x) for x in to_px(isl, pos[i])], fill=255)
     for a, ink in zip(imgs, inked, strict=True):
-        done = np.asarray(ink) > 0
+        done = ink > 0
         for _ in range(round(BLEED_MM * k)):
             for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
                 take = np.roll(done, (dy, dx), (0, 1)) & ~done
@@ -1181,6 +1274,7 @@ def render(
     lw = max(1, round(0.18 * k))
     edge_of = {e.key: e for e in edges}
     over = {e.key for e in fold_lines(mesh, folded, edges)}
+    drawn: dict[int, list] = {}  # per piece: the fold lines drawn on it, which words keep off
     for i, tri in enumerate(mesh.faces):
         isl = int(island[i])
         d = draws[place[isl][2]]
@@ -1193,9 +1287,11 @@ def render(
             elif key in over:  # where a sheet is folded over: drawn on every kind of page, in its own colour
                 if edge_of[key].f == i:
                     dashed(d, a, b, (3.5 * k, 1.0 * k), max(2, round(0.45 * k)), FOLD_OVER_COLOUR)
+                    drawn.setdefault(isl, []).append((a, b))
             elif lines and edge_of[key].f == i and edge_of[key].angle >= hide:
                 pat = (2.0 * k, 1.0 * k) if edge_of[key].convex else (2.5 * k, 0.8 * k, 0.5 * k, 0.8 * k)
                 dashed(d, a, b, pat, lw)
+                drawn.setdefault(isl, []).append((a, b))
     taken: dict[int, list] = {}  # per piece: boxes (x0, y0, x1, y1) of what is already written on it
     longest: dict[int, Edge] = {}
     for e in fold_lines(mesh, folded, edges):  # and says so, along the longest stretch of the fold
@@ -1253,25 +1349,20 @@ def render(
         for a, b in ((0.25, 0.75), (0.75, 0.25)):
             c = (q[0] + q[1]) / 2 * a + (q[2] + q[3]) / 2 * b
             d.text(tuple(c), str(-key), fill=(60, 60, 60), font=font, anchor="mm")
-    for fl in flaps:  # where a loose sheet's root tabs are glued onto the body: a line with the tabs' number
-        if not fl.get("root") or fl["face"] > fl.get("other", fl["face"]):
-            continue
-        tri = mesh.faces[fl["face"]]
-        ends = mesh.sheet_seat.get(tuple(sorted((int(tri[fl["k"]]), int(tri[(fl["k"] + 1) % 3])))))
-        if not ends:
-            continue
-        at = [(int(island[f]), to_px(int(island[f]), np.asarray(w) @ pos[f])) for f, w in ends]
-        if at[0][0] == at[1][0] and np.linalg.norm(at[0][1] - at[1][1]) > 1.5 * k:
-            marks_at = [(at[0][0], at[0][1], at[1][1])]
-        else:  # its ends lie on two pieces (or on one spot): a short stroke at each
-            marks_at = [(isl, p - (1.5 * k, 0), p + (1.5 * k, 0)) for isl, p in at]
-        for isl, a, b in marks_at:
-            d = draws[place[isl][2]]
-            d.line([tuple(a), tuple(b)], fill=FOLD_OVER_COLOUR, width=max(2, round(0.45 * k)))
-            c = (a + b) / 2 + (0, 1.6 * k)
-            d.text(tuple(c), str(fl["id"]), fill=FOLD_OVER_COLOUR, font=font, anchor="mm", stroke_width=1,
-                   stroke_fill=(255, 255, 255))  # fmt: skip
-            taken.setdefault(isl, []).append((c[0] - 2.0 * k, c[1] - 1.4 * k, c[0] + 2.0 * k, c[1] + 1.4 * k))
+    # where a loose sheet's root tabs are glued onto the body: a line, white round it so that it shows on
+    # any colour; its number is written once the piece's own number and name have their place
+    strokes = seat_strokes(mesh, pos, island, flaps, to_px, k)
+    wide, rim = max(2, round(0.45 * k)), max(1, round(0.25 * k))
+    for colour, width in (((255, 255, 255), wide + 2 * rim), (FOLD_OVER_COLOUR, wide)):
+        for s in strokes:
+            d = draws[place[s["piece"]][2]]
+            for a, b, open_end in s["segs"]:
+                if open_end and width == wide:  # it carries on off this piece: the far end is broken
+                    mid = a + (b - a) * 0.6
+                    d.line([tuple(a), tuple(mid)], fill=colour, width=width)
+                    dashed(d, tuple(mid), tuple(b), (0.8 * k, 0.6 * k), width, colour)
+                else:
+                    d.line([tuple(a), tuple(b)], fill=colour, width=width)
     if labels:
         big = ImageFont.load_default(size=max(12, round(3.4 * k)))
         best: dict[int, tuple[float, np.ndarray]] = {}
@@ -1297,11 +1388,16 @@ def render(
             )
             taken.setdefault(isl, []).append((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
             if names and names.get(isl):
-                d.text((c[0], c[1] + r + 1.6 * k), names[isl], fill=(20, 110, 220), font=font, anchor="mm")
+                d.text((c[0], c[1] + r + 1.6 * k), names[isl], fill=(20, 110, 220), font=font, anchor="mm",
+                       stroke_width=rim, stroke_fill=(255, 255, 255))  # fmt: skip
                 half = d.textlength(names[isl], font=font) / 2
                 taken[isl].append((c[0] - half, c[1] + r + 0.4 * k, c[0] + half, c[1] + r + 2.8 * k))
+    if strokes:
+        rows = write_seats(out, strokes, pos, island, to_px, place, taken, k)
+        if seats is not None:
+            seats.extend(rows)
     if marks:
-        write_marks(out, marks, pos, island, to_px, place, taken, k)
+        write_marks(out, marks, pos, island, to_px, place, taken, k, drawn)
     return out
 
 
@@ -1348,12 +1444,35 @@ def limb_joins(mesh: Mesh, pos, island, folded, edges, min_len: float = GOES_HER
     ]
 
 
-def write_marks(out: list, marks: list, pos, island, to_px, place, taken: dict, k: float) -> list[dict]:
+GOES_HERE_FOLD_MM = 4.0  # "goes here" is written this much further from its seam to cross one fold line fewer
+
+
+def _crossed(box, lines: np.ndarray) -> int:
+    """How many of the lines (n, 2, 2) pass through the box (x0, y0, x1, y1)."""
+    if not len(lines):
+        return 0
+    a, d = lines[:, 0], lines[:, 1] - lines[:, 0]
+    t0, t1 = np.zeros(len(lines)), np.ones(len(lines))
+    for axis, lo, hi in ((0, box[0], box[2]), (1, box[1], box[3])):
+        flat = np.abs(d[:, axis]) < 1e-9
+        step = np.where(flat, 1.0, d[:, axis])
+        u, v = (lo - a[:, axis]) / step, (hi - a[:, axis]) / step
+        t0 = np.where(flat, t0, np.maximum(t0, np.minimum(u, v)))
+        t1 = np.where(flat, t1, np.minimum(t1, np.maximum(u, v)))
+        t1 = np.where(flat & ((a[:, axis] <= lo) | (a[:, axis] >= hi)), -1.0, t1)
+    return int((t0 < t1).sum())
+
+
+def write_marks(
+    out: list, marks: list, pos, island, to_px, place, taken: dict, k: float, folds: dict | None = None
+) -> list[dict]:
     """Write "<limb> goes here" on each marked piece, as near the seam as there is room for it.
 
     The words go along the page or up it, wholly inside the piece, clear of the piece's number, the
-    glue numbers and each other; where a piece has no such room it gets no mark. Returns the marks
-    written: {piece, part, box (x0, y0, x1, y1) in pixels, page}.
+    glue numbers and each other; where a piece has no such room it gets no mark. folds = {piece:
+    [(a, b)]}, the fold lines drawn on each piece in pixels: the words keep off them where a spot
+    not much further from the seam lets them. Returns the marks written: {piece, part, box (x0, y0,
+    x1, y1) in pixels, page}.
     """
     font = ImageFont.load_default(size=max(8, round(GOES_HERE[0] * k)))
     halo = max(1, round(0.25 * k))
@@ -1394,9 +1513,10 @@ def write_marks(out: list, marks: list, pos, island, to_px, place, taken: dict, 
             ) / d0
             return bool(((l0 >= -1e-6) & (l1 >= -1e-6) & (l0 + l1 <= 1 + 1e-6)).any(1).all())  # fmt: skip
 
-        done = False
+        lines = np.array((folds or {}).get(isl, []), float).reshape(-1, 2, 2)
+        best = None  # (how far from the seam, counting each fold line written across as GOES_HERE[3] mm; ...)
         for i in np.argsort(far):
-            if far[i] > GOES_HERE[1] * k:
+            if far[i] > GOES_HERE[1] * k or (best is not None and far[i] >= best[0]):
                 break
             for turned in (False, True):
                 h = half[::-1] if turned else half
@@ -1408,21 +1528,319 @@ def write_marks(out: list, marks: list, pos, island, to_px, place, taken: dict, 
                     continue
                 if not inside(spots[i] + (grid[:, ::-1] if turned else grid) * h):
                     continue
-                tile = Image.new("RGBA", (round(2 * half[0]) + 4, round(2 * half[1]) + 4), (255, 255, 255, 0))
-                ImageDraw.Draw(tile).text((tile.width / 2, tile.height / 2), text, fill=(85, 85, 85, 255), font=font,
-                                          anchor="mm", stroke_width=halo, stroke_fill=(255, 255, 255, 255))  # fmt: skip
-                if turned:
-                    tile = tile.rotate(90, expand=True)
-                im.paste(
-                    tile, (round(spots[i, 0] - tile.width / 2), round(spots[i, 1] - tile.height / 2)), tile
-                )
-                taken.setdefault(isl, []).append(box)
-                written.append({"piece": isl, "part": m["part"], "box": box, "page": place[isl][2]})
-                done = True
-                break
-            if done:
-                break
+                cost = far[i] + GOES_HERE_FOLD_MM * k * _crossed(box, lines)
+                if best is None or cost < best[0]:
+                    best = (cost, i, turned, box)
+        if best is not None:
+            _, i, turned, box = best
+            tile = Image.new("RGBA", (round(2 * half[0]) + 4, round(2 * half[1]) + 4), (255, 255, 255, 0))
+            ImageDraw.Draw(tile).text((tile.width / 2, tile.height / 2), text, fill=(85, 85, 85, 255), font=font,
+                                      anchor="mm", stroke_width=halo, stroke_fill=(255, 255, 255, 255))  # fmt: skip
+            if turned:
+                tile = tile.rotate(90, expand=True)
+            im.paste(tile, (round(spots[i, 0] - tile.width / 2), round(spots[i, 1] - tile.height / 2)), tile)
+            taken.setdefault(isl, []).append(box)
+            written.append({"piece": isl, "part": m["part"], "box": box, "page": place[isl][2]})
     return written
+
+
+# The line a thin sheet's root tabs are glued along, in mm: the shortest stroke drawn; how close
+# two strokes of one sheet are one line with one number; how close lines with no room for a number
+# of their own share one; and how far from its line a number may be led away.
+SEAT_MM = (3.0, 4.0, 7.0, 45.0)
+
+
+def _inside(pts, tri) -> np.ndarray:
+    """Which of the points (n, 2) lie in one of the triangles (m, 3, 2)."""
+    d0 = (tri[:, 1, 1] - tri[:, 2, 1]) * (tri[:, 0, 0] - tri[:, 2, 0]) + (tri[:, 2, 0] - tri[:, 1, 0]) * (
+        tri[:, 0, 1] - tri[:, 2, 1]
+    )
+    tri, d0 = tri[np.abs(d0) > 1e-9], d0[np.abs(d0) > 1e-9]
+    x, y = pts[:, None, 0], pts[:, None, 1]
+    l0 = (
+        (tri[:, 1, 1] - tri[:, 2, 1]) * (x - tri[:, 2, 0])
+        + (tri[:, 2, 0] - tri[:, 1, 0]) * (y - tri[:, 2, 1])
+    ) / d0
+    l1 = (
+        (tri[:, 2, 1] - tri[:, 0, 1]) * (x - tri[:, 2, 0])
+        + (tri[:, 0, 0] - tri[:, 2, 0]) * (y - tri[:, 2, 1])
+    ) / d0
+    return ((l0 >= -1e-3) & (l1 >= -1e-3) & (l0 + l1 <= 1 + 1e-3)).any(1)
+
+
+def seat_strokes(mesh: Mesh, pos, island, flaps, to_px, k: float) -> list[dict]:
+    """The lines on the body where the root tabs of loose sheets are glued, in page pixels:
+    [{id, piece, sheet, segs [(a, b, open)], pts}].
+
+    id is the tabs' number, piece the island the line is drawn on, sheet the fold-over piece glued
+    there, pts points along the line. A line is kept to the piece it is on. Where the root's two
+    ends lie on two pieces, or on one piece further apart than the root is long (a cut runs
+    between them), each end gets a stroke of its own that sets off towards the other, as long as
+    the root at most; open says that it stops short of the piece's edge, and is drawn broken there.
+    """
+    faces_of: dict[int, list[int]] = {}
+    for i, isl in enumerate(island):
+        faces_of.setdefault(int(isl), []).append(i)
+    short, step = SEAT_MM[0] * k, 0.3 * k
+    raw, seen = [], set()  # (id, piece, sheet, a, b, whether it is one end of two)
+    for fl in flaps:
+        if not fl.get("root") or fl["id"] in seen:
+            continue
+        seen.add(fl["id"])
+        tri = mesh.faces[fl["face"]]
+        ends = mesh.sheet_seat.get(tuple(sorted((int(tri[fl["k"]]), int(tri[(fl["k"] + 1) % 3])))))
+        if not ends:
+            continue
+        on = [int(island[f]) for f, _ in ends]
+        at = [to_px(isl, np.asarray(w) @ pos[f]) for isl, (f, w) in zip(on, ends, strict=True)]
+        x3 = [np.asarray(w) @ mesh.verts[mesh.faces[f]] for f, w in ends]
+        chord = float(np.linalg.norm(x3[0] - x3[1])) * mesh.scale * k
+        sheet = int(island[fl["face"]])
+        if on[0] == on[1] and float(np.linalg.norm(at[0] - at[1])) <= 2 * chord + 2 * k:
+            raw.append((fl["id"], on[0], sheet, at[0], at[1], False))
+            continue
+        for i in (0, 1):  # the other end as this end's triangle sees it, laid flat with that triangle
+            f = ends[i][0]
+            c = mesh.verts[mesh.faces[f]]
+            w = np.linalg.lstsq(np.stack([c[0] - c[2], c[1] - c[2]], 1), x3[1 - i] - c[2], rcond=None)[0]
+            way = to_px(on[i], np.array([w[0], w[1], 1 - w[0] - w[1]]) @ pos[f]) - at[i]
+            far = float(np.linalg.norm(way))
+            way = way / far if far > 1e-6 else np.array([1.0, 0.0])
+            raw.append((fl["id"], on[i], sheet, at[i], at[i] + way * max(chord, short), True))
+    length: dict[tuple, float] = {}
+    for _, isl, sheet, a, b, _ in raw:
+        length[isl, sheet] = length.get((isl, sheet), 0.0) + float(np.linalg.norm(b - a))
+    out = []
+    for at_row, (n, isl, sheet, a, b, half) in enumerate(raw):
+        span = float(np.linalg.norm(b - a))
+        if span < short and length[isl, sheet] < short:  # a root with next to no length: a stroke to see
+            way = (b - a) / span if span > 1e-6 else np.array([1.0, 0.0])
+            a, b = (a + b) / 2 - way * short / 2, (a + b) / 2 + way * short / 2
+            span = short
+        ts = np.linspace(0, 1, max(2, math.ceil(span / step) + 1))
+        pts = a + ts[:, None] * (b - a)
+        ok = _inside(pts, to_px(isl, pos[faces_of[isl]]))
+        runs, start = [], None
+        for i, good in enumerate([*ok, False]):
+            if good and start is None:
+                start = i
+            elif not good and start is not None:
+                runs.append((start, i - 1))
+                start = None
+        runs = [r for r in runs if r[1] > r[0]]
+        if half and (
+            not runs or runs[0][0] > 1
+        ):  # it leaves this piece at once: the other end's stroke will do
+            if n in {o["id"] for o in out} or any(m == n for m, *_ in raw[at_row + 1 :]):
+                continue
+            runs = [(0, min(len(ts) - 1, math.ceil(short / step)))]  # neither end has room: a stub here
+        elif not runs:  # both ends on the very edge of the piece: the line as it is
+            runs = [(0, len(ts) - 1)]
+        if half:
+            runs = runs[:1]
+        segs = [(pts[i], pts[j], half and j == len(ts) - 1) for i, j in runs]
+        out.append({
+            "id": n, "piece": isl, "sheet": sheet, "segs": segs,
+            "pts": np.concatenate([pts[i : j + 1] for i, j in runs]),
+        })  # fmt: skip
+    return out
+
+
+def _runs(ids) -> str:
+    """Numbers as written: 322-324, 330."""
+    out: list[list[int]] = []
+    for n in sorted(set(ids)):
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+def write_seats(out: list, strokes: list, pos, island, to_px, place, taken: dict, k: float) -> list[dict]:
+    """Number the lines of seat_strokes(), no number on another, on the piece's own number or name
+    or on a glue number, each wholly inside its piece.
+
+    The strokes of one sheet that lie together are one line with one number ("322-324"). A number
+    goes beside its line where there is room clear of the other lines. Lines left over that crowd
+    one spot are ringed and share one list of numbers, led to the ring by a thin line; a single line
+    left over has its number led to it. A number with no room anywhere on its piece is not written
+    (the instructions then say so). The boxes written are added to taken. Returns, for each stroke,
+    {id, piece, sheet, how ("beside", "led", "grouped" or "none"), box in pixels or None}.
+    """
+    font = ImageFont.load_default(size=max(8, round(1.9 * k)))
+    halo, thin = max(1, round(0.25 * k)), max(1, round(0.2 * k))
+    high = font.getbbox("0123456789", anchor="mm", stroke_width=halo)
+    high = high[3] - high[1]
+    faces_of: dict[int, list[int]] = {}
+    for i, isl in enumerate(island):
+        faces_of.setdefault(int(isl), []).append(i)
+    grid = np.stack(np.meshgrid(np.linspace(-1, 1, 7), np.linspace(-1, 1, 5)), -1).reshape(-1, 2)
+    by_piece: dict[int, list] = {}
+    for s in sorted(strokes, key=lambda s: s["id"]):
+        by_piece.setdefault(s["piece"], []).append(s)
+    rows, leads, words = [], [], []
+    for isl, some in by_piece.items():
+        tri = to_px(isl, pos[faces_of[isl]])
+        boxes = taken.setdefault(isl, [])
+        ink = np.concatenate([s["pts"] for s in some])
+        groups: list[dict] = []  # the strokes of one sheet that lie together
+        for s in some:
+            for g in groups:
+                gap = np.linalg.norm(g["pts"][:, None] - s["pts"][None], axis=2).min()
+                if g["sheet"] == s["sheet"] and gap < SEAT_MM[1] * k:
+                    g["ids"].append(s["id"])
+                    g["pts"] = np.concatenate([g["pts"], s["pts"]])
+                    g["segs"] += s["segs"]
+                    break
+            else:
+                groups.append(
+                    {"sheet": s["sheet"], "ids": [s["id"]], "pts": s["pts"], "segs": list(s["segs"])}
+                )
+
+        def size(lines):
+            wide = max(font.getbbox(t, anchor="mm", stroke_width=halo)[2] for t in lines)
+            return np.array([wide + 0.5 * k, high * len(lines) / 2 + 0.4 * k])
+
+        def free(c, half, tri=tri, boxes=boxes):
+            box = (c[0] - half[0], c[1] - half[1], c[0] + half[0], c[1] + half[1])
+            if any(box[0] < t[2] and t[0] < box[2] and box[1] < t[3] and t[1] < box[3] for t in boxes):
+                return False
+            return bool(_inside(c + grid * half, tri).all())
+
+        def on_lines(c, half, ink=ink):
+            return bool((np.abs(ink - c) < half + thin).all(1).any())
+
+        def write(lines, c, half, boxes=boxes, isl=isl):
+            box = (c[0] - half[0], c[1] - half[1], c[0] + half[0], c[1] + half[1])
+            boxes.append(box)
+            words.append((isl, lines, c))
+            return box
+
+        left = []
+        for g in groups:  # beside its own line: either side of it, at its middle first, or past an end
+            text = [_runs(g["ids"])]
+            half = size(text)
+            spots = []
+            for a, b, _ in sorted(g["segs"], key=lambda s: -float(np.linalg.norm(s[1] - s[0]))):
+                way = (b - a) / max(float(np.linalg.norm(b - a)), 1e-9)
+                across = np.array([-way[1], way[0]]) * (1 if way[0] >= 0 else -1)  # down the page first
+                off = abs(across[0]) * half[0] + abs(across[1]) * half[1] + 0.4 * k
+                spots += [a + (b - a) * t + across * off * side for t in (0.5, 0.25, 0.75, 0.0, 1.0) for side in (1, -1)]  # fmt: skip
+                along = abs(way[0]) * half[0] + abs(way[1]) * half[1] + 0.6 * k
+                spots += [b + way * along, a - way * along]
+            c = next((c for c in spots if free(c, half) and not on_lines(c, half)), None)
+            if c is None:
+                left.append(g)
+                continue
+            box = write(text, c, half)
+            rows += [
+                {"id": n, "piece": isl, "sheet": g["sheet"], "how": "beside", "box": box} for n in g["ids"]
+            ]
+
+        crowds: list[list[dict]] = []  # the lines left over, those close together as one
+        for g in left:
+            near = [
+                c for c in crowds
+                if any(np.linalg.norm(o["pts"][:, None] - g["pts"][None], axis=2).min() < SEAT_MM[2] * k for o in c)
+            ]  # fmt: skip
+            crowds = [c for c in crowds if not any(c is n for n in near)] + [
+                [g, *(o for c in near for o in c)]
+            ]
+        side = np.linalg.norm(tri[:, [1, 2, 0]] - tri[:, [2, 0, 1]], axis=2)
+        rooms = np.concatenate([
+            (tri * side[..., None]).sum(1) / np.maximum(side.sum(1), 1e-9)[:, None],  # the middle of each triangle
+            ((tri + tri[:, [1, 2, 0]]) / 2).reshape(-1, 2),  # and of each edge
+        ])  # fmt: skip
+        turns = np.linspace(0, 2 * math.pi, 16, endpoint=False)
+        ring = np.stack([np.cos(turns), np.sin(turns)], 1)
+
+        def lead(crowd, rooms=rooms, ring=ring, boxes=boxes, isl=isl):
+            """Write the numbers of these lines where there is room and lead them there."""
+            pts = np.concatenate([g["pts"] for g in crowd])
+            lo, hi = pts.min(0) - 0.8 * k, pts.max(0) + 0.8 * k
+            parts = _runs([n for g in crowd for n in g["ids"]]).split(", ")
+            ringed = len(crowd) > 1
+            mid = (lo + hi) / 2
+            spots = np.concatenate([rooms, *[mid + ring * r * k for r in np.arange(2.0, SEAT_MM[3], 1.5)]])
+            gap = np.linalg.norm(
+                np.maximum(np.maximum(lo - spots, spots - hi), 0), axis=1
+            )  # to the ring round them
+            best = None
+            for row in (
+                (14, 9, 5, 24) if len(parts) > 1 else (0,)
+            ):  # a long list in short rows: the shape with room
+                text, line = [], ""
+                for part in parts:
+                    if line and len(line) + len(part) > row:
+                        text.append(line + ",")
+                        line = part
+                    else:
+                        line = f"{line}, {part}" if line else part
+                text.append(line)
+                half = size(text)
+                for i in np.argsort(gap):
+                    if gap[i] > SEAT_MM[3] * k or (best is not None and gap[i] >= best[0]):
+                        break
+                    if not free(spots[i], half):
+                        continue
+                    if not on_lines(spots[i], half):
+                        best = (gap[i], spots[i], text, half)
+                    elif not ringed and best is None:  # one number may lie on another line, if nowhere else
+                        best = (gap[i] + SEAT_MM[3] * k, spots[i], text, half)
+            if best is None:
+                return None
+            _, at, text, half = best
+            box = write(text, at, half)
+            best = (0.0, at)
+            to = np.clip(best[1], lo, hi) if ringed else pts[np.argmin(np.linalg.norm(pts - best[1], axis=1))]
+            leads.append((isl, np.clip(to, box[:2], box[2:]), to, (lo, hi) if ringed else None))
+            return box
+
+        for crowd in crowds:
+            box = lead(crowd)
+            how = "grouped" if len(crowd) > 1 else "led"
+            for g in crowd:
+                if box is None and len(crowd) > 1:  # no room for the list: each line's number on its own
+                    mine = lead([g])
+                    rows += [
+                        {
+                            "id": n,
+                            "piece": isl,
+                            "sheet": g["sheet"],
+                            "how": "led" if mine else "none",
+                            "box": mine,
+                        }
+                        for n in g["ids"]
+                    ]
+                else:
+                    rows += [
+                        {
+                            "id": n,
+                            "piece": isl,
+                            "sheet": g["sheet"],
+                            "how": how if box else "none",
+                            "box": box,
+                        }
+                        for n in g["ids"]
+                    ]
+    draws = {}
+    for colour, width in (((255, 255, 255), thin + 2 * halo), (FOLD_OVER_COLOUR, thin)):
+        for isl, a, b, around in leads:
+            d = draws.setdefault(place[isl][2], ImageDraw.Draw(out[place[isl][2]]))
+            if float(np.linalg.norm(b - a)) > 0.5 * k:
+                d.line([tuple(a), tuple(b)], fill=colour, width=width)
+            if around is not None:
+                d.rounded_rectangle([*around[0], *around[1]], radius=0.8 * k, outline=colour, width=width)
+            else:  # a dot on the line the number is led to
+                r = width / 2 + 0.3 * k
+                d.ellipse([b[0] - r, b[1] - r, b[0] + r, b[1] + r], fill=colour)
+    for isl, lines, c in words:
+        d = draws.setdefault(place[isl][2], ImageDraw.Draw(out[place[isl][2]]))
+        for i, text in enumerate(lines):
+            d.text((c[0], c[1] + (i - (len(lines) - 1) / 2) * high), text, fill=FOLD_OVER_COLOUR, font=font,
+                   anchor="mm", stroke_width=halo, stroke_fill=(255, 255, 255))  # fmt: skip
+    return rows
 
 
 def net_dict(mesh: Mesh, pos, island, folded, edges, flaps=None) -> dict:
@@ -1562,8 +1980,9 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
                 {"piece": at[m["piece"]], "part": m["part"], "pieces": [at[p] for p in m["pieces"]]}
                 for m in marks
             ]
-        steps = instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
+        steps = instructions.build_steps(net)
         step_of = {ids[r["piece"]]: r["step"] for r in steps}
+        seat_rows: list[dict] = []  # how each page set numbered the lines thin sheets are glued along
         (out_dir / f"{name}_viewer.html").write_text(viewer.viewer_html(mesh, net, steps, name), "utf-8")
         front = []
         if cover:
@@ -1573,7 +1992,7 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
             front = [cover_page(page, dpi, cover["title"], cover.get("by", ""), cover.get("picture"), notes)]
         imgs = front + render(
             mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, lines, step_of, loose,
-            marks=marks, hide_fold_deg=hide_fold_deg,
+            marks=marks, hide_fold_deg=hide_fold_deg, seats=seat_rows,
         )  # fmt: skip
         buf = io.BytesIO()
         imgs[0].save(buf, "PDF", save_all=True, append_images=imgs[1:], resolution=dpi)
@@ -1583,7 +2002,9 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
 
         typed = dict(named)  # a fold-over piece says so in the Pepakura file as well, beside its name
         for isl in {int(island[e.f]) for e in fold_lines(mesh, folded, edges)}:
-            typed[isl] = (typed.get(isl, "") + " " + FOLD_OVER_TEXT[0]).strip()
+            typed[isl] = (
+                typed.get(isl, "") + "\n" + FOLD_OVER_TEXT[2]
+            ).strip()  # two short lines: a long one runs over its neighbours
         (out_dir / f"{name}.pdo").write_bytes(
             pdo.write(mesh, pos, island, folded, edges, flaps, place, page, margin, flap, labels=step_of, names=typed,
                       hide_fold_deg=HIDE_FOLD_DEG if hide_fold_deg is None else hide_fold_deg)
@@ -1591,7 +2012,7 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
         if lines:  # and the same pages without fold lines, as the Paperpokes packs give both
             bare = front + render(
                 mesh, pos, island, folded, edges, flaps, place, pages, page, dpi, False, step_of, loose, named,
-                marks=marks,
+                marks=marks, seats=seat_rows,
             )  # fmt: skip
             buf = io.BytesIO()
             bare[0].save(buf, "PDF", save_all=True, append_images=bare[1:], resolution=dpi)
@@ -1618,10 +2039,21 @@ def run(mesh: Mesh, out_dir: Path | None, name: str, page, margin, max_faces, fl
                     loose,
                     marks=marks,
                     hide_fold_deg=hide_fold_deg,
+                    seats=seat_rows,
                 )
                 buf = io.BytesIO()
                 pgs[0].save(buf, "PDF", save_all=True, append_images=pgs[1:], resolution=dpi)
                 (out_dir / f"{name}_{label}{kind}.pdf").write_bytes(buf.getvalue())
+        if seat_rows:  # which lines are on which piece, and the numbers some page had no room for
+            at = {isl: n for n, isl in enumerate(ids)}
+            shown: dict[tuple, bool] = {}
+            for r in seat_rows:
+                key = (r["id"], at[r["piece"]], at[r["sheet"]])
+                shown[key] = shown.get(key, True) and r["how"] != "none"
+            net["seats"] = [
+                {"id": n, "piece": p, "sheet": s, "printed": ok} for (n, p, s), ok in sorted(shown.items())
+            ]
+        instructions.write(out_dir, name, net, piece_page, stats["build_warnings"])
         (out_dir / f"{name}_unfold.json").write_text(
             json.dumps({"stats": stats, "page_mm": page, **net}), "utf-8"
         )

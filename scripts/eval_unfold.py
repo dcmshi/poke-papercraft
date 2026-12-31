@@ -1,17 +1,25 @@
 """Compare the rule-based unfolder with the designers' own nets, mesh by mesh.
 
-    uv run python -I scripts/eval_unfold.py ROOT [--n 60] [--seed 7]
+    uv run python -I scripts/eval_unfold.py ROOT [--n 60] [--seed 7] [--in-sample] [--hand]
 
 For a sample of archive meshes, measures the designer's net and the automatic net of the same mesh
 on the same properties and prints the medians side by side, plus how many of the automatic cuts are
 cuts the designer also made.
+
+Held out by default: the seam model in use (scripts/seam_model.json) was fitted on these very
+meshes, which flatters "cuts shared" by about two points, so each mesh is ranked here by a model
+fitted without it. fit_seam_model.py writes those beside the model (scripts/seam_model_folds.json.gz:
+one model per fold, a model's fold being a hash of its id, see fold_of). --in-sample ranks every
+mesh by the seam model in use, as the unfolder itself does; --hand uses the hand rules.
 """
 
+import gzip
 import io
 import json
 import math
 import random
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +29,66 @@ import assemble  # noqa: E402
 import unfold as uf  # noqa: E402
 
 ANGLE_BINS = [(0, 10), (10, 30), (30, 60), (60, 181)]
+FOLDS = 5
+
+
+# ------------------------------------------------------------------ models that never saw the mesh they rank
+
+
+def fold_of(model_id: str, folds: int = FOLDS) -> int:
+    """The fold an archive model is held out in: a hash of its id, so that no list has to be kept.
+
+    A model's id is its post's, so every version of a model (A4 and Letter, shiny, lineless) is in
+    one fold and is ranked by a seam model fitted without any of them.
+    """
+    return zlib.crc32(str(model_id).encode()) % folds
+
+
+def folds_file(model: Path) -> Path:
+    """Where fit_seam_model.py writes the fold models of the seam model at `model` (JSON, gzipped)."""
+    return model.with_name(model.stem + "_folds.json.gz")
+
+
+def write_fold_models(model: Path, held: dict) -> Path:
+    """Write the fold models of the seam model at `model`; the same models always give the same bytes."""
+    path = folds_file(model)
+    with path.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as f:
+        f.write(json.dumps(held, separators=(",", ":")).encode())
+    return path
+
+
+def model_key(model: dict) -> str:
+    """A short name for a seam model's fitted numbers: the same for two files holding the same model."""
+    held = model["trees"] if model.get("trees") else [model["mean"], model["std"], model["coef"]]
+    return f"{zlib.crc32(json.dumps(held, sort_keys=True, separators=(',', ':')).encode()):08x}"
+
+
+_FOLD_MODELS: dict[Path, list[dict]] = {}
+
+
+def fold_models(model: Path | None = None) -> list[dict]:
+    """The fold models of a seam model (default: the one in use), read once.
+
+    Raises FileNotFoundError when there are none and ValueError when they are another model's.
+    """
+    model = (model or uf.SEAM_MODEL).resolve()
+    if model not in _FOLD_MODELS:
+        path = folds_file(model)
+        if not path.exists():
+            raise FileNotFoundError(f"{path} is missing: fit_seam_model.py writes it beside {model.name}")
+        held = json.loads(gzip.decompress(path.read_bytes()))
+        if "models" not in held or len(held["models"]) != held.get("folds"):
+            raise ValueError(f"{path} was written by an older fit_seam_model.py: fit the model again")
+        if model.exists() and held.get("of") != model_key(json.loads(model.read_text("utf-8"))):
+            raise ValueError(f"{path} belongs to another model than {model.name}: fit the model again")
+        _FOLD_MODELS[model] = held["models"]
+    return _FOLD_MODELS[model]
+
+
+def held_out_model(model_id: str, model: Path | None = None) -> dict:
+    """The seam model to rank an archive model with: the fold model fitted without it."""
+    models = fold_models(model)
+    return models[fold_of(model_id, len(models))]
 
 
 def net_metrics(mesh: uf.Mesh, pos, island, folded, edges, tabs=False) -> dict:
@@ -225,7 +293,14 @@ def main():
     root = Path(sys.argv[1]).resolve()
     n = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 60
     seed = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else 7
-    kw = {"weights": uf.HAND_WEIGHTS} if "--hand" in sys.argv else {}
+    hand, in_sample = "--hand" in sys.argv, "--in-sample" in sys.argv
+    kw = {"weights": uf.HAND_WEIGHTS} if hand else {}
+    held_out = not hand and not in_sample
+    if held_out:
+        try:
+            fold_models()
+        except (FileNotFoundError, ValueError) as ex:
+            sys.exit(f"{ex}\n(or pass --in-sample to rank every mesh by the model fitted on it)")
     index = json.loads((root / "dataset" / "index.json").read_text("utf-8"))
     rows = [
         r
@@ -237,14 +312,19 @@ def main():
     for r in rows[:n]:
         m = json.loads((root / "dataset" / "meshes" / f"{r['mesh']}.json").read_text("utf-8"))
         mesh = uf.mesh_from_dataset(m, r.get("scale") or 1.0)
+        if held_out:
+            kw = {"seam_model": held_out_model(r["model_id"])}
         t, u, pr, rc = compare(mesh, tuple(m["page_size"]), **kw)
         theirs.append(t)
         mine.append(u)
         agree.append((pr, rc))
     which = (
         "hand weights"
-        if kw
-        else "seam model (fitted on all models: see fit_seam_model.py for held-out scores)"
+        if hand
+        else "seam model, IN SAMPLE: fitted on these meshes, which flatters cuts shared by about two points"
+        if in_sample
+        else f"seam model, HELD OUT: each mesh ranked by one of {len(fold_models())} fold models, the one "
+        "fitted without it (--in-sample for the old figures)"
     )
     print(f"{len(mine)} models (seed {seed}), rules = {which}\n")
     print(f"{'median over models':44}{'designer':>10}{'rules':>10}")

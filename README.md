@@ -220,7 +220,7 @@ small or narrow to handle (`SMALL_PIECE`). On a textured model the colour bounda
 from which material a face has.
 
     uv run --group fit python -I scripts/fit_seam_model.py .   # 5-fold cross-validation over all models, then the final fit
-    uv run python -I scripts/eval_unfold.py . --n 60  # designer's net vs automatic net of the same mesh
+    uv run python -I scripts/eval_unfold.py . --n 60  # designer's net vs automatic, each mesh ranked by a model that never saw it (--in-sample: the old way)
 
 Cross-validated on 629 models (868,000 edges), scoring each model only with a fit that never saw
 it: the ranking separates cut from fold edges with AUC 0.88, and 70% of the automatic cuts are cuts
@@ -235,8 +235,8 @@ the designer also made (36% would be chance). How that was reached, same folds t
 | Boosted trees, 32 measurements, with the penalties | 0.88 | 70% |
 
 On 60 archive models the automatic nets match the designers' medians for piece size, compactness
-and slits (34% of cuts each), with slightly fewer pieces (40.5 against 44). They still cut sharp
-folds more often (71% of edges folded over 60 degrees against 63%) and flat ones less (15% against
+and slits (34% of cuts each), with slightly fewer pieces (42 against 44). They still cut sharp
+folds more often (70% of edges folded over 60 degrees against 63%) and flat ones less (15% against
 19%). In the simulated build they now match the designers': 7 pieces that have to close a hole,
 the largest with 9 edges to close (designers 9.5), and at most 26 edges glued in one step. That
 comes from three things: a piece's outline is capped at 26 edges (`MAX_OUTLINE`), the largest

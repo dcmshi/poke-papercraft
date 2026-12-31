@@ -73,6 +73,11 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
     marked = defaultdict(dict)  # piece -> limb whose name is printed on it -> that limb's pieces, as steps
     for m in net.get("goes_here", []):
         marked[m["piece"]][m["part"]] = sorted(step_of[q] for q in m["pieces"])
+    seats = defaultdict(list)  # piece -> (the thin piece glued onto it, as a step; its tabs' number; printed)
+    seated = defaultdict(list)  # thin piece -> (the piece its line is on, as a step; the number; printed)
+    for s in net.get("seats", []):
+        seats[s["piece"]].append((step_of[s["sheet"]], s["id"], s["printed"]))
+        seated[s["sheet"]].append((step_of[s["piece"]], s["id"], s["printed"]))
     rows, built = [], set()
     for p in order:
         idx = np.nonzero(piece == p)[0]
@@ -89,9 +94,21 @@ def build_steps(net: dict, order: list[int] | None = None) -> list[dict]:
             "fold_over": p in flat, "root": sorted(root[p]),
             "edges": n_edges,
             "goes_here": marked.get(p, {}),
+            "seats": sorted(seats[p]), "seated": sorted(seated[p]),
         })  # fmt: skip
         built.add(p)
     return rows
+
+
+def _spans(ids) -> str:
+    """Numbers as the pages write them beside a line: 322-324, 330."""
+    out: list[list[int]] = []
+    for n in sorted(set(ids)):
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
 
 
 def _ids(ids: list[int], most: int = 14) -> str:
@@ -117,6 +134,16 @@ def fold_over_note(rows: list[dict]) -> list[str]:
         f"{len(flat)} pieces are thin sheets (a feather, a fin, a leaf), printed with both sides side by side:",
         f"{_ids(flat, 12)}. Cut one out whole, fold it over along its blue dashed line and glue the two",
         "halves back to back. These go on last, once the body is closed.",
+        *(
+            [
+                "A blue line on the body, with the tabs' number beside it, is where such a piece is glued on.",
+                "One piece's tabs share a line and are written together (322-324). Where lines crowd they",
+                "are ringed and their numbers listed beside the ring; a number led away from its line is",
+                "joined to it by a thin line that ends in a dot.",
+            ]
+            if any(r.get("seats") for r in rows)
+            else []
+        ),
         "",
     ]
 
@@ -158,6 +185,15 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
                 out.append(f"     Then fold tab{'s' if len(r['root']) > 1 else ''} {_ids(r['root'])} out, one half to each"
                            f" side, and glue them onto the model along the blue line with the same number"
                            f" ({name}_guide.png shows the piece in place).")  # fmt: skip
+                on = sorted({q for q, _, _ in r.get("seated", [])})
+                if on:
+                    out.append(f"     The line is on piece {on[0]}." if len(on) == 1
+                               else f"     Its lines are on pieces {_ids(on)}.")  # fmt: skip
+                bare = sorted({(q, n) for q, n, ok in r.get("seated", []) if not ok})
+                if bare:
+                    out.append("     No room to print the number beside the line: "
+                               + ", ".join(f"{n} on piece {q}" for q, n in bare)
+                               + ". It is a blue line there with no number.")  # fmt: skip
             elif not r["glue_to"]:
                 out.append(
                     f"     It has no tab: glue its end onto the model where it sits ({name}_guide.png)."
@@ -169,6 +205,20 @@ def instructions_text(net: dict, name: str, rows: list[dict], page_of: dict | No
         if r["plug"]:
             out.append(f"     This one closes a hole ({r['edges']} edges, nothing left open to reach through): "
                        "glue one side, let it set, then press the rest shut from outside.")  # fmt: skip
+        if r.get("seats"):
+            by = defaultdict(list)
+            for q, n, _ in r["seats"]:
+                by[q].append(n)
+            said = [f"{_spans(ns)} (piece {q})" for q, ns in sorted(by.items())]
+            for i in range(0, len(said), 4):
+                out.append(("     Thin pieces are glued onto this one along its blue lines, tabs "
+                            if i == 0 else "       ") + ", ".join(said[i : i + 4])
+                           + ("," if i + 4 < len(said) else "."))  # fmt: skip
+            bare = sorted({n for _, n, ok in r["seats"] if not ok})
+            if bare:
+                out.append(f"     No room on the page to print {_spans(bare)} beside "
+                           f"{'their lines' if len(bare) > 1 else 'its line'} here: "
+                           "the blue lines without a number.")  # fmt: skip
         for part, steps in r.get("goes_here", {}).items():
             out.append(f"     The {part.lower()} goes on here: piece{'s' if len(steps) > 1 else ''} {_ids(steps)}"
                        f' (marked "{part} goes here" where the piece has room for the words).')  # fmt: skip

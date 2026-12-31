@@ -252,6 +252,9 @@ class W:
 
 
 PAGE_TYPE = {(210.0, 297.0): 0, (215.9, 279.4): 9}  # the two this project lays out on
+# Pepakura steps from sheet to sheet by its own size for a named page, in whole millimetres: Letter
+# is 216 x 279 to it, so pages stepped by 279.4 drift 0.4 mm a row and the third row spills over.
+PAGE_STEP = {9: (216.0, 279.0)}
 
 
 TEXT_COLOUR = 0xFF8000  # the blue the designers type their part names in (blue, green, red bytes)
@@ -294,6 +297,91 @@ def tab_shape(poly) -> tuple[float, float, float]:
     return height, angle(p1, p0, t1), angle(p0, p1, t0)
 
 
+def two_faces_an_edge(v, f, edges, folded, island):
+    """The corners and triangles again with no edge on more than two triangles, and the folds.
+
+    Pepakura Designer stops (an access violation) on a file where three triangles meet on an edge,
+    as they do where a game model's shells were joined along a line (Ho-Oh's wing roots, a leaf on
+    a stalk), or where two triangles on an edge face opposite ways (a card's back against a body). Corners are told apart and put back together only across the pairs of sides the net
+    knows (its folds first, then one cut a side); where an edge still has more than two triangles
+    the cut pairs of the extra ones are let go, then those of their whole pieces, so the extra
+    triangles get corners of their own there. A let-go cut is an open edge in the file: its tab
+    is kept but Pepakura no longer knows which edge it glues to. A model with no such edge comes
+    back as it was. Returns (verts, faces, {(face, side): (face, side) across each fold}).
+    """
+    import numpy as np
+
+    sides: dict[tuple, tuple] = {}
+    fold_pair: dict[tuple, tuple] = {}
+    for e in sorted(edges, key=lambda e: e.key not in folded):  # folds first
+        a, b = (int(e.f), int(e.kf)), (int(e.g), int(e.kg))
+        if a in sides or b in sides or f[a[0], a[1]] == f[b[0], b[1]]:  # taken, or the two face the same way
+            continue
+        if e.key in folded and island[e.f] == island[e.g]:
+            fold_pair[a], fold_pair[b] = b, a
+        sides[a], sides[b] = b, a
+    by_key: dict[tuple, list] = {}
+    for i, tri in enumerate(f):
+        for k in range(3):
+            by_key.setdefault(tuple(sorted((int(tri[k]), int(tri[(k + 1) % 3])))), []).append((i, k))
+
+    def alike(a, b, faces=f) -> bool:  # both walk the edge the same way: one of them faces inwards
+        return faces[a[0], a[1]] == faces[b[0], b[1]]
+
+    if all(len(u) == 1 or (len(u) == 2 and not alike(*u)) for u in by_key.values()):
+        return v, f, fold_pair
+    for u in by_key.values():  # two triangles on an edge that the net did not pair are still neighbours
+        if len(u) == 2 and u[0] not in sides and u[1] not in sides and not alike(*u):
+            sides[u[0]], sides[u[1]] = u[1], u[0]
+
+    def build():
+        parent = list(range(3 * len(f)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for (i, k), (j, kj) in sides.items():
+            for c in (k, (k + 1) % 3):
+                for d in (kj, (kj + 1) % 3):
+                    if f[i, c] == f[j, d]:
+                        parent[find(3 * i + c)] = find(3 * j + d)
+        return np.array([find(x) for x in range(3 * len(f))]).reshape(-1, 3)
+
+    def let_go(faces) -> bool:
+        gone = [a for a in sides if a[0] in faces and a not in fold_pair]
+        for a in gone:
+            sides.pop(sides.pop(a), None)
+        return bool(gone)
+
+    for _ in range(2 * len(f)):
+        g = build()
+        again: dict[tuple, list] = {}
+        for i in range(len(f)):
+            for k in range(3):
+                again.setdefault(tuple(sorted((int(g[i, k]), int(g[i, (k + 1) % 3])))), []).append((i, k))
+        extra = set()
+        for u in again.values():
+            if len(u) == 2 and alike(u[0], u[1], g):
+                extra.add(u[1][0] if u[0] in fold_pair else u[0][0])
+            elif len(u) > 2:
+                keep = next((a for a in u if a in fold_pair and fold_pair[a] in u), u[0])
+                kept = {keep, sides.get(keep, keep)}
+                extra |= {a[0] for a in u if a not in kept}
+        if not extra:
+            break
+        if not let_go(extra) and not let_go(
+            {i for i in range(len(f)) if island[i] in {island[j] for j in extra}}
+        ):
+            break  # only folds hold them together: leave it
+    ids, flat = np.unique(g, return_inverse=True)
+    first = np.zeros(len(ids), int)
+    first[flat.reshape(-1)] = f.reshape(-1)
+    return v[first], flat.reshape(-1, 3), fold_pair
+
+
 def write(
     mesh, pos, island, folded, edges, flaps, place, page, margin, flap_mm=5.0, author="poke-papercraft",
     labels: dict | None = None, names: dict | None = None, hide_fold_deg: float = 4.0,
@@ -305,7 +393,7 @@ def write(
     flaps and place are what unfold() and layout() give: each triangle's corners on its piece,
     its piece, the folded edges, every inner edge, the glue tabs, and where each piece lies on
     which page. The pieces keep their places: Pepakura shows the pages two across, and prints one
-    sheet for each of ours (its margin is written a millimetre narrower than ours, see below).
+    sheet for each of ours (its margin is written three millimetres narrower than ours, see below).
 
     labels = {piece: its number in the build order} and names = {piece: its body part} are typed
     on the sheet as text boxes, the number in the piece's roomiest triangle and the name under it,
@@ -321,13 +409,16 @@ def write(
     import numpy as np
 
     v, f = np.asarray(mesh.verts, float), np.asarray(mesh.faces, int)
+    v, f, fold_pair = two_faces_an_edge(v, f, edges, folded, island)
     ids = sorted({int(i) for i in island})
     piece = {isl: n for n, isl in enumerate(ids)}
     # Pepakura prints what lies inside the margins and puts the rest on the next sheet over, so a
     # tab laid on our margin line would cost a sheet for half its outline. The file's margin is a
-    # millimetre less than ours: every piece is where we put it and nothing touches the line.
-    inset = max(math.floor(margin) - 1, 0)
-    room = (page[0] - 2 * inset, page[1] - 2 * inset)
+    # three millimetres less than ours (with one or two, a piece lying on our line still cost Pepakura a sheet):
+    # every piece is where we put it and nothing touches the line.
+    inset = max(math.floor(margin) - 3, 0)
+    step = PAGE_STEP.get(PAGE_TYPE.get((float(page[0]), float(page[1])), 11), page)
+    room = (step[0] - 2 * inset, step[1] - 2 * inset)
 
     def sheet_origin(page_i):  # where a page's printable area starts on the sheet: two pages across
         return np.array([(page_i % 2) * room[0], (page_i // 2) * room[1]])
@@ -345,13 +436,24 @@ def write(
         lo[isl], hi[isl] = np.minimum(lo[isl], corners[i].min(0)), np.maximum(hi[isl], corners[i].max(0))
     tab_on = {}  # (face, side) that carries a tab -> its height and two angles, see tab_shape
     for fl in flaps:
-        tab_on[(fl["face"], fl["k"])] = (flap_mm, math.pi / 4, math.pi / 4)
+        i, k = fl["face"], fl["k"]
+        isl = int(island[i])
         if fl["poly"] is not None:
-            tab_on[(fl["face"], fl["k"])] = tab_shape(fl["poly"])
-            isl = int(island[fl["face"]])
+            tab_on[(i, k)] = tab_shape(fl["poly"])
             q = on_sheet(isl, fl["poly"])
-            lo[isl], hi[isl] = np.minimum(lo[isl], q.min(0)), np.maximum(hi[isl], q.max(0))
-    fold_side = {(e.f, e.kf) for e in edges if e.key in folded}  # a fold carries its mark on one side too
+        else:  # a loose strip in the PDF: a plain tab here, unless it would reach over the sheet's
+            # margin, where Pepakura would print a whole sheet more for it
+            p0, p1, far = (np.asarray(pos[i][j], float) for j in (k, (k + 1) % 3, (k + 2) % 3))
+            along = (p1 - p0) / max(float(np.linalg.norm(p1 - p0)), 1e-9)
+            out = np.array([along[1], -along[0]])
+            out = -out if float(out @ (far - p0)) > 0 else out
+            q = on_sheet(isl, [p0, p1, p1 + out * flap_mm, p0 + out * flap_mm])
+            first = sheet_origin(place[isl][2])
+            if (q < first + 0.5).any() or (q > first + room - 0.5).any():
+                continue
+            tab_on[(i, k)] = (flap_mm, math.pi / 4, math.pi / 4)
+        lo[isl], hi[isl] = np.minimum(lo[isl], q.min(0)), np.maximum(hi[isl], q.max(0))
+    fold_side = {(e.f, e.kf) for e in edges if (e.f, e.kf) in fold_pair}  # a fold is marked on one side too
 
     users: dict[tuple, list] = {}
     for i, tri in enumerate(f):
@@ -399,13 +501,13 @@ def write(
             w.f64(*tab_on.get((i, k), (flap_mm, math.pi / 4, math.pi / 4)))
             w.b += bytes(24)
     w.u32(len(users))
-    for key, u in users.items():
+    for u in users.values():
         (fa, ka) = u[0]
         w.u32(fa)
         w.u32(u[1][0] if len(u) > 1 else 0xFFFFFFFF)
         w.u32(int(f[fa, ka]))
         w.u32(int(f[fa, (ka + 1) % 3]))
-        w.u16(1 if key in folded else 0)
+        w.u16(1 if len(u) > 1 and fold_pair.get(u[0]) == u[1] else 0)
         w.u32(0)
 
     w.u32(len(mesh.textures))
@@ -439,11 +541,10 @@ def write(
         lines = []
         for i in faces_of[isl]:
             for k in range(3):
-                key = tuple(sorted((int(f[i, k]), int(f[i, (k + 1) % 3]))))
-                other = [(j, kj) for j, kj in users[key] if j != i]
-                if key in folded and other:
-                    if i < other[0][0]:  # a fold is listed once, with both its faces
-                        lines.append(((i, int(f[i, k])), (other[0][0], int(f[other[0][0], other[0][1]]))))
+                other = fold_pair.get((i, k))
+                if other is not None:
+                    if i < other[0]:  # a fold is listed once, with both its faces
+                        lines.append(((i, int(f[i, k])), (other[0], int(f[other[0], other[1]]))))
                 else:
                     lines.append(((i, int(f[i, k])), None))
         w.u32(len(lines))
@@ -475,7 +576,7 @@ def write(
             if labels and isl in labels:
                 texts.append(text_box(c, [str(labels[isl])]))
             if names and names.get(isl):
-                texts.append(text_box((c[0], c[1] + 5.0), [str(names[isl])], 8))
+                texts.append(text_box((c[0], c[1] + 5.0), str(names[isl]).split("\n"), 8))
             for t in texts[
                 -2:
             ]:  # a name near the edge is moved in: over the edge it would be on the next sheet

@@ -131,7 +131,7 @@ def test_instructions_cover_every_piece_and_every_cut(tmp_path):
     mesh = _cube()
     stats = uf.run(mesh, tmp_path, "cube", (210.0, 297.0), 10.0, 4, 5.0, 60, False, tri_per_piece=4.0,
                    weights=uf.HAND_WEIGHTS)  # fmt: skip
-    assert stats["pieces"] >= 3  # at most 4 triangles a piece
+    assert stats["pieces"] >= 2  # 4 triangles a piece, or 8 where a scrap joined one
     net = __import__("json").loads((tmp_path / "cube_unfold.json").read_text("utf-8"))
     rows = instructions.build_steps(net)
     assert [r["step"] for r in rows] == list(range(1, stats["pieces"] + 1))
@@ -666,8 +666,8 @@ def test_a_net_written_as_a_pepakura_file_reads_back_the_same(tmp_path):
     model = pdo.parse(data)
     obj = model["objects"][0]
     assert model["version"] == 5 and len(obj["faces"]) == 12 and len(obj["edges"]) == 18
-    # the margin is a millimetre less than ours, so that nothing on our margin line spills onto another sheet
-    assert model["settings"]["page_size"] == (210, 297) and model["settings"]["margin_side"] == 9
+    # the margin is three millimetres less than ours, so that nothing on our margin line spills onto another sheet
+    assert model["settings"]["page_size"] == (210, 297) and model["settings"]["margin_side"] == 7
     back = uf.mesh_from_pdo(model)
     assert back.designer_fold == {
         tuple(sorted(e["v"])) for e in net["edges"] if e["folded"]
@@ -1419,3 +1419,326 @@ def test_a_card_is_lifted_trimmed_at_the_body_and_put_back_with_a_back():
     )
     # a card too small to fold over stays where it is
     assert jp.lift_cards(mesh, 5000.0)[1] == []
+
+
+def _seated(seats, piece_of=(0, 0), scale: float = 1.0):
+    """A flat 60 mm square of two triangles with loose cards whose roots sit on it: the mesh, its net
+    laid as it lies, and the cards' root tabs. seats = [((face, x, y), (face, x, y))], one a card; a
+    card is a triangle of its own, printed far off. piece_of = the piece of each of the square's two."""
+    import numpy as np
+
+    import unfold as uf
+
+    verts: list[tuple[float, float, float]] = [(0, 0, 0), (60, 0, 0), (60, 60, 0), (0, 60, 0)]
+    faces = [(0, 1, 2), (0, 2, 3)]
+    island, flaps, seat = list(piece_of), [], {}
+    for n, ends in enumerate(seats):
+        base = len(verts)
+        verts += [(200, 20.0 * n, 0), (210, 20.0 * n, 0), (205, 20.0 * n + 8, 0)]
+        faces.append((base, base + 1, base + 2))
+        island.append(10 + n)
+        flaps.append({"id": 100 + n, "face": len(faces) - 1, "k": 0, "poly": None, "mate": None, "root": True,
+                      "other": len(faces) - 1})  # fmt: skip
+        rows = []
+        for f, x, y in ends:  # where the end lies in its triangle, as three weights
+            a, b, c = (np.array(verts[i][:2], float) for i in faces[f])
+            w = np.linalg.solve(np.array([[a[0] - c[0], b[0] - c[0]], [a[1] - c[1], b[1] - c[1]]]),
+                                np.array([x, y]) - c)  # fmt: skip
+            rows.append((f, (float(w[0]), float(w[1]), float(1 - w[0] - w[1]))))
+        seat[(base, base + 1)] = rows
+    v, f = np.array(verts, float), np.array(faces)
+    mesh = uf.Mesh(v / scale, f, np.zeros((len(f), 3, 2)), np.zeros(len(f), int), [None], [(200, 30, 30)],
+                   scale=scale, sheet_seat=seat)  # fmt: skip
+    return mesh, v[f][:, :, :2].copy(), np.array(island), flaps
+
+
+def test_the_numbers_of_the_lines_sheets_are_glued_along_never_lie_on_each_other():
+    import numpy as np
+    from PIL import Image
+
+    import unfold as uf
+
+    k = 4.0
+
+    def to_px(isl, pts):
+        return np.asarray(pts, float) * k
+
+    def clash(a, b):
+        return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    # eight cards rooted on one spot, as a tail's feathers are, and one with room to itself
+    crowd = [((0, 40 + 0.4 * i, 12 + 0.3 * i), (0, 46 + 0.3 * i, 14 + 0.4 * i)) for i in range(8)]
+    mesh, pos, island, flaps = _seated([*crowd, ((1, 8, 40), (1, 26, 44))])
+    place = {int(i): (None, None, 0) for i in island}
+    strokes = uf.seat_strokes(mesh, pos, island, flaps, to_px, k)
+    assert sorted(s["id"] for s in strokes) == list(range(100, 109)) and {s["piece"] for s in strokes} == {0}
+    number = (30 * k, 30 * k, 36 * k, 36 * k)  # the piece's own number is there already
+    taken = {0: [number]}
+    page = [Image.new("RGB", (300, 300), (200, 30, 30))]
+    rows = uf.write_seats(page, strokes, pos, island, to_px, place, taken, k)
+    assert sorted(r["id"] for r in rows) == list(range(100, 109))  # each asked for is answered for
+    assert all(r["how"] != "none" for r in rows)
+    assert {r["how"] for r in rows if r["id"] == 108} == {"beside"}
+    assert sum(r["how"] == "grouped" for r in rows) >= 4  # the crowd shares a list of numbers
+    boxes = sorted({r["box"] for r in rows})
+    assert len(boxes) < 9 and all(b in taken[0] for b in boxes)  # and what was written is kept clear of
+    assert not any(clash(a, b) for i, a in enumerate(boxes) for b in boxes[i + 1 :])
+    assert not any(clash(a, number) for a in boxes)
+    assert all(b[0] >= 0 and b[1] >= 0 and b[2] <= 60 * k and b[3] <= 60 * k for b in boxes)
+    lone = next(r["box"] for r in rows if r["id"] == 108)
+    assert not any(
+        ((s["pts"] > lone[:2]) & (s["pts"] < lone[2:])).all(1).any() for s in strokes
+    )  # nor on a line
+    white = np.asarray(page[0])[round(lone[1]) : round(lone[3]), round(lone[0]) : round(lone[2])]
+    assert (white.min(2) > 240).any() and (white[..., 2] > 180).any()  # blue, with white round it
+
+    # a number with no room on its piece is not written on another: the caller is told
+    full = {0: [(0, 0, 60 * k, 60 * k)]}
+    rows = uf.write_seats([page[0].copy()], strokes, pos, island, to_px, place, full, k)
+    assert len(rows) == 9 and all(r["how"] == "none" and r["box"] is None for r in rows) and len(full[0]) == 1
+
+
+def test_a_seat_line_keeps_to_its_piece_and_to_the_length_of_the_root():
+    import numpy as np
+
+    import unfold as uf
+
+    k = 4.0
+
+    def to_px(isl, pts):
+        return np.asarray(pts, float) * k
+
+    def length(s):
+        return sum(float(np.linalg.norm(b - a)) for a, b, _ in s["segs"]) / k
+
+    # the square's two triangles are two pieces: a root across the cut is a stroke on each, up to the cut
+    mesh, pos, island, flaps = _seated([((0, 40, 10), (1, 20, 50))], piece_of=(0, 1))
+    strokes = uf.seat_strokes(mesh, pos, island, flaps, to_px, k)
+    assert sorted(s["piece"] for s in strokes) == [0, 1] and {s["id"] for s in strokes} == {100}
+    for s in strokes:
+        assert uf._inside(s["pts"], to_px(s["piece"], pos[island == s["piece"]])).all()
+        assert abs(length(s) - 10 * 5**0.5) < 0.5 and not s["segs"][0][2]  # (40,10) and (20,50) to (30,30)
+    # on one piece the line is whole; a root next to no length still shows
+    mesh, pos, island, flaps = _seated([((0, 40, 10), (1, 20, 50)), ((0, 50, 20), (0, 50, 20))])
+    whole, dot = uf.seat_strokes(mesh, pos, island, flaps, to_px, k)
+    assert abs(length(whole) - 20 * 5**0.5) < 0.5 and len(whole["segs"]) == 1
+    assert abs(length(dot) - uf.SEAT_MM[0]) < 0.01
+    # ends further apart on the sheet than the root is long (a cut runs between): two strokes, neither
+    # longer than the root, each broken off where it stops inside the piece
+    mesh, pos, island, flaps = _seated([((0, 40, 10), (1, 20, 50))], scale=0.2)
+    mesh.verts *= 0.3  # in space the two ends are a third as far apart
+    far = uf.seat_strokes(mesh, pos, island, flaps, to_px, k)
+    assert len(far) == 2 and all(abs(length(s) - 6 * 5**0.5) < 0.5 and s["segs"][0][2] for s in far)
+    assert uf._runs([324, 322, 323, 330]) == "322-324, 330"
+
+
+def test_colour_runs_past_an_outline_without_white_streaks():
+    import numpy as np
+
+    import unfold as uf
+
+    mesh, pos, island, _ = _seated([])
+    r = np.array([[np.cos(0.3), -np.sin(0.3)], [np.sin(0.3), np.cos(0.3)]])
+    place = {0: (r, np.array([60.0, 40.0]), 0)}
+    page = np.asarray(uf.render(mesh, pos, island, set(), [], [], place, 1, (160, 140), 150)[0])
+    red = (page[..., 0] > 150) & (page[..., 1] < 80)
+    ink = np.argwhere(red)
+    assert (
+        red.sum() > (60 + 2 * uf.BLEED_MM) ** 2 * (150 / 25.4) ** 2 * 0.97
+    )  # the square and its bleed, whole
+    inner = page[ink[:, 0].min() + 2 : ink[:, 0].max() - 1, ink[:, 1].min() + 2 : ink[:, 1].max() - 1]
+    rows = [row for row in (inner.min(2) > 240) if not row.all()]
+    assert all(np.diff(np.flatnonzero(np.diff(row.astype(int)))).size <= 1 for row in rows)  # no stripes
+
+
+def test_goes_here_keeps_off_a_fold_line_when_a_spot_nearby_is_clear():
+    import numpy as np
+
+    import unfold as uf
+
+    assert (
+        uf._crossed((0, 0, 10, 10), np.array([[[-5, 5], [15, 5]], [[-5, 20], [15, 20]], [[5, -5], [5, 3]]]))
+        == 2
+    )
+    assert uf._crossed((0, 0, 10, 10), np.zeros((0, 2, 2))) == 0
+
+
+def test_the_instructions_say_which_piece_a_sheet_s_line_is_on(tmp_path):
+    import json
+
+    import join_parts as jp
+    import unfold as uf
+
+    mesh = jp.sheet_roots(jp.seal_sheets(_body_with_fin(1.0)))
+    uf.run(mesh, tmp_path, "fin", uf.PAGES["a4"], 15.0, 40, 5.0, 50, False, weights=uf.HAND_WEIGHTS)
+    net = json.loads((tmp_path / "fin_unfold.json").read_text("utf-8"))
+    assert (
+        len(net["seats"]) == 1
+        and net["seats"][0]["printed"]
+        and net["seats"][0]["sheet"] == net["fold_over"][0]
+    )
+    text = (tmp_path / "fin_instructions.txt").read_text("utf-8")
+    assert (
+        "The line is on piece" in text and "Thin pieces are glued onto this one along its blue lines" in text
+    )
+    assert "No room" not in text
+    net["seats"][0]["printed"] = False  # had a page had no room for the number, the piece's step says so
+    import instructions
+
+    rows = instructions.build_steps(net)
+    text = instructions.instructions_text(net, "fin", rows)
+    tab = net["seats"][0]["id"]
+    assert f"No room on the page to print {tab} beside its line here" in text
+    assert f"No room to print the number beside the line: {tab} on piece" in text
+
+
+def test_an_archive_model_is_held_out_in_the_fold_its_id_hashes_to(tmp_path):
+    import json
+
+    import eval_unfold as ev
+
+    assert [ev.fold_of(str(i), 5) for i in range(6)] == [4, 3, 2, 1, 3, 1]  # the same on every machine
+    assert ev.fold_of("2680643689377828625") == 4
+    model = {"mean": [0.0], "std": [1.0], "coef": [1.0], "intercept": 0.0}
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps(model), "utf-8")
+    held = {"folds": 3, "of": ev.model_key(model), "models": [dict(model, coef=[float(k)]) for k in range(3)]}
+    written = ev.write_fold_models(path, held)
+    assert written == ev.folds_file(path) and written.name == "model_folds.json.gz"
+    first = written.read_bytes()
+    assert ev.write_fold_models(path, held).read_bytes() == first  # no date in it: the same bytes again
+    assert ev.held_out_model("abc", path)["coef"] == [float(ev.fold_of("abc", 3))]
+    other = tmp_path / "other.json"  # fold models of another seam model are refused
+    other.write_text(json.dumps(dict(model, coef=[9.0])), "utf-8")
+    ev.write_fold_models(other, held)
+    with pytest.raises(ValueError):
+        ev.fold_models(other)
+    with pytest.raises(FileNotFoundError):
+        ev.fold_models(tmp_path / "none.json")
+
+
+def test_the_fold_models_in_the_repository_belong_to_the_seam_model_in_use():
+    import json
+
+    import eval_unfold as ev
+    import unfold as uf
+
+    models = ev.fold_models()  # raises if they were fitted for another model than scripts/seam_model.json
+    assert len(models) == ev.FOLDS
+    assert all(len(m["mean"]) == len(uf.FEATURES) and m["trees"]["feature"] for m in models)
+    keys = {ev.model_key(m) for m in models}
+    assert len(keys) == ev.FOLDS  # five different fits, none of them the model fitted on everything
+    assert ev.model_key(json.loads(uf.SEAM_MODEL.read_text("utf-8"))) not in keys
+
+
+def test_a_slit_can_count_as_part_of_a_cut():
+    import fit_seam_model as fs
+    import unfold as uf
+
+    mesh = _cube()
+    edges, _ = uf.find_edges(mesh)
+    mesh.designer_fold = {e.key for e in edges} - {edges[0].key}  # one piece, with one cut inside it
+    soft = fs.labels(mesh, edges, "pieces", 0.25)
+    assert soft[0] == 0.25 and soft.sum() == 0.25
+    assert fs.labels(mesh, edges, "pieces", 1.0).tolist() == fs.labels(mesh, edges, "cuts").tolist()
+
+
+def _ball():
+    """A ball of 80 triangles whose left half is the mirror image of its right half."""
+    import math
+
+    import numpy as np
+
+    v = [(0.0, 40.0, 0.0), (0.0, -40.0, 0.0)]
+    rings = []
+    for lat in (45, 0, -45):
+        r, y = 40 * math.cos(math.radians(lat)), 40 * math.sin(math.radians(lat))
+        rings.append([len(v) + k for k in range(8)])
+        v += [
+            (r * math.sin(math.radians(22.5 + 45 * k)), y, r * math.cos(math.radians(22.5 + 45 * k)))
+            for k in range(8)
+        ]
+    faces = [(0, rings[0][k], rings[0][(k + 1) % 8]) for k in range(8)]
+    faces += [(1, rings[2][(k + 1) % 8], rings[2][k]) for k in range(8)]
+    for upper, lower in zip(rings, rings[1:], strict=False):
+        for k in range(8):
+            a, b, c, d = upper[k], upper[(k + 1) % 8], lower[(k + 1) % 8], lower[k]
+            mid = len(v)
+            x, y, z = np.mean([v[a], v[b], v[c], v[d]], axis=0).tolist()
+            v.append((x, y, z))
+            faces += [(a, d, mid), (d, c, mid), (c, b, mid), (b, a, mid)]
+    return _mesh(v, faces)
+
+
+def test_a_fold_whose_twin_cannot_follow_is_taken_back():
+    import math
+
+    import assemble
+    import unfold as uf
+
+    def alike(net) -> float:
+        _, _, folded, edges = net
+        twin = uf.mirror_edges(mesh, edges)
+        assert len(twin) > 0.9 * len(edges)
+        return sum((key in folded) == (other in folded) for key, other in twin.items()) / len(twin)
+
+    mesh = _ball()
+    loose = uf.unfold(mesh, (190, 277), 12, False, weights=uf.HAND_WEIGHTS)
+    strict = uf.unfold(mesh, (190, 277), 12, False, weights=uf.HAND_WEIGHTS, mirror_wait=math.inf)
+    assert alike(strict) >= alike(loose) and alike(strict) > 0.95
+    pos, island, folded, edges = strict  # and taking joins back has left a net that still folds up
+    assert len(folded) == len(mesh.faces) - len(set(island.tolist()))
+    sim = assemble.simulate(uf.net_dict(mesh, pos, island, folded, edges, uf.make_flaps(mesh, *strict, 5.0)))
+    assert sim["closure gap max mm"] < 1e-2 and sim["distance from intended model mm (rms)"] < 1e-2
+
+
+def test_a_second_ranking_chooses_the_fold_between_two_pieces():
+    import unfold as uf
+
+    mesh = _ball()
+    edges, _ = uf.find_edges(mesh)
+    feats = uf.edge_features(mesh, edges)
+    flat = {"mean": [0.0] * feats.shape[1], "std": [1.0] * feats.shape[1], "coef": [0.0] * feats.shape[1],
+            "intercept": 0.0}  # fmt: skip
+    # the fifth measure is "log length": of the edges between two pieces, the shortest is folded
+    by_length = dict(flat, coef=[0.0] * 4 + [1.0] + [0.0] * (feats.shape[1] - 5))
+
+    def net(second):
+        return uf.unfold(mesh, (190, 277), 12, False, seam_model=flat, mirror=False, slit_penalty=1e-9,
+                         branch_penalty=0.0, fold_model=second)  # fmt: skip
+
+    plain, led = net(None), net(by_length)
+    for _, island, folded, _ in (plain, led):
+        assert len(folded) == len(mesh.faces) - len(set(island.tolist()))
+    length = {e.key: e.length for e in edges}
+
+    def mean(net) -> float:
+        return sum(length[k] for k in net[2]) / len(net[2])
+
+    assert mean(led) < mean(plain)  # the folds are on shorter edges where there was a choice
+
+
+def test_a_pepakura_file_never_has_three_triangles_on_an_edge_or_two_facing_opposite_ways():
+    from collections import Counter
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import pdo
+
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [1, 1, 0]], float)
+    # triangles 0, 1 and 2 all use the edge 0-1; triangle 3 walks the edge 1-2 the way triangle 0 does
+    f = np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4], [1, 2, 5]])
+    edge = SimpleNamespace(f=0, kf=0, g=1, kg=0, key=(0, 1))
+    island = np.array([0, 0, 1, 2])
+    verts, faces, folds = pdo.two_faces_an_edge(v, f, [edge], {(0, 1)}, island)
+    assert folds == {(0, 0): (1, 0), (1, 0): (0, 0)}  # the fold is kept
+    assert np.allclose(verts[faces], v[f])  # every triangle is where it was
+    walked = Counter((int(t[k]), int(t[(k + 1) % 3])) for t in faces for k in range(3))
+    assert max(walked.values()) == 1  # no edge is walked the same way twice
+    used = Counter(tuple(sorted(key)) for key in walked)
+    assert max(used.values()) <= 2 and used[tuple(sorted((int(faces[0, 0]), int(faces[0, 1]))))] == 2
+
+    whole = np.array([[0, 1, 2], [1, 0, 3]])  # nothing wrong: comes back as it was
+    same_v, same_f, _ = pdo.two_faces_an_edge(v, whole, [edge], {(0, 1)}, np.array([0, 0]))
+    assert same_v is v and same_f is whole

@@ -1,27 +1,33 @@
 """Fit the seam model: how likely a designer is to cut an edge, from local properties of the edge.
 
     uv run --group fit python -I scripts/fit_seam_model.py ROOT [--folds 5] [--nets 25] [--seed 0] [--no-trees]
-                                                           [--colours] [--target cuts|pieces] [--out FILE]
+                                                           [--colours] [--target cuts|pieces] [--slit-weight W]
+                                                           [--out FILE]
 
 Gradient-boosted trees (and a logistic regression, which --no-trees uses alone) on every interior
 edge of every archive mesh (label: the designer cut it). Fitting the trees needs scikit-learn (the
 "fit" dependency group); using them does not: they are written out as plain numbers.
-Scored by cross-validation over whole models: the models are shuffled into --folds slices, each
-slice is scored by a model fitted on the others, at the edge level (AUC) and on --nets nets per
-slice unfolded with that model (cuts shared with the designer). The model written to
-scripts/seam_model.json, which unfold.py uses to rank edges, is then fitted on everything.
+Scored by cross-validation over whole models: each model is in one of --folds slices by a hash of
+its id (eval_unfold.fold_of: every version of a model stays in one slice, and no list of them has
+to be kept), each slice is scored by a model fitted on the others, at the edge level (AUC) and on
+--nets nets per slice unfolded with that model (cuts shared with the designer; --seed picks which
+nets). The model written to scripts/seam_model.json, which unfold.py uses to rank edges, is then
+fitted on everything, and the slices' models are written beside it (scripts/seam_model_folds.json.gz:
+fitted numbers only), so that eval_unfold.py and eval_pieces.py can rank every archive mesh by a
+model that never saw it. A model file already holding the same fitted trees is left as it is.
 
 --colours reads each face's colour from the designer's own textures (unfold.colour_groups, as the
 unfolder does for any textured model) instead of taking a material for a colour; it needs the
 packs under archive/ and keeps what it read in out/research/colour_groups.pkl.
 --target pieces fits "these two faces are in different pieces of the designer's net" instead of
-"the designer cut this edge": a slit, a cut between two faces of one piece, then counts as kept.
---out writes the model there instead of over scripts/seam_model.json, and beside it the model of
-each slice (NAME_fold1.json ...) and which slice every archive model was in (NAME_folds.json), so
-that a net can be scored with a model that never saw it (scripts/eval_pieces.py does).
+"the designer cut this edge": a slit, a cut between two faces of one piece, then counts as kept,
+or with --slit-weight W (0 to 1) as W of a cut and 1 - W of a fold, which lies between the two targets.
+--out writes the model there instead of over scripts/seam_model.json, and the slices' models
+beside it (NAME_folds.json.gz), for scripts/eval_pieces.py --nets folds=FILE.
 """
 
 import collections
+import contextlib
 import importlib
 import io
 import json
@@ -74,8 +80,14 @@ def fit_trees(x, y, rounds: int = 200, leaves: int = 31) -> dict:
         "sklearn.ensemble"
     ).HistGradientBoostingClassifier
 
+    part = (y > 0) & (y < 1)  # partly a cut: once as a cut and once as a fold, weighted
+    weight = None
+    if part.any():
+        x = np.concatenate([x, x[part]])
+        weight = np.concatenate([np.where(part, 1 - y, 1.0), y[part]])
+        y = np.concatenate([np.where(part, 0.0, y), np.ones(int(part.sum()))])
     gb = HistGradientBoostingClassifier(max_iter=rounds, learning_rate=0.1, max_leaf_nodes=leaves,
-                                        early_stopping=False, random_state=0).fit(x, y)  # fmt: skip
+                                        early_stopping=False, random_state=0).fit(x, y, sample_weight=weight)  # fmt: skip
     out = {"baseline": float(np.ravel(gb._baseline_prediction)[0]), "feature": [], "threshold": [], "left": [],
            "right": [], "value": []}  # fmt: skip
     for (pred,) in gb._predictors:
@@ -112,12 +124,16 @@ def designer_pieces(mesh: uf.Mesh, edges: list) -> np.ndarray:
     return np.array([find(i) for i in range(len(root))])
 
 
-def labels(mesh: uf.Mesh, edges: list, target: str) -> np.ndarray:
-    """1 for each edge the designer cut, or (target "pieces") each edge between two of the designer's pieces."""
+def labels(mesh: uf.Mesh, edges: list, target: str, slit: float = 0.0) -> np.ndarray:
+    """1 for each edge the designer cut, or (target "pieces") each edge between two of the designer's pieces.
+
+    With target "pieces" a slit, a cut inside one piece, counts as `slit` of a cut.
+    """
+    cut = np.array([e.key not in mesh.designer_fold for e in edges], float)
     if target == "pieces":
         piece = designer_pieces(mesh, edges)
-        return np.array([piece[e.f] != piece[e.g] for e in edges], float)
-    return np.array([e.key not in mesh.designer_fold for e in edges], float)
+        return np.where(np.array([piece[e.f] != piece[e.g] for e in edges]), 1.0, slit * cut)
+    return cut
 
 
 def texture_colours(root: Path, rows: list[dict], say=print) -> dict[str, np.ndarray]:
@@ -189,6 +205,7 @@ def main():
     folds, nets, seed = arg("--folds", 5), arg("--nets", 25), arg("--seed", 0)
     trees = "--no-trees" not in sys.argv
     target, out = arg("--target", "cuts"), Path(arg("--out", str(uf.SEAM_MODEL))).resolve()
+    slit = arg("--slit-weight", 0.0)
     index = json.loads((root / "dataset" / "index.json").read_text("utf-8"))
     rows = [
         r for r in index["meshes"] if r["role"] == "model" and r["parts"] > 3 and 60 <= r["triangles"] <= 4000
@@ -206,41 +223,35 @@ def main():
         edges, _ = uf.find_edges(mesh)
         if edges:
             xs[r["mesh"]] = uf.edge_features(mesh, edges)
-            ys[r["mesh"]] = labels(mesh, edges, target)
+            ys[r["mesh"]] = labels(mesh, edges, target, slit)
         if i % 200 == 0:
             print(f"[{i}/{len(rows)}] meshes read", flush=True)
     rows = [r for r in rows if r["mesh"] in xs]
     model_ids = sorted({r["model_id"] for r in rows})
     rng = random.Random(seed)
-    rng.shuffle(model_ids)
-    fold_of = {mid: i % folds for i, mid in enumerate(model_ids)}  # every version of a model stays together
+    fold_of = {mid: ev.fold_of(mid, folds) for mid in model_ids}  # every version of a model stays together
     n_edges = sum(len(v) for v in ys.values())
     what = "are between two of the designers' pieces" if target == "pieces" else "were cut by the designers"
     print(f"\n{len(rows)} meshes of {len(model_ids)} models, {n_edges} edges; "
           f"{100 * np.concatenate(list(ys.values())).mean():.1f}% {what}")  # fmt: skip
-    if out != uf.SEAM_MODEL:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.with_name(out.stem + "_folds.json").write_text(
-            json.dumps({"folds": folds, "seed": seed, "fold_of": fold_of}), "utf-8"
-        )
+    out.parent.mkdir(parents=True, exist_ok=True)
     print(
-        f"\n{folds}-fold cross-validation over models (seed {seed}); every number is on models the fit never saw"
+        f"\n{folds}-fold cross-validation over models (folds by a hash of the model's id; nets drawn with "
+        f"seed {seed}); every number is on models the fit never saw"
     )
     print(f"{'fold':>5}{'models':>8}{'edges':>9}{'AUC':>7}{'angle only':>12} | nets{'precision':>11}{'recall':>8}"
           f"{'hand rules':>12}{'pieces x':>10}")  # fmt: skip
-    totals = []
+    totals, fold_models = [], []
     for k in range(folds):
         train = [r["mesh"] for r in rows if fold_of[r["model_id"]] != k]
         test = [r for r in rows if fold_of[r["model_id"]] == k]
         model = fit_model(
             np.concatenate([xs[m] for m in train]), np.concatenate([ys[m] for m in train]), trees
         )
-        if out != uf.SEAM_MODEL:
-            out.with_name(f"{out.stem}_fold{k + 1}.json").write_text(
-                json.dumps(model, separators=(",", ":")), "utf-8"
-            )
+        fold_models.append({key: val for key, val in model.items() if key != "features"})
         xt, yt = np.concatenate([xs[r["mesh"]] for r in test]), np.concatenate([ys[r["mesh"]] for r in test])
-        a, a0 = auc(score(model, xt), yt), auc(xt[:, 0], yt)
+        whole = (yt == 1).astype(float)  # a slit counted in part is scored as a fold
+        a, a0 = auc(score(model, xt), whole), auc(xt[:, 0], whole)
         sample = [r for r in test if 150 <= r["triangles"] <= 2000]
         rng.shuffle(sample)
         pr, rc, hand, ratio = [], [], [], []
@@ -269,13 +280,26 @@ def main():
                                  "cut_precision": round(float(t[:, 2].mean()), 4),
                                  "cut_recall": round(float(t[:, 3].mean()), 4)}  # fmt: skip
     final["fitted_to"] = {"target": target, "colours": "textures" if colours else "materials"}
+    if target == "pieces" and slit:
+        final["fitted_to"]["slit_weight"] = slit
     print(
         "\nFinal model, fitted on all models. Logistic weights per standard deviation (positive = more likely cut):"
     )
     for name, c in sorted(zip(uf.FEATURES, final["coef"], strict=True), key=lambda p: -abs(p[1])):
         print(f"  {name:28}{c:+.2f}")
-    out.write_text(json.dumps(final, separators=(",", ":")), "utf-8")
-    print(f"\nwrote {out}")
+    same = False
+    if out.exists():
+        with contextlib.suppress(ValueError, KeyError):
+            same = ev.model_key(json.loads(out.read_text("utf-8"))) == ev.model_key(final)
+    if same:
+        print(f"\n{out} holds this model already, tree for tree: left as it is")
+    else:
+        out.write_text(json.dumps(final, separators=(",", ":")), "utf-8")
+        print(f"\nwrote {out}")
+    held = {"folds": folds, "fold_of": "zlib.crc32 of the archive model's id, modulo folds (eval_unfold.fold_of)",
+            "of": ev.model_key(final), "fitted_to": final["fitted_to"], "models": fold_models}  # fmt: skip
+    path = ev.write_fold_models(out, held)
+    print(f"wrote {path}: the {folds} fold models, {path.stat().st_size // 1024} KB")
 
 
 if __name__ == "__main__":

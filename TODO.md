@@ -14,8 +14,8 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
 - A local web page (`scripts/serve.py`): coverage, species pages, live logs.
 - Since then: names from the skeleton, fold-over pieces, builds and a part-names editor on the
   web page.
-- **Rebuild `out/batch`**: only Charmander, Ho-Oh and Mudkip (XD) were rebuilt on the current
-  code; the rest predate these changes (10 mm margin, old names, no marks, no fold-over). The `--letter` route was run from XD only, not from the Stadium 2 ROM.
+- Held-out scoring by default, the strict mirror steer, readable attachment marks, and all
+  eighteen game nets rebuilt with their Pepakura files opened in Pepakura. The `--letter` route was run from XD only, not from the Stadium 2 ROM.
 
 ## Known problems
 
@@ -42,8 +42,11 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
   label colour is hard to read on blue pieces (`pdo.TEXT_COLOUR`).
 - **Nobody has built one of these nets.** Every measure of how hard a net is to build comes from
   a simulation written here.
-- **Published agreement was flattered**: `eval_unfold.py` scores meshes the seam model was fitted
-  on (73%/76% in-sample, 71%/74% held out). Make it use held-out fold models by default.
+- **Pepakura file**: where a joined model had three triangles on an edge the extra ones are
+  open edges in the file, so those tabs have no partner; "goes here" marks are not written.
+- **Names seen on the rebuilt nets**: Typhlosion and Marshtomp have a pair called wings;
+  Ninetales's tails and Pidgeot's crest are unnamed; Rayquaza is all unnamed.
+- **Pidgeot is 76 pieces** with 38 fold-over feathers; Zigzagoon is 10 pages.
 
 ## Features to add
 
@@ -57,10 +60,9 @@ State on 2026-12-31, after the round recorded in `docs/research.md` section 10.
 
 ## Training and research to do next
 
-- **Switch in the piece-aimed ranking, if it holds up.** `out/research/seam_model_pieces.json`
-  with slit penalty 0.15 and branch penalty 1.0 gives +0.02 adjusted Rand, fewer and smaller
-  plugs, but mirror agreement falls from 98.4% to 97.3% and valleys are over-cut (2.2 against the
-  designers' 1.8). Retune the mirror steer against it, then check on game models.
+- **The piece-aimed ranking** was tried again with two rankings and not switched in (research.md
+  section 12): gains on archive meshes, none on game models. Open: a gain that shows on game
+  models, which have no designer truth to tune on.
 - **The graph network on pieces** is the closest to the designers' pieces (0.64 against 0.60) but
   brings no build gain beyond more pieces, needs PyTorch and about 10 GB to train (CPU only here:
   the card is an AMD Radeon, torch is CPU-only). Run the full 100 passes with scores saved each

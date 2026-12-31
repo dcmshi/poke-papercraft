@@ -549,6 +549,74 @@ is not flat (Gardevoir's dress) is left as it was; the marks on the body are app
 crowd where many feathers meet; the Pepakura file carries the fold and the words but was not
 opened in Pepakura. The thresholds were set on the models measured.
 
+## 12. Held-out scoring, the piece-aimed ranking again, and a stricter mirror steer
+
+**Held-out scoring by default.** `eval_unfold.py` and `eval_pieces.py` now rank every archive mesh
+with a seam model fitted without it. `fit_seam_model.py` puts each model in one of five folds by a
+hash of its id (`eval_unfold.fold_of`) and writes the five fold models beside the model
+(`scripts/seam_model_folds.json.gz`, parameters only); `--in-sample` gives the old figures. Held
+out, cuts shared is 71% (seed 7) and 74% (seed 23) where 73% and 76% were published.
+
+**The piece-aimed trees, taken further** on 200 development meshes that exclude seed 23's 60.
+(a) A fold whose mirror twin cannot follow it is taken back and never made (`mirror_wait`).
+(b) Counting a slit as part of a cut in the fit (`--slit-weight`) brings the valley-to-ridge ratio
+down only as fast as it gives up the build gains. (c) The best setting found uses two rankings:
+the piece model chooses which pieces to join and the cut model which edge between them is folded
+(`fold_model`), with slit penalty 0.1, a valley correction of 2.0 (`valley_bias`) and the strict
+mirror steer. Over all 777 meshes held out, against the current model:
+
+| | Designers | Current | Current, strict mirror | Two rankings |
+|---|---|---|---|---|
+| Plugs | 7.05 | 7.20 | -0.02 +/- 0.01 | -0.69 +/- 0.07 |
+| Largest plug (edges) | 10.5 | 9.34 | 0.00 +/- 0.02 | -0.62 +/- 0.09 |
+| Most edges glued in one step | 27.9 | 24.8 | -0.08 +/- 0.02 | -0.15 +/- 0.08 |
+| Mirror edges cut alike | 98.0% | 97.6% | 99.2% (+1.60 +/- 0.22) | 98.7% (+1.07 +/- 0.21) |
+| Slits, mean (median) | 35.9% (33.8) | 34.8% (34.0) | 34.8% | 36.3% (36.3) |
+| Valleys cut / ridges cut, mean (median) | 1.79 (1.79) | 1.79 (1.79) | 1.79 | 1.77 (1.72) |
+| Cuts on edges under 10 mm | 38.5% | 37.4% | +0.01 | -0.24 +/- 0.07 |
+| Pieces under 4 cm2 or 8 mm wide | 24.3% | 25.0% | -0.06 | -1.62 +/- 0.25 |
+| Triangles with two or more cut edges | 17.6% | 16.9% | +0.04 | +0.18 +/- 0.05 |
+| Adjusted Rand index | | 0.58 | 0.58 | 0.59 |
+| Cuts shared | | 70.8% | 70.8% | -2.5 +/- 0.1 |
+
+On 25 game models the two rankings give plugs -0.04 +/- 0.25, largest plug +0.12 +/- 0.37 and
+mirror +0.96 +/- 0.22; the strict mirror steer alone gives mirror +1.42 +/- 0.26 (97.1% to 98.5%)
+with plugs and largest plug unchanged within noise.
+
+**The two rankings were not switched in.** The build gain is real on archive meshes but absent on
+game models; the valley correction it needs is as large as the short-edge penalty and still
+leaves the ratio's median low (1.65 and 1.69 on the two seeds against the designers' 1.82 and
+1.79); slits by median move away from the designers; and it needs a second tree model.
+
+**The strict mirror steer was switched on** (`MIRROR_WAIT = inf`). Medians of 60, held out:
+
+| | Seed 7: designers | before | after | Seed 23: designers | before | after |
+|---|---|---|---|---|---|---|
+| Mirror edges cut alike | 99.0% | 97.5% | 99.2% | 99.4% | 98.9% | 99.6% |
+| Pieces | 44 | 42 | 42 | 43 | 40.5 | 40.5 |
+| Plugs | 7 | 7 | 7 | 6 | 6 | 6 |
+| Largest plug (edges) | 9.5 | 9 | 9 | 10 | 9 | 9 |
+| Pieces under 4 cm2 or 8 mm wide | 22.6% | 22.2% | 22.2% | 20.6% | 20.4% | 20.4% |
+
+**Marks where a feather attaches.** One feather's tabs share a label, a number with no room beside
+its line is led away by a thin line, lines that crowd one spot are ringed with one list, and a
+number with no room on the piece goes to the instructions. On Ho-Oh 90 of 127 labels lay on
+another before and none do now; its tail base (about 27 feathers in 25 mm) is one ring and a
+list. The rows of ticks on some outlines were white gaps in the colour bleed, now gone.
+
+**All eighteen game nets rebuilt and their Pepakura files opened.** Pepakura Designer 6 stopped
+(an access violation) on 7 of the 18 files. Two causes, both from joined game models: three
+triangles on one edge, and two triangles on an edge facing opposite ways. `pdo.two_faces_an_edge`
+now gives the extra triangles corners of their own there, keeping every fold; all 18 open and
+print. Pepakura printed one sheet more than our PDF for several, from two causes found by
+writing files with only some of a net's pieces. It puts a piece on a neighbouring sheet unless
+more than 2 mm of its printable area lie beyond it, so the file's margin is now 3 mm narrower
+than ours (1 mm and then 2 mm each left one piece over the line). And it steps from sheet to
+sheet by its own size for a named page, which for Letter is 216 x 279 mm: stepped by 279.4, the
+third row of sheets spilt (`pdo.PAGE_STEP`). On Pepakura's own pages a fold-over piece is two
+mirrored halves across a dashed fold with no tabs on its free outline; its label is now two short
+lines, since "fold over, glue back to back" ran across neighbouring feathers.
+
 ## What this adds up to
 
 - 90% of cuts shared is out of reach for any method that ranks edges: the ranking is the limit,
@@ -569,13 +637,15 @@ opened in Pepakura. The thresholds were set on the models measured.
 
 ## Reproducing
 
-    uv run python -I scripts/eval_unfold.py . --n 60                  # automatic against designer, 60 meshes
+    uv run python -I scripts/eval_unfold.py . --n 60                  # automatic against designer, 60 meshes, held out
+    uv run python -I scripts/eval_unfold.py . --n 60 --in-sample      # the old, flattered figures
     uv run --group fit python -I scripts/fit_seam_model.py .          # cross-validated ranking scores
     uv run --group graph python -I scripts/fit_graph_model.py . --models 300 --folds 2 --epochs 120   # section 4
     uv run python -I scripts/eval_pieces.py . --n 60 --seed 7 --nets current,hand,flat,random      # section 10
     uv run python -I scripts/eval_pieces.py . --within pepakura --nets current,random,pepakura
-    uv run --group fit python -I scripts/fit_seam_model.py . --nets 0 --target pieces --out out/research/seam_model_pieces.json
-    uv run python -I scripts/eval_pieces.py . --seed 23 --nets "folds=out/research/seam_model_pieces.json@slit=0.15@branch=1.0"
+    uv run --group fit python -I scripts/fit_seam_model.py . --nets 0 --out out/research/seam_model_cuts.json
+    uv run --group fit python -I scripts/fit_seam_model.py . --nets 0 --target pieces --out out/research/seam_model_pieces2.json
+    uv run python -I scripts/eval_pieces.py . --n 1000 --nets "current,current@wait=0,folds=out/research/seam_model_pieces2.json@slit=0.1@wait=inf@fold=out/research/seam_model_cuts.json@valley=2"
     uv run --group fit python -I scripts/part_names.py .                                           # the designers' labels
 
 The oracle, stacking, Pepakura read-back and outline-cap experiments were one-off scripts and are

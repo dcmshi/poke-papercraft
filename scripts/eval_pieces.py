@@ -21,20 +21,25 @@ each automatic net against the designer's net of the same mesh:
   the designer also has between two pieces.
 
 --nets is a list of nets to score, separated by commas:
-    current       the unfolder as it is (scripts/seam_model.json)
+    current       the unfolder as it is, each mesh ranked by a model that never saw it (the fold
+                  models of scripts/seam_model.json, as eval_unfold.py does)
+    insample      the unfolder as it is, every mesh ranked by scripts/seam_model.json itself,
+                  which was fitted on these meshes
     hand          the hand rules (unfold.HAND_WEIGHTS)
     flat, long    fold the flattest / the longest edges first, nothing else
     random        the same merging and the same steering, the edges ranked at random
     model=FILE    another seam model
     folds=FILE    a seam model written by fit_seam_model.py --out FILE, each mesh ranked by the
-                  slice's model that never saw it
+                  fold model that never saw it (FILE's NAME_folds.json.gz)
     scores=FILE   a pickled {mesh id: score per edge}, as fit_graph_model.py --scores writes
     pepakura      Pepakura's own default unfold, read back from ROOT/out/pepakura*/ (only for
                   the meshes there: use it with --within pepakura)
-"+tex" after current, model= or folds= gives the mesh its colours as read from the designer's
+"+tex" after current, insample, model= or folds= gives the mesh its colours as read from the designer's
 textures (fit_seam_model.texture_colours) and not from its materials. "@slit=0.2", "@branch=1.0"
 or "@short=2" after a net unfolds it with that slit, branching or short-edge penalty instead of
-unfold.py's own (folds=FILE@slit=0.2@branch=1.0).
+unfold.py's own (folds=FILE@slit=0.2@branch=1.0); "@wait=inf" and "@valley=2" set unfold()'s
+mirror_wait and valley_bias, and "@fold=FILE" (after folds=) gives it FILE's fold models as its
+fold_model, which chooses the edge to fold between two pieces being joined.
 --within FILE scores only meshes that FILE (a scores file) covers; --within pepakura only the
 meshes that have a Pepakura unfold. Progress goes to ROOT/out/research/NAME.log, results to NAME.json.
 """
@@ -334,21 +339,26 @@ def rank_by_given_scores() -> None:
 
 
 STATE: dict = {}
-STEERS = {"slit": "slit_penalty", "branch": "branch_penalty", "short": "short_penalty"}
+STEERS = {"slit": "slit_penalty", "branch": "branch_penalty", "short": "short_penalty",
+          "wait": "mirror_wait", "valley": "valley_bias"}  # fmt: skip
 
 
 def spelled(net: str) -> tuple[str, str, bool, dict]:
     """(kind, file, colours from the textures, changed steering) of a net as written in --nets."""
     base, *steers = net.split("@")
     kind, _, path = base.removesuffix("+tex").partition("=")
-    kw = {STEERS[k]: float(x) for k, _, x in (t.partition("=") for t in steers)}
+    given = [t.partition("=") for t in steers]
+    kw: dict = {STEERS[k]: float(x) for k, _, x in given if k != "fold"}
+    for k, _, x in given:
+        if k == "fold":
+            kw["fold_model"] = x  # a file here; make_net() reads the fold model for the mesh from it
     return kind, path, base.endswith("+tex"), kw
 
 
 def start(root: str, nets: list[str]) -> None:
     """Read once, in each worker, what the nets need."""
     rank_by_given_scores()
-    STATE.update(root=Path(root), nets=nets, models={}, folds={}, scores={}, colours={})
+    STATE.update(root=Path(root), nets=nets, models={}, scores={}, colours={})
     cache = Path(root) / "out" / "research" / "colour_groups.pkl"
     if cache.exists():
         with cache.open("rb") as f:
@@ -359,10 +369,9 @@ def start(root: str, nets: list[str]) -> None:
             with Path(path).open("rb") as f:
                 STATE["scores"][net] = pickle.load(f)
         elif kind == "folds":
-            p = Path(path)
-            STATE["folds"][net] = json.loads(p.with_name(p.stem + "_folds.json").read_text("utf-8"))[
-                "fold_of"
-            ]
+            ev.fold_models(Path(path))  # read here so that a missing or stale file stops the run at once
+        elif kind == "current":
+            ev.fold_models()
         if kind == "pepakura":
             STATE["pepakura"] = pepakura_stems(Path(root))
 
@@ -380,6 +389,9 @@ def make_net(net: str, mesh: uf.Mesh, row: dict, area):
     if tex:
         fs.paint(mesh, STATE["colours"], row["mesh"])
     if kind == "current":
+        model = ev.held_out_model(row["model_id"])
+        return uf.unfold(mesh, area, uf.MAX_FACES, False, seam_model=model, **kw)
+    if kind == "insample":
         return uf.unfold(mesh, area, uf.MAX_FACES, False, **kw)
     if kind in ("hand", "flat", "long"):
         weights = {"hand": uf.HAND_WEIGHTS, "flat": (1.0, 0.0, 0.0, 0.0), "long": (0.0, 0.0, 0.0, 1.0)}[kind]
@@ -391,8 +403,9 @@ def make_net(net: str, mesh: uf.Mesh, row: dict, area):
     if kind == "model":
         return uf.unfold(mesh, area, uf.MAX_FACES, False, seam_model=seam_model(Path(path)), **kw)
     if kind == "folds":
-        p = Path(path)
-        model = seam_model(p.with_name(f"{p.stem}_fold{STATE['folds'][net][row['model_id']] + 1}.json"))
+        model = ev.held_out_model(row["model_id"], Path(path))
+        if "fold_model" in kw:
+            kw["fold_model"] = ev.held_out_model(row["model_id"], Path(kw["fold_model"]))
         return uf.unfold(mesh, area, uf.MAX_FACES, False, seam_model=model, **kw)
     if kind == "scores":
         given = STATE["scores"][net].get(row["mesh"])
