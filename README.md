@@ -254,7 +254,9 @@ with 10 edges against 8, most edges glued in one step 26 against 24, 37% of cuts
 
 [docs/research.md](docs/research.md) records what was tried to get closer to the designers' cuts
 (oracle tests, stacked models, a graph network, Pepakura's own automatic unfold) and what each
-showed.
+showed. The graph network can be tried as the ranking with `unfold.py --graph-model FILES` once
+it has been fitted (`scripts/fit_graph_model.py`, research.md section 14); it is off by default
+because it showed no gain on game models.
 
 Two unfoldings of one mesh can both be good, so the cuts that differ are not an error count.
 Whether a net can be built is checked separately, by folding it up: the automatic nets close as

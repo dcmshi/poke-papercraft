@@ -1,8 +1,22 @@
 # What is left
 
-State on 2026-12-31, after the rounds recorded in `docs/research.md` sections 10 to 13. All
-eighteen game nets in `out/batch` are built on the current code, and their 36 Pepakura files
-(A4 and Letter) open in Pepakura and print the same number of sheets as our PDFs.
+State on 2027-01-01, after the rounds recorded in `docs/research.md` sections 10 to 14. Work
+stopped here; everything is committed and CI passes.
+
+The eighteen game nets in `out/batch` (Stadium 2: 1, 4, 7, 18, 25, 38, 91, 94, 115, 152, 155,
+157, 158, 250; XD: 258, 259, 263, 384) were last built before the final round of wording, label
+colours, rims and the cover legend, so they are one round behind the code. Their 36 Pepakura
+files (A4 and Letter) opened in Pepakura with the same number of sheets as our PDFs at that
+build; the files the current code writes have not been reopened.
+
+## Picking up again
+
+1. The checks: `uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest`.
+2. Rebuild `out/batch` (`scripts/batch_generate.py`, a few species at a time: one long batch
+   once died, see below) and reopen the Pepakura files with `pepakura-cli`.
+3. The web page: `uv run python -I scripts/serve.py . --blender PATH/blender.exe`, then try one
+   real build and one cancel (first item under "Check when the machine is free").
+4. Then the list below, from the top of "Known problems".
 
 ## Known problems
 
@@ -54,7 +68,9 @@ eighteen game nets in `out/batch` are built on the current code, and their 36 Pe
 ## Training and research to do next
 
 - **The graph network on pieces** is run (section 14): better on archive meshes, no gain on game
-  models, so it is in as `--graph-model` and off. Left: the last fold stopped at pass 80 of 100
+  models, so it is in as `--graph-model` and off. Its weights are not in the repository: they
+  are under `out/research/graph_full_fold{0..4}.npz` on the machine that fitted them, or about
+  85 minutes to fit again. Left: the last fold stopped at pass 80 of 100
   (the same command goes on from `out/research/graph_full_state.pt`, about 4 minutes, and the
   measurements would then need running again), and `eval_unfold.py` on two seeds for that path.
 - **A ranking gain that shows on game models.** The piece-aimed trees helped archive meshes only

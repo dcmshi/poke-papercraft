@@ -800,8 +800,8 @@ fold's remaining 20 passes, and `eval_unfold.py` on two seeds for the new path.
   designer 1, and aiming the learning at pieces moves that by 0.02 (trees) to 0.04 (graph network).
   On archive meshes the graph network also saves about half a plug a model; on game models
   neither shows a gain, so neither is the default (sections 12 and 14).
-- Next (see TODO.md): fold-over pieces for thin sheets, the piece-aimed ranking with symmetry
-  retuned, and a net built on paper, since every measure here comes from a simulation.
+- Next (see TODO.md): a ranking gain that shows on game models, which have no designer's net to
+  tune on, and a net built on paper, since every measure here comes from a simulation.
 
 ## Reproducing
 
